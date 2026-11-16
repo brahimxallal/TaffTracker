@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
@@ -43,7 +44,13 @@ class MainActivity : Activity() {
             }
         )
 
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+        if (
+            intent?.action == TaffSensorService.ACTION_START ||
+            intent?.action == TaffSensorService.ACTION_STOP ||
+            intent?.getBooleanExtra(EXTRA_SENSOR_ONLY, false) == true
+        ) {
+            handleCommandIntent(intent)
+        } else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             appendStatus("Camera permission granted.")
             handleCommandIntent(intent)
         } else {
@@ -160,7 +167,20 @@ class MainActivity : Activity() {
     }
 
     fun handleCommandIntent(intent: Intent?) {
-        if (intent == null || checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+        if (intent == null) {
+            return
+        }
+        if (
+            intent.action == TaffSensorService.ACTION_START ||
+            intent.action == TaffSensorService.ACTION_STOP ||
+            intent.getBooleanExtra(EXTRA_SENSOR_ONLY, false)
+        ) {
+            startTaffSensorService(intent)
+            if (intent.getBooleanExtra(EXTRA_SENSOR_ONLY, false)) {
+                return
+            }
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             return
         }
         Log.i(LOG_TAG, "Command intent action=${intent.action}")
@@ -205,12 +225,30 @@ class MainActivity : Activity() {
         Log.i(LOG_TAG, text.trimEnd())
     }
 
+    private fun startTaffSensorService(source: Intent) {
+        val serviceIntent = Intent(this, TaffSensorService::class.java).apply {
+            action = if (source.action == TaffSensorService.ACTION_STOP) {
+                TaffSensorService.ACTION_STOP
+            } else {
+                TaffSensorService.ACTION_START
+            }
+            source.extras?.let { putExtras(it) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+        appendStatus("Sensor service command: ${serviceIntent.action}")
+    }
+
     companion object {
         const val CAMERA_REQUEST = 1001
         const val ACTION_START = "com.tafftracker.taffcam.START"
         const val ACTION_STOP = "com.tafftracker.taffcam.STOP"
         const val EXTRA_START = "taff_start"
         const val EXTRA_STOP = "taff_stop"
+        const val EXTRA_SENSOR_ONLY = "sensor_only"
         const val COMMAND_START = "start"
         const val COMMAND_STOP = "stop"
         const val LOG_TAG = "TaffCam"

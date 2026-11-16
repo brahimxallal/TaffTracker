@@ -2,6 +2,9 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FLASHLIGHT" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
 
     <uses-feature android:name="android.hardware.camera" android:required="true" />
 
@@ -25,7 +28,13 @@
             <intent-filter>
                 <action android:name="com.tafftracker.taffcam.START" />
                 <action android:name="com.tafftracker.taffcam.STOP" />
+                <action android:name="com.tafftracker.taffcam.START_SENSORS" />
+                <action android:name="com.tafftracker.taffcam.STOP_SENSORS" />
             </intent-filter>
         </receiver>
+        <service
+            android:name=".TaffSensorService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
     </application>
 </manifest>
