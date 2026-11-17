@@ -41,7 +41,12 @@ class WindowsTimerResolution:
             return self
 
         try:
-            winmm = self._winmm if self._winmm is not None else ctypes.WinDLL("winmm")
+            if self._winmm is not None:
+                winmm = self._winmm
+            elif sys.platform == "win32":
+                winmm = ctypes.WinDLL("winmm")
+            else:
+                return self
             result = winmm.timeBeginPeriod(self.period_ms)
         except (AttributeError, OSError) as exc:
             LOGGER.warning("timeBeginPeriod(%d) unavailable: %s", self.period_ms, exc)

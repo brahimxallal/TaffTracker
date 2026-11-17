@@ -12,12 +12,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
   android:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
@@ -34,6 +34,6 @@ jobs:
         working-directory: android/taffcam/gradle/wrapper
         run: sha256sum --check gradle-wrapper.jar.sha256
       - name: Install pinned Android SDK components
-        run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0'
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;34.0.0"'
       - name: Test, lint, and build
         run: bash ./gradlew --no-daemon --console=plain :protocol-tests:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
