@@ -39,6 +39,7 @@ Desktop.ini
 
 # --- TensorRT engines (large, machine-specific) ---
 engines/*.engine
+engines/*.engine.json
 engines/*.onnx
 
 # --- Models (large, tracked via LFS or downloaded) ---
