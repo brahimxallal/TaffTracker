@@ -678,12 +678,15 @@ def test_open_capture_uses_droidcam_direct_source(monkeypatch) -> None:
 @pytest.mark.unit
 def test_open_capture_uses_scrcpy_source(monkeypatch) -> None:
     created_configs = []
+    discovery_states = []
 
     class _FakeScrcpySource:
         last_error = None
 
-        def __init__(self, config):
+        def __init__(self, config, *, discovery_state, stop_event):
             created_configs.append(config)
+            discovery_states.append(discovery_state)
+            self.stop_event = stop_event
             self.released = False
 
         def isOpened(self):
@@ -719,6 +722,16 @@ def test_open_capture_uses_scrcpy_source(monkeypatch) -> None:
     assert runtime.camera_high_speed is True
     assert runtime.max_fps == 60.0
     assert runtime.video_codec == "h265"
+    assert result.stop_event is process._shutdown_event
+    from src.adb_discovery import ConnectedDevice
+
+    pinned = ConnectedDevice("192.0.2.1:40000", "PHONE_A", "phone-a", True)
+    discovery_states[0].selected = pinned
+    result.release()
+    replacement = process._open_capture()
+    assert replacement is not result
+    assert discovery_states[1] is discovery_states[0]
+    assert discovery_states[1].selected is pinned
 
 
 # --- run() loop tests ---
@@ -1158,6 +1171,42 @@ def test_run_exception_reports_error(monkeypatch) -> None:
     report = error_queue.get(timeout=1.0)
     assert "no camera" in report.summary
     ring_buffer.cleanup()
+
+
+@pytest.mark.unit
+def test_stop_during_adb_discovery_is_normal_shutdown(monkeypatch, tmp_path) -> None:
+    from src.capture import scrcpy
+
+    ring_buffer, write_index = SharedRingBuffer.create((4, 4, 3), num_slots=2)
+    error_queue = mp.Queue()
+    shutdown_event = mp.Event()
+    capture_done = mp.Event()
+    proc = CaptureProcess(
+        layout=ring_buffer.layout,
+        write_index=write_index,
+        source="0",
+        camera_config=CameraConfig(width=4, height=4, source_backend="scrcpy"),
+        capture_done_event=capture_done,
+        shutdown_event=shutdown_event,
+        error_queue=error_queue,
+    )
+    monkeypatch.setattr(scrcpy, "resolve_scrcpy_tools", lambda _: ("adb", tmp_path / "server"))
+
+    def adb(self, executable, args, **kwargs):
+        if args == ["mdns", "services"]:
+            shutdown_event.set()
+        return ""
+
+    reports = []
+    monkeypatch.setattr(scrcpy.ScrcpyCaptureSource, "_run_adb", adb)
+    monkeypatch.setattr(proc, "_report_error", lambda exc: reports.append(exc))
+    try:
+        proc.run()
+        assert shutdown_event.is_set() and capture_done.is_set()
+        assert not reports
+    finally:
+        ring_buffer.cleanup()
+        error_queue.close()
 
 
 @pytest.mark.unit

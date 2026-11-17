@@ -21,6 +21,18 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from src.adb_discovery import (
+    AdbDevice as AdbDevice,
+)
+from src.adb_discovery import (
+    AdbDiscoveryCancelled,
+    AdbDiscoveryError,
+    AdbDiscoveryState,
+    StopEvent,
+    discover_device,
+    parse_devices,
+    parse_services,
+)
 from src.calibration.camera_model import FrameGeometry
 from src.config import ScrcpyConfig
 from src.scrcpy_options import select_camera_mode, validate_camera_rate
@@ -61,14 +73,6 @@ _CODEC_ID_TO_PYAV: dict[bytes, str] = {
 
 class ScrcpyStreamError(RuntimeError):
     """Raised when scrcpy ADB setup, handshake, or packet framing fails."""
-
-
-@dataclass(frozen=True, slots=True)
-class AdbDevice:
-    serial: str
-    state: str
-    is_tcpip: bool
-    details: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,52 +274,13 @@ def resolve_scrcpy_tools(config: ScrcpyRuntimeConfig) -> tuple[str, Path]:
 
 
 def parse_adb_devices(output: str) -> list[AdbDevice]:
-    """Parse ``adb devices -l`` output into structured device entries."""
-    devices: list[AdbDevice] = []
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("List of devices"):
-            continue
-        parts = line.split(None, 2)
-        if len(parts) < 2:
-            continue
-        serial, state = parts[0], parts[1]
-        details = parts[2] if len(parts) > 2 else ""
-        is_tcpip = (":" in serial or "_adb-tls-connect._tcp" in serial) and not serial.startswith(
-            "emulator-"
-        )
-        devices.append(AdbDevice(serial=serial, state=state, is_tcpip=is_tcpip, details=details))
-    return devices
+    """Compatibility entry point for the shared ADB device parser."""
+    return parse_devices(output)
 
 
 def parse_adb_mdns_services(output: str) -> list[str]:
-    """Parse ``adb mdns services`` output into connectable ``host:port`` endpoints."""
-    tls_connect: list[str] = []
-    legacy_adb: list[str] = []
-    seen: set[str] = set()
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("List of "):
-            continue
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        service_type = parts[1].rstrip(".").lower()
-        if service_type not in ("_adb-tls-connect._tcp", "_adb._tcp"):
-            continue
-        endpoint = parts[2]
-        host, sep, port_str = endpoint.rpartition(":")
-        if not sep or not host or not port_str.isdigit():
-            continue
-        port = int(port_str)
-        if not (1 <= port <= 65535) or endpoint in seen:
-            continue
-        seen.add(endpoint)
-        if service_type == "_adb-tls-connect._tcp":
-            tls_connect.append(endpoint)
-        else:
-            legacy_adb.append(endpoint)
-    return [*tls_connect, *legacy_adb]
+    """Compatibility view of advertised connectable endpoints."""
+    return [service.endpoint for service in parse_services(output)]
 
 
 def select_adb_device(
@@ -512,9 +477,15 @@ class ScrcpyCaptureSource:
         *,
         decoder: ScrcpyDecodeAdapter | None = None,
         connect_on_init: bool = True,
+        discovery_state: AdbDiscoveryState | None = None,
+        stop_event: StopEvent | None = None,
     ) -> None:
         self._config = config or ScrcpyRuntimeConfig()
         self._requested_config = self._config
+        self._discovery_state = (
+            discovery_state if discovery_state is not None else AdbDiscoveryState()
+        )
+        self._discovery_stop = stop_event
         self._remote_server_path = f"/data/local/tmp/taff-scrcpy-{secrets.token_hex(4)}.jar"
         self._active_scid: str | None = None
         self._injected_decoder = decoder is not None
@@ -670,37 +641,22 @@ class ScrcpyCaptureSource:
         validate_camera_rate(self._config)
         adb_exe, server_path = resolve_scrcpy_tools(self._config)
         self._adb_exe = adb_exe
-        devices_out = self._run_adb(adb_exe, ["devices", "-l"], timeout_s=5.0)
-        devices = parse_adb_devices(devices_out)
-        matching = [
-            d
-            for d in devices
-            if d.state == "device"
-            and (self._config.connection_mode != "tcpip" or d.is_tcpip)
-            and (not self._config.adb_serial or d.serial == self._config.adb_serial)
-        ]
-        if self._config.connection_mode != "usb" and not matching:
-            if self._config.tcpip_target:
-                try:
-                    self._ensure_tcpip_connected(adb_exe, self._config.tcpip_target)
-                except (OSError, subprocess.SubprocessError, ScrcpyStreamError):
-                    LOGGER.debug("Configured wireless endpoint unavailable; checking discovery")
-            devices_out = self._run_adb(adb_exe, ["devices", "-l"], timeout_s=5.0)
-            devices = parse_adb_devices(devices_out)
-            if not any(
-                d.state == "device"
-                and d.is_tcpip
-                and (not self._config.adb_serial or d.serial == self._config.adb_serial)
-                for d in devices
-            ):
-                self._try_auto_connect_mdns(adb_exe)
-            devices_out = self._run_adb(adb_exe, ["devices", "-l"], timeout_s=5.0)
-            devices = parse_adb_devices(devices_out)
-        serial = select_adb_device(
-            devices,
-            adb_serial=self._config.adb_serial,
-            connection_mode=self._config.connection_mode,
-        )
+        try:
+            selected = discover_device(
+                lambda args, *, timeout_s: self._run_adb(adb_exe, args, timeout_s=timeout_s),
+                connection_mode=self._config.connection_mode,
+                adb_serial=self._config.adb_serial,
+                tcpip_target=self._config.tcpip_target,
+                timeout_s=self._config.connect_timeout_s,
+                require_camera=self._config.video_source == "camera",
+                pinned=self._discovery_state.selected,
+                stop=self._discovery_stop,
+            )
+        except AdbDiscoveryCancelled:
+            raise
+        except AdbDiscoveryError as exc:
+            raise ScrcpyStreamError(str(exc)) from exc
+        serial = selected.serial
         self._active_serial = serial
 
         self._run_adb(
@@ -734,6 +690,7 @@ class ScrcpyCaptureSource:
             try:
                 sock = self._connect_via_reverse(adb_exe, serial, scid)
                 self._finish_handshake(sock, expect_dummy_byte=False)
+                self._discovery_state.selected = selected
                 return
             except (OSError, EOFError, subprocess.SubprocessError, ScrcpyStreamError) as exc:
                 self._close_session()
@@ -750,28 +707,7 @@ class ScrcpyCaptureSource:
 
         sock = self._connect_via_forward(adb_exe, serial, scid)
         self._finish_handshake(sock, expect_dummy_byte=True)
-
-    def _ensure_tcpip_connected(self, adb_exe: str, target: str) -> None:
-        devices = parse_adb_devices(self._run_adb(adb_exe, ["devices", "-l"], timeout_s=5.0))
-        if any(d.serial == target and d.state == "device" for d in devices):
-            return
-        self._run_adb(adb_exe, ["connect", target], timeout_s=8.0)
-
-    def _try_auto_connect_mdns(self, adb_exe: str) -> None:
-        try:
-            mdns_out = self._run_adb(adb_exe, ["mdns", "services"], timeout_s=4.0)
-        except (OSError, subprocess.SubprocessError, ScrcpyStreamError):
-            return
-        targets = parse_adb_mdns_services(mdns_out)
-        if len(targets) > 1:
-            raise ScrcpyStreamError(
-                "Multiple wireless services found; configure scrcpy.tcpip_target"
-            )
-        for target in targets:
-            try:
-                self._run_adb(adb_exe, ["connect", target], timeout_s=5.0)
-            except (OSError, subprocess.SubprocessError, ScrcpyStreamError):
-                continue
+        self._discovery_state.selected = selected
 
     def _connect_via_reverse(self, adb_exe: str, serial: str, scid: str) -> socket.socket:
         listener = socket.create_server(("127.0.0.1", int(self._config.port)))

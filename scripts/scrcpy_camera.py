@@ -17,6 +17,7 @@ from pathlib import Path
 
 from yaml import YAMLError
 
+from src.adb_discovery import AdbDiscoveryError, discover_device
 from src.config import ScrcpyConfig
 from src.scrcpy_options import build_preview_args, select_camera_mode
 
@@ -122,60 +123,19 @@ def resolve_client(config: ScrcpyConfig, root: Path) -> tuple[str, dict[str, str
 
 
 def select_device(adb: str, config: ScrcpyConfig, env: dict) -> str:
-    def candidates() -> list[str]:
-        devices = []
-        for line in query([adb, "devices", "-l"], env, timeout=5).splitlines():
-            parts = line.split()
-            if len(parts) < 2 or parts[1] != "device":
-                continue
-            serial = parts[0]
-            wireless = ":" in serial or "_adb-tls-connect._tcp" in serial
-            if config.adb_serial:
-                if serial == config.adb_serial:
-                    if (config.connection_mode == "usb" and wireless) or (
-                        config.connection_mode == "tcpip" and not wireless
-                    ):
-                        raise ValueError("Requested device conflicts with connection_mode")
-                    devices.append(serial)
-                continue
-            if config.connection_mode == "auto" or wireless == (config.connection_mode != "usb"):
-                devices.append(serial)
-        if config.connection_mode == "auto" and not config.adb_serial:
-            usb = [
-                serial
-                for serial in devices
-                if ":" not in serial and "_adb-tls-connect._tcp" not in serial
-            ]
-            return usb or devices
-        return devices
-
-    devices = candidates()
-    if not devices and config.connection_mode != "usb":
-        if config.tcpip_target:
-            try:
-                query([adb, "connect", config.tcpip_target], env, timeout=8)
-            except (ValueError, subprocess.TimeoutExpired):
-                pass
-            devices = candidates()
-        if not devices:
-            services = query([adb, "mdns", "services"], env, timeout=5)
-            endpoints = {
-                p[2]
-                for line in services.splitlines()
-                if len(p := line.split()) >= 3 and p[1].rstrip(".") == "_adb-tls-connect._tcp"
-            }
-            if len(endpoints) == 1:
-                query([adb, "connect", endpoints.pop()], env, timeout=8)
-                devices = candidates()
-    if len(devices) > 1:
-        raise ValueError("Multiple Android devices match. Set scrcpy.adb_serial explicitly.")
-    if not devices:
-        raise ValueError(
-            "No matching Android device is connected. Enable Wireless debugging on the "
-            "same Wi-Fi, pair with adb if needed, and connect its current IP:port. "
-            "Then retry; camera mode requires Android 12+."
+    print(f"Finding available Android devices (up to {config.connect_timeout_s:g}s)...", flush=True)
+    try:
+        selected = discover_device(
+            lambda args, *, timeout_s: query([adb, *args], env, timeout=timeout_s),
+            connection_mode=config.connection_mode,
+            adb_serial=config.adb_serial,
+            tcpip_target=config.tcpip_target,
+            timeout_s=config.connect_timeout_s,
         )
-    return devices[0]
+    except AdbDiscoveryError as exc:
+        raise ValueError(str(exc)) from exc
+    print(f"Using {'wireless' if selected.is_tcpip else 'USB'} Android device: {selected.serial}")
+    return selected.serial
 
 
 def stop_preview(process: subprocess.Popen) -> None:

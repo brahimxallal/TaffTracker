@@ -9,6 +9,7 @@ from traceback import format_exc
 import cv2
 import numpy as np
 
+from src.adb_discovery import AdbDiscoveryCancelled, AdbDiscoveryState
 from src.calibration.camera_model import FrameGeometry
 from src.capture.droidcam import (
     DroidCamDirectCaptureSource,
@@ -64,6 +65,7 @@ class CaptureProcess(mp.Process):
         self._phone_camera_config = phone_camera_config or PhoneCameraConfig()
         self._droidcam_config = droidcam_config or DroidCamConfig()
         self._scrcpy_config = scrcpy_config or ScrcpyConfig()
+        self._scrcpy_discovery_state = AdbDiscoveryState()
         self._capture_factory = capture_factory
         self._frame_count = 0
         self._last_log_time = time.perf_counter()
@@ -316,6 +318,8 @@ class CaptureProcess(mp.Process):
                     )
                     self._frame_count = 0
                     self._last_log_time = current_time
+        except AdbDiscoveryCancelled:
+            LOGGER.info("Camera discovery stopped")
         except BaseException as exc:
             LOGGER.exception("Capture process failed")
             self._report_error(exc)
@@ -338,7 +342,11 @@ class CaptureProcess(mp.Process):
                     "scrcpy.angle must be 0 or unset for calibrated aiming; "
                     "arbitrary-angle geometry is unsupported"
                 )
-            capture = ScrcpyCaptureSource(ScrcpyRuntimeConfig.from_config(self._scrcpy_config))
+            capture = ScrcpyCaptureSource(
+                ScrcpyRuntimeConfig.from_config(self._scrcpy_config),
+                discovery_state=self._scrcpy_discovery_state,
+                stop_event=self._shutdown_event,
+            )
             if not capture.isOpened():
                 detail = f": {capture.last_error}" if capture.last_error else ""
                 capture.release()

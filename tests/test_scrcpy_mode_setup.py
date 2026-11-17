@@ -38,6 +38,12 @@ def test_camera_modes_are_selected_before_server_start_and_usb_ignores_stale_wif
         calls.append(args)
         if args == ["devices", "-l"]:
             return "List of devices attached\nusb-device device\n"
+        if args[-3:] == ["shell", "getprop", "ro.serialno"]:
+            return "PHONE_A"
+        if args[-3:] == ["shell", "getprop", "ro.build.version.sdk"]:
+            return "34"
+        if args[-4:] == ["shell", "pm", "list", "features"]:
+            return "feature:android.hardware.camera.any"
         if "shell" in args:
             assert "list_camera_sizes=true" in args[-1]
             return (
@@ -53,6 +59,7 @@ def test_camera_modes_are_selected_before_server_start_and_usb_ignores_stale_wif
     source._connect()
     assert source._config.camera_fps == 120
     assert source._config.camera_high_speed
+    assert source._discovery_state.selected.identity == "PHONE_A"
     assert not any("connect" in args or "pkill" in str(args) for args in calls)
 
 
@@ -77,10 +84,19 @@ def test_wireless_discovery_runs_even_when_usb_is_online(monkeypatch, tmp_path):
     def adb(_, args, **kwargs):
         if args == ["devices", "-l"]:
             return "usb-device device\n" + ("192.0.2.1:5555 device\n" if discovered else "")
+        if args == ["mdns", "services"]:
+            return "phone _adb-tls-connect._tcp 192.0.2.1:5555"
+        if args[0] == "connect":
+            discovered.append(True)
+        if args[-3:] == ["shell", "getprop", "ro.serialno"]:
+            return "PHONE_A"
+        if args[-3:] == ["shell", "getprop", "ro.build.version.sdk"]:
+            return "34"
+        if args[-4:] == ["shell", "pm", "list", "features"]:
+            return "feature:android.hardware.camera.any"
         return ""
 
     monkeypatch.setattr(source, "_run_adb", adb)
-    monkeypatch.setattr(source, "_try_auto_connect_mdns", lambda _: discovered.append(True))
     monkeypatch.setattr(source, "_connect_via_reverse", lambda *a: object())
     monkeypatch.setattr(source, "_finish_handshake", lambda *a, **k: None)
     source._connect()
@@ -97,6 +113,10 @@ def test_reverse_failure_restores_private_jar_before_forward_retry(monkeypatch, 
 
     def adb(_, args, **kwargs):
         commands.append(args)
+        if args[-3:] == ["shell", "getprop", "ro.build.version.sdk"]:
+            return "34"
+        if args[-4:] == ["shell", "pm", "list", "features"]:
+            return "feature:android.hardware.camera.any"
         return "usb-device device\n" if args == ["devices", "-l"] else ""
 
     def reverse(*args):
@@ -113,7 +133,7 @@ def test_reverse_failure_restores_private_jar_before_forward_retry(monkeypatch, 
     monkeypatch.setattr(source, "_finish_handshake", lambda *a, **k: None)
     monkeypatch.setattr(scrcpy.subprocess, "run", lambda cmd, **kwargs: commands.append(cmd))
     source._connect()
-    cleanups = [cmd[-1] for cmd in commands if "shell" in cmd]
+    cleanups = [cmd[-1] for cmd in commands if "shell" in cmd and "pkill" in cmd[-1]]
     assert len(cleanups) == 1
     assert f"scid={source._active_scid}" in cleanups[0]
     assert source._remote_server_path in cleanups[0]

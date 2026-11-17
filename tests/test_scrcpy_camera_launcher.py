@@ -4,6 +4,21 @@ from scripts import scrcpy_camera
 from src.config import ScrcpyConfig
 
 
+def adb_query(devices):
+    def query(command, *args, **kwargs):
+        if command == ["adb", "devices", "-l"]:
+            return devices
+        if command[-3:] == ["shell", "getprop", "ro.serialno"]:
+            return command[2]
+        if command[-3:] == ["shell", "getprop", "ro.build.version.sdk"]:
+            return "34"
+        if command[-4:] == ["shell", "pm", "list", "features"]:
+            return "feature:android.hardware.camera.any"
+        pytest.fail(f"Unexpected ADB query: {command}")
+
+    return query
+
+
 def test_fps_guard_ignores_startup_but_rejects_sustained_30():
     monitor = scrcpy_camera.FpsMonitor()
     for _ in range(3):
@@ -68,14 +83,15 @@ def test_tools_use_configured_bundle_and_matching_adb(tmp_path, monkeypatch):
     assert env["ADB"] == str(bundle / "adb.exe")
 
 
-def test_wireless_device_ambiguity_does_not_choose_first(monkeypatch):
+def test_multiple_wireless_devices_are_selected_deterministically(monkeypatch):
     monkeypatch.setattr(
         scrcpy_camera,
         "query",
-        lambda *a, **k: "List of devices attached\n192.0.2.1:5555 device\n192.0.2.2:5555 device\n",
+        adb_query("List of devices attached\n192.0.2.1:5555 device\n192.0.2.2:5555 device\n"),
     )
-    with pytest.raises(ValueError, match="Multiple"):
-        scrcpy_camera.select_device("adb", ScrcpyConfig(tcpip_target=None), {})
+    assert (
+        scrcpy_camera.select_device("adb", ScrcpyConfig(tcpip_target=None), {}) == "192.0.2.1:5555"
+    )
 
 
 @pytest.mark.parametrize("mode,serial", [("tcpip", "usb-device"), ("usb", "192.0.2.1:5555")])
@@ -89,18 +105,13 @@ def test_explicit_device_respects_transport(monkeypatch, mode, serial):
 
 @pytest.mark.parametrize("wireless", ["", "192.0.2.5:5555 device\n"])
 def test_auto_transport_prefers_usb_like_tracking_without_discovery(monkeypatch, wireless):
-    def query(command, *args, **kwargs):
-        assert command == ["adb", "devices", "-l"]
-        return "USB123 device\n" + wireless
-
-    monkeypatch.setattr(scrcpy_camera, "query", query)
+    monkeypatch.setattr(scrcpy_camera, "query", adb_query("USB123 device\n" + wireless))
     assert scrcpy_camera.select_device("adb", ScrcpyConfig(), {}) == "USB123"
 
 
-def test_auto_transport_rejects_multiple_usb_devices(monkeypatch):
-    monkeypatch.setattr(scrcpy_camera, "query", lambda *a, **k: "USB1 device\nUSB2 device\n")
-    with pytest.raises(ValueError, match="Multiple"):
-        scrcpy_camera.select_device("adb", ScrcpyConfig(), {})
+def test_auto_transport_selects_multiple_usb_devices_without_prompt(monkeypatch):
+    monkeypatch.setattr(scrcpy_camera, "query", adb_query("USB1 device\nUSB2 device\n"))
+    assert scrcpy_camera.select_device("adb", ScrcpyConfig(), {}) == "USB1"
 
 
 def test_repeated_interrupts_during_cleanup_still_reap_owned_child():

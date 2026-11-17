@@ -72,9 +72,22 @@ buffering, and automatic selection of the highest reported camera rate from
 60 to 120 FPS at that size. Native preview uses scrcpy 5.0.1 hardware decoding
 when available. It requires Python 3.12 and the project configuration dependencies,
 but does not load CUDA, TensorRT or a tracking model.
-Both paths honor `connection_mode`: `auto` prefers USB if connected, `tcpip`
-requires wireless, and `usb` requires USB. Set `adb_serial` when several phones
-are connected.
+Both paths automatically discover local wireless ADB connection services and
+retry for up to `connect_timeout_s` (15 seconds by default). They connect
+advertised phones concurrently, then use only an authorized online device;
+`tcpip_target` is an optional fallback rather than a required fixed IP/port.
+Camera discovery checks for Android 12+ and camera hardware, skipping devices
+such as TV boxes that cannot supply a camera stream.
+Enable Wireless debugging and pair the phone with this PC once. Discovery
+requires the phone's mDNS announcements to reach the PC on the local network.
+
+`connection_mode: auto` prefers USB if connected, `tcpip` requires wireless,
+and `usb` skips network discovery. With several available phones, selection is
+stable by physical serial/transport; `adb_serial` overrides it. Tracking pins
+the chosen phone for the session and verifies its physical serial when its IP
+or port changes, including when the capture source is reopened. If that phone
+disappears, it waits for that phone instead of switching cameras. No device
+credentials are read or stored by the tracker, and pairing is handled by ADB.
 
 ```powershell
 .\launch.bat scrcpy modes                         # Cameras, sizes, rates, hardware encoders

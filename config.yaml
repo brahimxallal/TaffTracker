@@ -30,7 +30,7 @@ scrcpy:
   server_version: "5.0.1"
   adb_serial: null         # null = auto-select connected ADB device (USB preferred, else wireless TCP/IP)
   connection_mode: auto    # auto | tcpip | usb
-  tcpip_target: "192.168.100.29:36273" # Auto-reconnects Wireless ADB when offline
+  tcpip_target: null       # Automatic local mDNS discovery; optional explicit IP:port fallback
   video_source: camera     # camera | display
   camera_id: "0"           # "0" = rear main sensor (supports 1280x720 @ 120 FPS high-speed on Redmi)
   camera_facing: back      # Used only when camera_id is null (back | front | external)

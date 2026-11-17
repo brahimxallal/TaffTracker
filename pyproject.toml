@@ -96,6 +96,7 @@ ignore_missing_imports = true
 # imported modules retain their types without making legacy diagnostics advisory.
 follow_imports = "silent"
 files = [
+    "src/adb_discovery.py",
     "src/shared/protocol.py",
     "src/shared/types.py",
     "src/shared/windows_timer.py",
