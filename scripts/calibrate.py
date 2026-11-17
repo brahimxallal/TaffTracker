@@ -28,11 +28,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import signal
 import sys
 import time
-from math import degrees, radians, tan
+from math import degrees, isfinite, radians, tan
 from pathlib import Path
 
 import cv2
@@ -40,7 +38,9 @@ import numpy as np
 import serial
 
 sys.path.insert(0, ".")
+from src.calibration.record import update_record
 from src.config import LaserConfig
+from src.config_loader import _parse_bool, load_yaml_config
 from src.laser.detector import LaserDetector
 from src.shared.protocol import (
     CAL_CMD_GET_OFFSETS,
@@ -49,6 +49,7 @@ from src.shared.protocol import (
     FLAG_LASER_ON,
     FLAG_TARGET_ACQUIRED,
     HEADER_CAL,
+    STATE_LOST,
     STATE_MEASUREMENT,
     decode_cal_response,
     encode_cal_get_offsets,
@@ -90,6 +91,51 @@ _gpu_checked = False
 class Transport:
     """Thin wrapper around the serial transport used by calibration."""
 
+    def __init__(self) -> None:
+        self._sequence = 0
+        self._quiet_until_ns = time.perf_counter_ns() + 2_100_000_000
+        self._tracking_ready = False
+
+    @property
+    def next_sequence(self) -> int:
+        return self._sequence
+
+    def send_tracking(self, pan: float, tilt: float, *, laser_on: bool) -> int:
+        if not self._tracking_ready:
+            remaining_s = (self._quiet_until_ns - time.perf_counter_ns()) / 1e9
+            if remaining_s > 0:
+                time.sleep(remaining_s)
+            # The receiver confirms a fresh epoch from two forward candidates.
+            # Both bootstrap commands leave auxiliary outputs disarmed.
+            self._write_tracking(0, 0, laser_on=False, safe=True)
+            time.sleep(SEND_INTERVAL_MS / 1000)
+            self._write_tracking(0, 0, laser_on=False, safe=True)
+            self._tracking_ready = True
+        return self._write_tracking(pan, tilt, laser_on=laser_on)
+
+    def _write_tracking(
+        self, pan: float, tilt: float, *, laser_on: bool, safe: bool = False
+    ) -> int:
+        state = STATE_LOST if safe else STATE_MEASUREMENT | FLAG_TARGET_ACQUIRED
+        if laser_on:
+            state |= FLAG_LASER_ON
+        packet = encode_packet_v2(
+            sequence=self._sequence,
+            timestamp_ms=time.perf_counter_ns() // 1_000_000,
+            pan=int(round(pan * 100)),
+            tilt=int(round(tilt * 100)),
+            pan_vel=0,
+            tilt_vel=0,
+            confidence=0 if safe else 255,
+            state=state,
+            quality=0 if safe else 255,
+            latency=0 if safe else 1,
+        )
+        # A failed write may have partly reached the receiver; never reuse it.
+        self._sequence = (self._sequence + 1) & 0xFFFF
+        self.write(packet)
+        return self._sequence
+
     def write(self, data: bytes) -> None:
         raise NotImplementedError
 
@@ -104,6 +150,7 @@ class SerialTransport(Transport):
     def __init__(self, port: str, baud: int) -> None:
         print(f"  Opening {port} at {baud}...")
         self._ser = serial.Serial(port, baud, timeout=0.01)
+        super().__init__()
         time.sleep(0.3)
 
     def write(self, data: bytes) -> None:
@@ -147,35 +194,26 @@ def _check_gpu() -> bool:
 
 
 def send_angles(
-    ser: Transport, pan_deg: float, tilt_deg: float, seq: int, *, laser_on: bool = True
-) -> None:
-    """Send a v2 protocol packet with given pan/tilt degrees."""
-    state = STATE_MEASUREMENT | FLAG_TARGET_ACQUIRED
-    if laser_on:
-        state |= FLAG_LASER_ON
-    pkt = encode_packet_v2(
-        sequence=seq & 0xFFFF,
-        timestamp_ms=int(time.time() * 1000) & 0xFFFFFFFF,
-        pan=int(round(pan_deg * 100)),
-        tilt=int(round(tilt_deg * 100)),
-        pan_vel=0,
-        tilt_vel=0,
-        confidence=255,
-        state=state,
-        quality=255,
-        latency=1,
-    )
-    ser.write(pkt)
+    ser: Transport,
+    pan_deg: float,
+    tilt_deg: float,
+    seq: int | None = None,
+    *,
+    laser_on: bool = True,
+) -> int:
+    """Send in the transport-owned epoch; legacy ``seq`` cannot reset it."""
+    return ser.send_tracking(pan_deg, tilt_deg, laser_on=laser_on)
 
 
-def hold_position(ser: Transport, pan: float, tilt: float, duration_ms: int, seq: int) -> int:
+def hold_position(
+    ser: Transport, pan: float, tilt: float, duration_ms: int, seq: int | None = None
+) -> int:
     """Send keep-alive packets for duration_ms. Returns updated sequence."""
     start = time.perf_counter()
     while (time.perf_counter() - start) * 1000 < duration_ms:
-        send_angles(ser, pan, tilt, seq)
-        seq += 1
+        seq = send_angles(ser, pan, tilt, seq)
         time.sleep(SEND_INTERVAL_MS / 1000)
-    return seq
+    return ser.next_sequence
 
 
 def make_laser_detector() -> LaserDetector:
@@ -226,9 +264,14 @@ def parse_jog_key(raw_key: int) -> tuple[float, float]:
 
 def save_limits_json(limits: dict) -> None:
     """Write servo_limits.json (backward compat)."""
-    LIMITS_PATH.parent.mkdir(parents=True, exist_ok=True)
     limits["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    LIMITS_PATH.write_text(json.dumps(limits, indent=2), encoding="utf-8")
+    fov, _, _ = load_config_values()
+    update_record(
+        LIMITS_PATH,
+        limits,
+        source="firmware_nvs_confirmed",
+        geometry={"hfov_deg": fov},
+    )
 
 
 def load_config_values() -> tuple[float, bool, bool]:
@@ -237,16 +280,16 @@ def load_config_values() -> tuple[float, bool, bool]:
     invert_pan = False
     invert_tilt = False
     if CONFIG_PATH.exists():
-        import yaml
-
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+        data = load_yaml_config(CONFIG_PATH)
         cam = data.get("camera", {})
-        if cam.get("fov"):
-            fov = float(cam["fov"])
+        if cam.get("fov") is not None:
+            raw_fov = cam["fov"]
+            if type(raw_fov) not in (int, float) or not isfinite(raw_fov) or not 0 < raw_fov < 180:
+                raise ValueError("Invalid camera.fov; expected finite 0 < FOV < 180 degrees")
+            fov = float(raw_fov)
         gimbal = data.get("gimbal", {})
-        invert_pan = bool(gimbal.get("invert_pan", False))
-        invert_tilt = bool(gimbal.get("invert_tilt", False))
+        invert_pan = _parse_bool(gimbal.get("invert_pan", False), "gimbal.invert_pan")
+        invert_tilt = _parse_bool(gimbal.get("invert_tilt", False), "gimbal.invert_tilt")
     return fov, invert_pan, invert_tilt
 
 
@@ -297,7 +340,14 @@ def write_offsets_and_confirm(ser: Transport, pan: float, tilt: float) -> bool:
     decoded = decode_cal_response(response)
     if decoded is None:
         return False
-    return abs(decoded.pan_offset_deg - pan) <= 0.01 and abs(decoded.tilt_offset_deg - tilt) <= 0.01
+    if abs(decoded.pan_offset_deg - pan) > 0.01 or abs(decoded.tilt_offset_deg - tilt) > 0.01:
+        return False
+    effective = read_current_offsets(ser)
+    return (
+        effective is not None
+        and abs(effective[0] - pan) <= 0.01
+        and abs(effective[1] - tilt) <= 0.01
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -370,8 +420,7 @@ def detect_laser_differential(
     # Laser OFF: capture background
     start = time.perf_counter()
     while (time.perf_counter() - start) * 1000 < settle_ms:
-        send_angles(ser, pan, tilt, seq, laser_on=False)
-        seq += 1
+        seq = send_angles(ser, pan, tilt, seq, laser_on=False)
         cap.grab()
         time.sleep(SEND_INTERVAL_MS / 1000)
     for _ in range(3):
@@ -381,8 +430,7 @@ def detect_laser_differential(
     # Laser ON: capture foreground
     start = time.perf_counter()
     while (time.perf_counter() - start) * 1000 < settle_ms:
-        send_angles(ser, pan, tilt, seq, laser_on=True)
-        seq += 1
+        seq = send_angles(ser, pan, tilt, seq, laser_on=True)
         cap.grab()
         time.sleep(SEND_INTERVAL_MS / 1000)
     for _ in range(3):
@@ -511,7 +559,7 @@ def calibrate(ser: Transport, cap: cv2.VideoCapture, auto: bool = False) -> dict
     detector = make_laser_detector()
     fov, invert_pan, invert_tilt = load_config_values()
 
-    pan, tilt, seq = 0.0, 0.0, 0
+    pan, tilt, seq = 0.0, 0.0, ser.next_sequence
     img_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     img_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cx_target, cy_target = img_w / 2.0, img_h / 2.0
@@ -542,8 +590,7 @@ def calibrate(ser: Transport, cap: cv2.VideoCapture, auto: bool = False) -> dict
         if auto:
             # Wait for laser to be visible, then auto-refine immediately
             for _ in range(150):  # ~5s at 30fps
-                send_angles(ser, pan, tilt, seq, laser_on=True)
-                seq += 1
+                seq = send_angles(ser, pan, tilt, seq, laser_on=True)
                 ret, frame = cap.read()
                 if not ret:
                     time.sleep(0.01)
@@ -580,8 +627,7 @@ def calibrate(ser: Transport, cap: cv2.VideoCapture, auto: bool = False) -> dict
         else:
             # Manual jog loop
             while True:
-                send_angles(ser, pan, tilt, seq, laser_on=True)
-                seq += 1
+                seq = send_angles(ser, pan, tilt, seq, laser_on=True)
 
                 ret, frame = cap.read()
                 if not ret:
@@ -670,8 +716,7 @@ def _auto_refine(
 
         # Try HSV first (fast)
         if hsv_miss_streak < HSV_MISS_FALLBACK:
-            send_angles(ser, pan, tilt, seq, laser_on=True)
-            seq += 1
+            seq = send_angles(ser, pan, tilt, seq, laser_on=True)
             ret, frame = cap.read()
             if ret:
                 result = detector.detect(frame, roi_center=None)
@@ -690,8 +735,7 @@ def _auto_refine(
             if detection is not None:
                 hsv_miss_streak = 0
                 # Grab a frame for display
-                send_angles(ser, pan, tilt, seq, laser_on=True)
-                seq += 1
+                seq = send_angles(ser, pan, tilt, seq, laser_on=True)
                 ret, frame = cap.read()
                 if not ret:
                     frame = None
@@ -709,7 +753,8 @@ def _auto_refine(
         # Show live feedback
         if frame is not None:
             cv2.imshow(
-                win, draw_center_ui(frame, pan, tilt, detection, (ex, ey), f"AUTO {i+1}/{max_iter}")
+                win,
+                draw_center_ui(frame, pan, tilt, detection, (ex, ey), f"AUTO {i + 1}/{max_iter}"),
             )
             cv2.waitKey(1)
 
@@ -793,24 +838,11 @@ def open_camera(source: str, backend: str) -> cv2.VideoCapture:
     return cap
 
 
-def _kill_previous_instance() -> None:
-    """Kill any previous calibration/tracker instance using PID lock files."""
-    for lock in [Path("logs/.calibrate.pid"), Path("logs/.tracker.pid")]:
-        if lock.exists():
-            try:
-                old_pid = int(lock.read_text().strip())
-                if old_pid != os.getpid():
-                    os.kill(old_pid, signal.SIGTERM)
-                    time.sleep(0.5)
-                    try:
-                        os.kill(old_pid, signal.SIGTERM)
-                    except OSError:
-                        pass
-                    print(f"  Killed previous instance (PID {old_pid})")
-            except (ValueError, OSError):
-                pass
-    Path("logs").mkdir(parents=True, exist_ok=True)
-    Path("logs/.calibrate.pid").write_text(str(os.getpid()))
+def _kill_previous_instance():
+    """Compatibility name: own hardware without trusting or signalling saved PIDs."""
+    from src.runtime.instance_lock import InstanceLock, shared_lock_path
+
+    return InstanceLock(shared_lock_path("hardware")).acquire()
 
 
 def main() -> None:
@@ -833,30 +865,28 @@ def main() -> None:
     gpu = _check_gpu()
     print(f"  GPU acceleration: {'ENABLED' if gpu else 'CPU fallback'}")
 
-    ser = open_transport(args)
-    _kill_previous_instance()
+    with _kill_previous_instance():
+        ser = open_transport(args)
 
-    try:
-        if args.reset:
-            if not reset_offsets(ser):
-                sys.exit(1)
-        else:
-            cap = open_camera(args.source, args.backend)
-            try:
-                seq = 0
-                result = calibrate(ser, cap, auto=args.auto)
-                if result is None:
+        try:
+            if args.reset:
+                if not reset_offsets(ser):
                     sys.exit(1)
-                print("\n  Center calibration stage finished.\n")
+            else:
+                cap = open_camera(args.source, args.backend)
+                try:
+                    result = calibrate(ser, cap, auto=args.auto)
+                    if result is None:
+                        sys.exit(1)
+                    print("\n  Center calibration stage finished.\n")
 
-                print("  Holding gimbal at centered reference ...")
-                hold_position(ser, 0.0, 0.0, duration_ms=3000, seq=seq)
-            finally:
-                cap.release()
-                cv2.destroyAllWindows()
-    finally:
-        ser.close()
-        Path("logs/.calibrate.pid").unlink(missing_ok=True)
+                    print("  Holding gimbal at centered reference ...")
+                    hold_position(ser, 0.0, 0.0, duration_ms=3000)
+                finally:
+                    cap.release()
+                    cv2.destroyAllWindows()
+        finally:
+            ser.close()
 
 
 if __name__ == "__main__":

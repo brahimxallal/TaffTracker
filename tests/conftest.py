@@ -6,7 +6,13 @@ from unittest.mock import MagicMock
 # Stub hardware-only modules so tests collect on GPU-less machines
 for _mod in ("cuda", "cuda.bindings", "cuda.bindings.runtime", "tensorrt"):
     if _mod not in sys.modules:
-        sys.modules[_mod] = MagicMock()
+        _stub = MagicMock()
+        if _mod == "tensorrt":
+            # Explicit attributes survive pytest's monkeypatch restore logic;
+            # dynamically created MagicMock children may instead be deleted.
+            _stub.Runtime = MagicMock()
+            _stub.Logger = MagicMock()
+        sys.modules[_mod] = _stub
 
 import numpy as np
 import pytest

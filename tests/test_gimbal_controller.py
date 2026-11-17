@@ -96,9 +96,9 @@ def test_kp_far_vs_near():
         d_near = decode_packet_v2(proc_near._encode_packet(msg_near, 0))
 
         # far output should be much larger than near (8×10 vs 1×2 rates)
-        assert (
-            d_far.pan > d_near.pan * 5
-        ), f"kp_far branch not active: far={d_far.pan}, near={d_near.pan}"
+        assert d_far.pan > d_near.pan * 5, (
+            f"kp_far branch not active: far={d_far.pan}, near={d_near.pan}"
+        )
     finally:
         layout_far.cleanup()
         layout_near.cleanup()
@@ -169,9 +169,9 @@ def test_velocity_feedforward_increases_command():
         )
         d_no = decode_packet_v2(proc_no_ff._encode_packet(msg, 0))
         d_yes = decode_packet_v2(proc_with_ff._encode_packet(msg, 0))
-        assert (
-            d_yes.pan > d_no.pan
-        ), f"Feedforward did not increase command: ff={d_yes.pan}, no_ff={d_no.pan}"
+        assert d_yes.pan > d_no.pan, (
+            f"Feedforward did not increase command: ff={d_yes.pan}, no_ff={d_no.pan}"
+        )
     finally:
         layout0.cleanup()
         layout1.cleanup()
@@ -202,9 +202,9 @@ def test_predictive_lead_gated_by_speed():
         )
         d_slow_lead = decode_packet_v2(proc_slow._encode_packet(msg_slow, 0))
         d_slow_no = decode_packet_v2(proc_nolead._encode_packet(msg_slow, 0))
-        assert (
-            d_slow_lead.pan == d_slow_no.pan
-        ), f"Lead active at low speed: lead={d_slow_lead.pan}, no_lead={d_slow_no.pan}"
+        assert d_slow_lead.pan == d_slow_no.pan, (
+            f"Lead active at low speed: lead={d_slow_lead.pan}, no_lead={d_slow_no.pan}"
+        )
     finally:
         layout_slow.cleanup()
         layout_nolead.cleanup()
@@ -232,9 +232,9 @@ def test_predictive_lead_active_at_high_speed():
         d_lead = decode_packet_v2(proc_lead._encode_packet(msg, 0))
         d_no = decode_packet_v2(proc_nolead._encode_packet(msg, 0))
         # Lead adds velocity × 0.08s to error → larger command
-        assert (
-            d_lead.pan != d_no.pan
-        ), f"Lead had no effect at high speed: lead={d_lead.pan}, no_lead={d_no.pan}"
+        assert d_lead.pan != d_no.pan, (
+            f"Lead had no effect at high speed: lead={d_lead.pan}, no_lead={d_no.pan}"
+        )
     finally:
         layout_lead.cleanup()
         layout_nolead.cleanup()

@@ -17,6 +17,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import java.lang.ref.WeakReference
 
 class MainActivity : Activity() {
@@ -24,6 +25,8 @@ class MainActivity : Activity() {
     private lateinit var controller: TaffCamController
     private var resumed = false
     private var pendingCommand: String? = null
+    private val commandGeneration = PendingCommand()
+    private var postedCommand: Runnable? = null
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             handleCommandIntent(intent)
@@ -36,12 +39,12 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         controller = TaffCamController(this) { text -> runOnUiThread { appendStatus(text) } }
         setContentView(buildUi())
-        registerReceiver(
-            commandReceiver,
-            IntentFilter().apply {
-                addAction(ACTION_START)
-                addAction(ACTION_STOP)
-            }
+        val commandFilter = IntentFilter().apply {
+            addAction(ACTION_START)
+            addAction(ACTION_STOP)
+        }
+        ContextCompat.registerReceiver(
+            this, commandReceiver, commandFilter, ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
         if (
@@ -99,11 +102,13 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        cancelPendingCommand()
         controller.stop()
         super.onStop()
     }
 
     override fun onDestroy() {
+        cancelPendingCommand()
         if (activeActivity?.get() === this) activeActivity = null
         try {
             unregisterReceiver(commandReceiver)
@@ -123,6 +128,7 @@ class MainActivity : Activity() {
         val startButton = Button(this).apply {
             text = "Start 640x480"
             setOnClickListener {
+                cancelPendingCommand()
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                     controller.start()
                 } else {
@@ -133,7 +139,10 @@ class MainActivity : Activity() {
 
         val stopButton = Button(this).apply {
             text = "Stop"
-            setOnClickListener { controller.stop() }
+            setOnClickListener {
+                cancelPendingCommand()
+                controller.stop()
+            }
         }
 
         val capsButton = Button(this).apply {
@@ -202,14 +211,16 @@ class MainActivity : Activity() {
             Log.i(LOG_TAG, "Deferring command=$command until camera permission is granted")
             return
         }
-        pendingCommand = null
+        val launchIntent = intent
+        cancelPendingCommand()
         val delayMs = if (resumed) 0L else 750L
         if (!resumed) Log.i(LOG_TAG, "Running command=$command after foreground delay")
-        statusView.postDelayed({
+        val task = commandGeneration.schedule {
+            postedCommand = null
             when (command) {
                 COMMAND_START -> {
                     appendStatus("ADB start command.")
-                    controller.applyLaunchIntent(intent)
+                    controller.applyLaunchIntent(launchIntent)
                     controller.start()
                 }
                 COMMAND_STOP -> {
@@ -217,7 +228,16 @@ class MainActivity : Activity() {
                     controller.stop()
                 }
             }
-        }, delayMs)
+        }
+        postedCommand = task
+        statusView.postDelayed(task, delayMs)
+    }
+
+    private fun cancelPendingCommand() {
+        pendingCommand = null
+        commandGeneration.cancel()
+        postedCommand?.let { statusView.removeCallbacks(it) }
+        postedCommand = null
     }
 
     private fun appendStatus(text: String) {

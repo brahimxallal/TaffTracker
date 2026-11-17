@@ -19,7 +19,6 @@ from src.tracking.bytetrack import ByteTracker
 
 @pytest.mark.unit
 class TestBirthHysteresis:
-
     def test_default_birth_min_hits_is_2(self):
         tracker = ByteTracker()
         assert tracker._config.birth_min_hits == 2
@@ -84,7 +83,6 @@ class TestBirthHysteresis:
 
 @pytest.mark.unit
 class TestServoSmoothingConfig:
-
     def test_smoothing_config_has_servo_fields(self):
         cfg = SmoothingConfig()
         assert cfg.servo_mincutoff == 10.0
@@ -110,7 +108,6 @@ class TestServoSmoothingConfig:
 
 @pytest.mark.unit
 class TestAutoConnect:
-
     def test_comm_channel_accepts_auto(self):
         cfg = CommConfig(channel="auto")
         assert cfg.channel == "auto"
@@ -129,7 +126,6 @@ class TestAutoConnect:
 
 @pytest.mark.unit
 class TestKalmanTuning:
-
     def test_human_defaults_tuned(self):
         cfg = KalmanConfig()
         assert cfg.innovation_gate_sigma == 5.0
@@ -158,7 +154,6 @@ from src.tracking.adaptive import AdaptiveController
 
 @pytest.mark.unit
 class TestSlewFreeze:
-
     def _make_controller(self, **adaptive_kwargs) -> AdaptiveController:
         defaults = dict(
             min_detection_samples=5,

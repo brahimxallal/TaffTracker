@@ -13,8 +13,6 @@ dependencies = [
     "av>=16.0,<17.0",
     "PyYAML>=6.0,<7.0",
     "scipy>=1.16,<2.0",
-    "ultralytics>=8.4,<9.0",
-    "cuda-python>=12.0",
     "pyserial>=3.5,<4.0",
 ]
 
@@ -23,13 +21,36 @@ dev = [
     "pytest>=9.0,<10.0",
     "pytest-cov>=7.0,<8.0",
     "coverage>=7.0,<8.0",
-    "black>=26.0",
-    "ruff>=0.15",
-    "mypy>=1.20",
+    "ruff==0.15.13",
+    "mypy==1.20.0",
+    "types-PyYAML>=6.0,<7.0",
+    "types-pyserial>=3.5,<4.0",
+    "build>=1.0,<2.0",
+    "pre-commit>=4.0,<5.0",
 ]
 gui = [
     "PySide6>=6.8,<7.0",
     "pyqtgraph>=0.13,<0.14",
+]
+# Export runs on CPU. The GPU profile is a separately validated installation;
+# its initial pins match the observed rig, not a promise of engine portability.
+export = [
+    "ultralytics>=8.4,<9.0",
+    "torch==2.12.0",
+    "torchvision==0.27.0",
+    "onnx>=1.17,<2.0",
+    "onnxslim>=0.1.71,<1.0",
+    "onnxruntime>=1.20,<2.0",
+]
+gpu = [
+    "ultralytics>=8.4,<9.0",
+    "torch==2.12.0",
+    "torchvision==0.27.0",
+    "tensorrt-cu13==10.16.1.11",
+    "cuda-python==13.2.0",
+    "onnx>=1.17,<2.0",
+    "onnxslim>=0.1.71,<1.0",
+    "onnxruntime-gpu>=1.20,<2.0",
 ]
 
 [project.scripts]
@@ -39,17 +60,15 @@ tracker-gui = "src.gui.app:main"
 [tool.setuptools.packages.find]
 include = ["src", "src.*"]
 
-[tool.black]
-line-length = 100
-
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+extend-exclude = ["**/managed_components/**", "**/.pio/**", "**/runs/**"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
 ignore = [
-    "E501",  # line length handled by black
+    "E501",  # line length handled by Ruff formatter
     "UP042", # `class X(str, Enum)` migration deferred — affects pickling/JSON
 ]
 
@@ -73,3 +92,52 @@ strict = true
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
+# Enforced, measured boundary baseline. Expand this list as modules are typed;
+# imported modules retain their types without making legacy diagnostics advisory.
+follow_imports = "silent"
+files = [
+    "src/shared/protocol.py",
+    "src/shared/types.py",
+    "src/shared/windows_timer.py",
+    "src/output/manual_control.py",
+    "src/output/playback_timing.py",
+    "src/inference/engine_validation.py",
+    "src/inference/engine_format.py",
+    "src/inference/engine_manifest.py",
+    "src/inference/scheduler.py",
+    "src/inference/motion_guard.py",
+    "src/output/auto_controller.py",
+    "src/calibration/camera_model.py",
+    "src/calibration/record.py",
+    "scripts/check.py",
+    "scripts/build_firmware.py",
+    "scripts/verify_package.py",
+]
+
+[tool.uv]
+required-version = "==0.13.9"
+environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+conflicts = [[{ extra = "export" }, { extra = "gpu" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "export" },
+    { index = "pytorch-cu132", extra = "gpu" },
+]
+torchvision = [
+    { index = "pytorch-cpu", extra = "export" },
+    { index = "pytorch-cu132", extra = "gpu" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true

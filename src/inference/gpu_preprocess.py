@@ -8,24 +8,20 @@ of TensorRT inference.
 
 This module provides a **second, opt-in** letterbox implementation that
 runs entirely on the GPU using PyTorch tensor ops. It is gated by
-:attr:`src.config.RuntimeFlags.gpu_preprocess` and is **not wired into the
-live pipeline** — it ships only as a benchmark-validated utility plus a
-NumPy reference (:func:`cpu_letterbox`) that lets us assert numerical
-parity in tests, regardless of whether CUDA is available on the test
-machine.
+:attr:`src.config.RuntimeFlags.gpu_preprocess`. The capture process copies
+the result back to its pre-allocated host buffer before publishing a frame.
+The NumPy reference (:func:`cpu_letterbox`) supports numerical parity tests
+without requiring CUDA.
 
 The GPU path is intentionally pure (no I/O, no logging, no global state)
 so it can be benchmarked head-to-head with the CPU path via
-``scripts/benchmark_preprocess.py``.
+``python -m tools.benchmarks.benchmark_preprocess``.
 
 Activation policy:
-    1. Set ``runtime.gpu_preprocess: true`` in ``config.yaml`` (or pass
-       ``--gpu-preprocess`` once the CLI flag is wired up).
-    2. The capture process can then call :func:`gpu_letterbox` instead of
-       its inline CPU letterbox. This wiring is deliberately deferred —
-       the pipeline already meets its latency target on CPU letterbox,
-       and we want a benchmark to *prove* the GPU path is faster on the
-       deployed hardware before flipping the default.
+    1. Set ``runtime.gpu_preprocess: true`` in ``config.yaml``.
+    2. Measure the complete capture and inference pipeline on the deployed
+       hardware, including the device-to-host copy. Keep the CPU default
+       unless playback and live measurements justify the GPU path.
 """
 
 from __future__ import annotations

@@ -160,8 +160,54 @@ def test_runtime_session_queues_live_output_tuning(monkeypatch):
         assert version == 1
         assert snapshot.runtime_control_version == 1
         assert snapshot.runtime_control_ack_version == 0
-        assert snapshot.laser_enabled is True
+        assert snapshot.laser_enabled is False  # Startup preferences never arm a live session.
         assert session._control_queue is not None  # noqa: SLF001
         assert session._control_queue.get(timeout=1.0).gimbal_kp == 1.4  # noqa: SLF001
+    finally:
+        session.stop(join_timeout=0.01, terminate_timeout=0.01)
+
+
+def test_tuning_full_then_empty_feeder_race_retains_only_latest_without_stopping(monkeypatch):
+    from dataclasses import replace
+    from queue import Empty, Full
+
+    from src.gui.view_model import tuning_settings_from_config
+
+    class RacingQueue:
+        accept = False
+        pending = None
+
+        def put_nowait(self, command):
+            if not self.accept:
+                raise Full
+            self.pending = command
+
+        def get_nowait(self):
+            raise Empty
+
+        def cancel_join_thread(self):
+            pass
+
+        def close(self):
+            pass
+
+    for name in ("CaptureProcess", "InferenceProcess", "OutputProcess"):
+        monkeypatch.setattr(runtime_session, name, _fake_process_class(name))
+    config = _config()
+    session = RuntimeSession(config, validate_on_start=False)
+    try:
+        session.start()
+        session._control_queue.close()
+        queue = session._control_queue = RacingQueue()
+        settings = tuning_settings_from_config(config)
+        assert session.apply_runtime_tuning(replace(settings, gimbal_kp=1.0)) == 1
+        assert session.apply_runtime_tuning(replace(settings, gimbal_kp=2.0)) == 2
+        assert session.is_running
+        queue.accept = True
+        assert session.poll().running
+        assert queue.pending.version == 2 and queue.pending.gimbal_kp == 2.0
+        session._control_ack_version.value = 2
+        session.poll()
+        assert session._pending_runtime_tuning is None
     finally:
         session.stop(join_timeout=0.01, terminate_timeout=0.01)

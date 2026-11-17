@@ -8,6 +8,8 @@ from pathlib import Path
 
 from ultralytics import YOLO
 
+from src.inference.engine_manifest import write_engine_manifest
+
 LOGGER = logging.getLogger("export_engines")
 
 
@@ -142,6 +144,8 @@ def export_model(
     device: str,
     precision: str = "fp16",
     calib_data: Path | None = None,
+    *,
+    target: str = "unspecified",
 ) -> Path:
     LOGGER.info("Exporting %s (precision=%s)", model_path.name, precision)
     model = YOLO(model_path)
@@ -166,6 +170,14 @@ def export_model(
         export_kwargs["half"] = True
 
     engine_path = Path(model.export(**export_kwargs))
+    write_engine_manifest(
+        engine_path,
+        model_path,
+        target=target,
+        input_shape=(1, 3, imgsz, imgsz),
+        precision=precision,
+        export_arguments=export_kwargs,
+    )
     LOGGER.info("Created engine %s", engine_path)
     return engine_path
 
@@ -200,7 +212,6 @@ def main() -> None:
     # Resolve calibration data for INT8
     calib_data: Path | None = None
     if args.precision == "int8":
-
         if args.calib_images is not None:
             calib_data = args.calib_images.resolve()
             if not calib_data.exists():
@@ -226,12 +237,17 @@ def main() -> None:
             device=args.device,
             precision=args.precision,
             calib_data=calib_data,
+            target=target,
         )
 
         engine_name = _engine_name(engine_base, args.precision)
         destination = engines_dir / engine_name
         if exported_path.resolve() != destination.resolve():
             shutil.move(str(exported_path), str(destination))
+            shutil.move(
+                str(exported_path.with_suffix(exported_path.suffix + ".json")),
+                str(destination.with_suffix(destination.suffix + ".json")),
+            )
         if not args.keep_onnx:
             # Clean up ONNX from the model's directory (may be a subdirectory)
             onnx_path = model_path.with_suffix(".onnx")

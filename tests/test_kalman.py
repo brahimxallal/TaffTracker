@@ -5,6 +5,28 @@ from src.config import KalmanConfig
 from src.tracking.kalman import KalmanFilter
 
 
+def test_position_forecast_matches_prediction_without_mutating_filter():
+    kalman = KalmanFilter()
+    assert kalman.forecast_position(0.02) is None
+    kalman.update((50.0, 75.0), dt=0.02)
+    kalman.update((51.0, 74.0), dt=0.02)
+    before = kalman.snapshot()
+    position, covariance = kalman.forecast_position(0.04)
+    after = kalman.snapshot()
+    np.testing.assert_array_equal(before["state"], after["state"])
+    np.testing.assert_array_equal(before["covariance"], after["covariance"])
+    assert kalman.last_measurement_accepted
+    assert kalman.predict(0.04).position == pytest.approx(position)
+    np.testing.assert_allclose(kalman.snapshot()["covariance"][:2, :2], covariance)
+
+
+@pytest.mark.parametrize("dt", [float("nan"), float("inf"), 0.0, -0.1])
+def test_forecast_rejects_untrustworthy_time_delta(dt):
+    kalman = KalmanFilter()
+    kalman.update((1.0, 2.0), 0.02)
+    assert kalman.forecast_position(dt) is None
+
+
 @pytest.mark.unit
 def test_kalman_initializes_from_first_measurement() -> None:
     kalman = KalmanFilter(process_noise=1.0, measurement_noise=1.0)
@@ -144,9 +166,9 @@ def test_kalman_adaptive_r_inverted_speed_relationship() -> None:
     # At high speed: R should be close to adaptive_r_min
     kalman._adapt_noise(200.0)
     r_at_speed = kalman._measurement_noise
-    assert r_at_speed == pytest.approx(
-        8.0
-    ), f"At full speed, R should be min (8.0), got {r_at_speed}"
+    assert r_at_speed == pytest.approx(8.0), (
+        f"At full speed, R should be min (8.0), got {r_at_speed}"
+    )
 
 
 @pytest.mark.unit

@@ -1,17 +1,13 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
+
+from src.inference.engine_format import read_serialized_engine
+from src.inference.engine_manifest import validate_engine_manifest
 
 
 def _read_serialized_engine(engine_path: Path) -> bytes:
-    with engine_path.open("rb") as engine_file:
-        try:
-            metadata_length = int.from_bytes(engine_file.read(4), byteorder="little")
-            json.loads(engine_file.read(metadata_length).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            engine_file.seek(0)
-        return engine_file.read()
+    return read_serialized_engine(engine_path)
 
 
 def validate_tensorrt_engine_compatibility(engine_path: Path) -> None:
@@ -21,6 +17,7 @@ def validate_tensorrt_engine_compatibility(engine_path: Path) -> None:
     allocates CUDA buffers and imports torch; the CLI preflight only needs the
     early incompatibility signal that catches wrong TensorRT/runtime versions.
     """
+    validate_engine_manifest(engine_path)
     try:
         import tensorrt as trt
     except Exception as exc:  # pragma: no cover - depends on host environment
@@ -37,11 +34,11 @@ def validate_tensorrt_engine_compatibility(engine_path: Path) -> None:
     except Exception as exc:
         raise RuntimeError(
             "Selected Python/TensorRT runtime cannot deserialize "
-            f"{engine_path} (TensorRT {trt_version}). Use C:\\AAA\\.venv or rebuild the engine."
+            f"{engine_path} (TensorRT {trt_version})."
         ) from exc
 
     if engine is None:
         raise RuntimeError(
             "Selected Python/TensorRT runtime cannot deserialize "
-            f"{engine_path} (TensorRT {trt_version}). Use C:\\AAA\\.venv or rebuild the engine."
+            f"{engine_path} (TensorRT {trt_version})."
         )

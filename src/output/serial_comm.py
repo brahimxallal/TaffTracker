@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 import serial
@@ -30,6 +31,9 @@ class SerialComm:
         self._packets_failed: int = 0
         self._backoff: float = self._BACKOFF_INITIAL
         self._last_reconnect_attempt: float = 0.0
+        self._lock = threading.RLock()
+        self._generation = 0
+        self._closed = False
         self._connect()
 
     # --- Public API ---
@@ -48,19 +52,19 @@ class SerialComm:
 
     def send(self, packet: bytes) -> None:
         """Fire-and-forget send. Silently skips when disconnected."""
-        if not self._connected or self._serial is None:
-            self._packets_failed += 1
-            return
-        try:
-            # write_timeout=0 ensures this doesn't block forever if hardware hangs
-            self._serial.write(packet)
-            self._packets_sent += 1
-        except serial.SerialTimeoutException:
-            # write_timeout=0 makes this expected for slow receivers — just skip
-            pass
-        except (serial.SerialException, OSError):
-            self._packets_failed += 1
-            self._mark_disconnected()
+        with self._lock:
+            if not self._connected or self._serial is None:
+                self._packets_failed += 1
+                return
+            try:
+                # write_timeout=0 keeps emission nonblocking.
+                self._serial.write(packet)
+                self._packets_sent += 1
+            except serial.SerialTimeoutException:
+                pass
+            except (serial.SerialException, OSError):
+                self._packets_failed += 1
+                self._mark_disconnected()
 
     def reconnect(self) -> bool:
         """Attempt reconnection with exponential backoff.
@@ -70,6 +74,8 @@ class SerialComm:
         """
         if self._connected:
             return True
+        if self._closed:
+            return False
         now = time.monotonic()
         if now - self._last_reconnect_attempt < self._backoff:
             return False
@@ -91,33 +97,48 @@ class SerialComm:
         }
 
     def close(self) -> None:
-        self._connected = False
-        if self._serial is not None:
+        with self._lock:
+            self._closed = True
+            self._generation += 1
+            self._connected = False
+            retired, self._serial = self._serial, None
+        if retired is not None:
             try:
-                self._serial.close()
+                retired.close()
             except Exception:
                 pass
-            self._serial = None
 
     # --- Internal ---
 
     def _connect(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            generation = self._generation
+            retired, self._serial = self._serial, None
+        if retired is not None:
+            try:
+                retired.close()
+            except Exception:
+                pass
         try:
-            self._serial = serial.Serial(
+            candidate = serial.Serial(
                 port=self._port, baudrate=self._baud_rate, timeout=0, write_timeout=0
             )
-            self._connected = True
         except (serial.SerialException, OSError) as exc:
             LOGGER.debug("Serial connect failed on %s: %s", self._port, exc)
-            self._serial = None
-            self._connected = False
+            return
+        with self._lock:
+            accepted = not self._closed and generation == self._generation
+            if accepted:
+                self._serial = candidate
+                self._connected = True
+                self._generation += 1
+        if not accepted:
+            candidate.close()
 
     def _mark_disconnected(self) -> None:
         self._connected = False
+        self._generation += 1
         LOGGER.warning("Serial connection lost on %s", self._port)
-        if self._serial is not None:
-            try:
-                self._serial.close()
-            except Exception:
-                pass
-            self._serial = None
+        # Maintenance retires the handle; do not close on the emission path.

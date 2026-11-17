@@ -298,3 +298,37 @@ def test_udp_comm_threading_event_is_set_on_close() -> None:
     assert not comm._monitor_stop.is_set()
     comm.close()
     assert comm._monitor_stop.is_set()
+
+
+@pytest.mark.unit
+def test_close_waits_for_udp_send_before_socket_close() -> None:
+    entered, release, close_started = threading.Event(), threading.Event(), threading.Event()
+    comm = UDPComm("127.0.0.1", 59999, redundancy=1, start_monitor=False)
+    comm._socket.close()
+    sock = MagicMock()
+
+    def sendto(*args):
+        entered.set()
+        assert release.wait(2.0)
+        sock.close.assert_not_called()
+
+    sock.sendto.side_effect = sendto
+    comm._socket = sock
+    writer = threading.Thread(target=comm.send, args=(b"packet",))
+
+    def close():
+        close_started.set()
+        comm.close()
+
+    writer.start()
+    assert entered.wait(2.0)
+    closer = threading.Thread(target=close)
+    closer.start()
+    assert close_started.wait(2.0)
+    try:
+        sock.close.assert_not_called()
+    finally:
+        release.set()
+        writer.join(2.0)
+        closer.join(2.0)
+    sock.close.assert_called_once()

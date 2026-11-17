@@ -23,6 +23,9 @@ def write_metrics_summary(
     display_total: int,
     *,
     log_dir: Path = Path("logs"),
+    transport_snapshot: dict | None = None,
+    encoder_clipping_count: int | None = None,
+    terminal_telemetry_queued: bool | None = None,
 ) -> None:
     """Persist a JSON summary of the output-process run to ``logs/output_metrics.json``.
 
@@ -36,6 +39,11 @@ def write_metrics_summary(
     packets_sent = int(getattr(sender, "packets_sent", 0)) if sender is not None else 0
     packets_failed = int(getattr(sender, "packets_failed", 0)) if sender is not None else 0
     payload = {
+        "transport_observations": transport_snapshot,
+        "terminal_telemetry_queued": terminal_telemetry_queued,
+        "encoder_clipping_count": encoder_clipping_count,
+        "safe_stop_scope": "local_send_attempts; no device delivery or acknowledgement observed",
+        "reconnect_scope": "observed disconnected_to_connected transport status transitions",
         "duration_s": duration_s,
         "display_drops": display_drops,
         "display_total": display_total,

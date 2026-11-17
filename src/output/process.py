@@ -4,8 +4,10 @@ import logging
 import multiprocessing as mp
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import replace
 from multiprocessing.sharedctypes import Synchronized
+from pathlib import Path
 from queue import Empty
 from traceback import format_exc
 
@@ -35,6 +37,7 @@ from src.output.manual_loop import ManualLoopConfig, run_manual_tick_loop
 from src.output.relock_diagnostics import RelockDiagnostics
 from src.output.sender_factory import create_sender
 from src.output.telemetry import write_metrics_summary
+from src.output.transport_writer import TransportWriter
 from src.output.visualizer import FrameSmoother, draw_overlay
 from src.shared.display_buffer import DisplayBufferLayout, SharedDisplayBuffer
 from src.shared.logging_config import configure_process_logging
@@ -43,12 +46,13 @@ from src.shared.protocol import (
     FLAG_LASER_ON,
     FLAG_RELAY_ON,
     QUALITY_FLAG_MANUAL,
+    QUALITY_VALUE_MASK,
     build_state_flags,
     encode_packet_v2,
 )
 from src.shared.ring_buffer import RingBufferLayout, SharedRingBuffer
 from src.shared.runtime_control import OutputRuntimeTuning
-from src.shared.telemetry import RuntimeTelemetry, put_latest
+from src.shared.telemetry import RuntimeTelemetry, TransportTelemetry, put_latest, put_terminal
 from src.shared.types import ProcessErrorReport, TrackingMessage
 from src.shared.windows_timer import WindowsTimerResolution
 
@@ -84,6 +88,10 @@ class OutputProcess(mp.Process):
         manual_tilt: Synchronized | None = None,
         laser_boresight_pan: Synchronized | None = None,
         laser_boresight_tilt: Synchronized | None = None,
+        log_dir: Path = Path("logs"),
+        measure_playback: bool = False,
+        mode_generation: Synchronized | None = None,
+        auto_relay_armed: Synchronized | None = None,
     ) -> None:
         super().__init__(name="OutputProcess")
         self._layout = layout
@@ -98,8 +106,10 @@ class OutputProcess(mp.Process):
         self._control_ack_version = control_ack_version
         self._relay_flag = relay_flag
         self._relay_config = relay_config or RelayConfig()
+        self._auto_relay_armed = auto_relay_armed
         self._laser_enabled = laser_enabled
         self._manual_mode = manual_mode
+        self._mode_generation = mode_generation
         self._manual_pan = manual_pan
         self._manual_tilt = manual_tilt
         self._laser_boresight_pan = laser_boresight_pan
@@ -107,12 +117,17 @@ class OutputProcess(mp.Process):
         self._mode = mode
         self._camera_config = camera_config
         self._comm_config = comm_config
+        self._log_dir = log_dir
+        self._measure_playback = measure_playback
         self._tracking_config = tracking_config
         self._flags = flags or RuntimeFlags()
         self._gimbal_config = gimbal_config or GimbalConfig()
         self._servo_control_config = servo_control_config or ServoControlConfig()
         self._search_config = search_config or SearchConfig()
         self._frames_processed = 0
+        self._encoder_clipping_count = 0
+        self._transport_snapshot = None
+        self._terminal_telemetry_queued = None
         self._last_log_time = time.perf_counter()
         self._center_pixel = (camera_config.width / 2.0, camera_config.height / 2.0)
         # Auto-mode controller state lives in a dedicated dataclass so
@@ -209,6 +224,10 @@ class OutputProcess(mp.Process):
         return self._laser_enabled is None or bool(self._laser_enabled.value)
 
     def _is_auto_relay_active(self, message: TrackingMessage) -> bool:
+        if self._auto_relay_armed is not None and not self._auto_relay_armed.value:
+            self._auto_fire_previous_target_acquired = False
+            self._auto_relay_until_ns = 0
+            return False
         if not self._relay_config.auto_fire_enabled:
             self._auto_fire_previous_target_acquired = message.target_acquired
             return False
@@ -236,12 +255,11 @@ class OutputProcess(mp.Process):
         send_lock: threading.Lock,
         shutdown_event: mp.synchronize.Event,
     ) -> None:
-        """100 Hz manual packet emitter, decoupled from inference frame rate.
+        """100 Hz manual packet producer, decoupled from inference frame rate.
 
         Thin delegate over :func:`src.output.manual_loop.run_manual_tick_loop`.
-        ``send_lock`` protects the shared ``self._manual_sequence`` counter so
-        the same counter remains consistent across start/restart cycles of
-        this method.
+        Production publishes to TransportWriter. The direct-sender delegate
+        remains available for the standalone manual-loop API.
         """
 
         def _get_next_sequence() -> int:
@@ -249,6 +267,8 @@ class OutputProcess(mp.Process):
                 seq = self._manual_sequence
                 self._manual_sequence = (seq + 1) & 0xFFFF
             return seq
+
+        writer = sender if isinstance(sender, TransportWriter) else None
 
         with WindowsTimerResolution(period_ms=1):
             run_manual_tick_loop(
@@ -263,6 +283,16 @@ class OutputProcess(mp.Process):
                     self._gimbal_config, self._servo_control_config
                 ),
                 get_next_sequence=_get_next_sequence,
+                submit_packet=(
+                    lambda packet, generation: writer.submit(
+                        packet, manual=True, generation=generation
+                    )
+                )
+                if writer is not None
+                else None,
+                get_mode_generation=(lambda: writer.mode_snapshot()[1])
+                if writer is not None
+                else None,
             )
 
     def run(self) -> None:
@@ -278,53 +308,94 @@ class OutputProcess(mp.Process):
 
         sys.excepthook = _excepthook
         configure_process_logging()
-        sender = (
-            self._create_sender() if self._mode == "camera" and self._comm_config.enabled else None
-        )
-        ring_buffer = SharedRingBuffer.attach(self._layout, self._write_index)
-        display_buffer: SharedDisplayBuffer | None = None
-        if self._display_buffer_layout is not None:
-            display_buffer = SharedDisplayBuffer.attach(self._display_buffer_layout)
-        use_display = not self._flags.headless and (
-            display_buffer is not None or self._display_queue is not None
-        )
-        profiler = StageProfiler(window_size=256, enabled=self._flags.profile)
-        _frame_smoother = FrameSmoother()
-        run_start = time.perf_counter()
+        sender = None
+        writer = None
+        writer_started = False
+        display_buffer = None
+        profiler = None
+        timing = None
+        _display_drops = _display_total = 0
+        run_start = 0.0
+        resources = ExitStack()
 
-        sequence = 0
-        last_valid_message: TrackingMessage | None = None
+        def close_transport():
+            if writer_started:
+                if not writer.stop():
+                    LOGGER.warning(
+                        "Transport writer retains close ownership until its write finishes"
+                    )
+            elif sender is not None:
+                sender.close()
 
-        # Manual tick thread: emits packets at 100 Hz independent of inference
-        self._manual_sequence = 0
-        send_lock = threading.Lock()
-        manual_thread = threading.Thread(
-            target=self._manual_tick_loop,
-            args=(sender, send_lock, self._shutdown_event),
-            name="ManualTick",
-            daemon=True,
-        )
-        manual_thread.start()
-        _display_drops = 0
-        _display_total = 0
-        _display_drop_window_count = 0
-        _display_drop_window_total = 0
-        _display_drop_window_start = time.perf_counter()
-        # Display throttle: render every Nth frame. Use every frame so the live
-        # preview matches the 60 FPS tracker instead of looking artificially choppy.
-        _DISPLAY_RENDER_DIVISOR = 1
-        _display_frame_counter = -1  # starts at -1 so first frame (→0) always renders
-        # Diagnostic HUD accumulators
-        _diag_lock_frames = 0
-        _diag_total_frames = 0
-        _diag_latency_sum = 0.0
-        _diag_latency_max = 0.0
-        _last_telemetry_time = 0.0
-        _TELEMETRY_INTERVAL_S = 1.0 / 20.0
-        timer_resolution = WindowsTimerResolution(period_ms=1)
-
+        resources.callback(close_transport)
         try:
-            timer_resolution.__enter__()
+            sender = (
+                self._create_sender()
+                if self._mode == "camera" and self._comm_config.enabled
+                else None
+            )
+            ring_buffer = SharedRingBuffer.attach(self._layout, self._write_index)
+            resources.callback(ring_buffer.close)
+            if self._display_buffer_layout is not None:
+                display_buffer = SharedDisplayBuffer.attach(self._display_buffer_layout)
+                resources.callback(display_buffer.close)
+            use_display = not self._flags.headless and (
+                display_buffer is not None or self._display_queue is not None
+            )
+            profiler = StageProfiler(window_size=256, enabled=self._flags.profile)
+            timing = None
+            if self._measure_playback:
+                from src.output.playback_timing import PlaybackTiming
+
+                timing = PlaybackTiming(self._log_dir)
+            _frame_smoother = FrameSmoother()
+            run_start = time.perf_counter()
+
+            writer = (
+                TransportWriter(
+                    sender,
+                    manual_mode=self._manual_mode,
+                    mode_generation=self._mode_generation,
+                    shutdown_event=self._shutdown_event,
+                    profiler=profiler,
+                )
+                if sender is not None
+                else None
+            )
+            if writer is not None:
+                writer.start()
+                writer_started = True
+            last_valid_message: TrackingMessage | None = None
+
+            # Manual tick thread: emits packets at 100 Hz independent of inference
+            self._manual_sequence = 0
+            send_lock = threading.Lock()
+            manual_thread = threading.Thread(
+                target=self._manual_tick_loop,
+                args=(writer, send_lock, self._shutdown_event),
+                name="ManualTick",
+                daemon=True,
+            )
+            manual_thread.start()
+            resources.callback(manual_thread.join, timeout=1.0)
+            _display_drops = 0
+            _display_total = 0
+            _display_drop_window_count = 0
+            _display_drop_window_total = 0
+            _display_drop_window_start = time.perf_counter()
+            # Display throttle: render every Nth frame. Use every frame so the live
+            # preview matches the 60 FPS tracker instead of looking artificially choppy.
+            _DISPLAY_RENDER_DIVISOR = 1
+            _display_frame_counter = -1  # starts at -1 so first frame (→0) always renders
+            # Diagnostic HUD accumulators
+            _diag_lock_frames = 0
+            _diag_total_frames = 0
+            _diag_latency_sum = 0.0
+            _diag_latency_max = 0.0
+            _last_telemetry_time = 0.0
+            _TELEMETRY_INTERVAL_S = 1.0 / 20.0
+
+            resources.enter_context(WindowsTimerResolution(period_ms=1))
             while not self._shutdown_event.is_set():
                 self._drain_runtime_controls()
                 try:
@@ -334,6 +405,8 @@ class OutputProcess(mp.Process):
 
                 if message is None:
                     break
+                if timing is not None:
+                    timing.observe(message.frame_id, time.perf_counter_ns())
 
                 outbound = self._apply_fail_safe(message, last_valid_message)
                 if outbound.target_acquired:
@@ -346,15 +419,12 @@ class OutputProcess(mp.Process):
                 _diag_latency_sum += outbound.total_latency_ms
                 _diag_latency_max = max(_diag_latency_max, outbound.total_latency_ms)
 
-                if sender is not None:
-                    is_manual_now = self._manual_mode is not None and bool(self._manual_mode.value)
+                if writer is not None:
+                    is_manual_now, generation = writer.mode_snapshot()
                     if not is_manual_now:
-                        if not sender.is_connected:
-                            sender.reconnect()
-                        send_start_ns = time.perf_counter_ns()
-                        sender.send(self._encode_packet(outbound, sequence))
-                        profiler.add_sample("packet_send", time.perf_counter_ns() - send_start_ns)
-                        sequence = (sequence + 1) & 0xFFFF
+                        writer.submit(
+                            self._encode_packet(outbound, 0), manual=False, generation=generation
+                        )
 
                 if use_display:
                     _display_frame_counter += 1
@@ -449,6 +519,7 @@ class OutputProcess(mp.Process):
                     and now - _last_telemetry_time >= _TELEMETRY_INTERVAL_S
                 ):
                     transport_label, _transport_color = get_transport_status(sender)
+                    transport_snapshot = writer.telemetry_snapshot() if writer is not None else None
                     put_latest(
                         self._telemetry_queue,
                         RuntimeTelemetry(
@@ -468,13 +539,29 @@ class OutputProcess(mp.Process):
                             wait_ms=outbound.wait_ms,
                             total_latency_ms=outbound.total_latency_ms,
                             transport_status=transport_label,
-                            packet_sequence=sequence,
+                            packet_sequence=writer.next_sequence if writer is not None else 0,
                             lock_frames=_diag_lock_frames,
                             total_frames=_diag_total_frames,
                             display_drops=_display_drops,
                             display_total=_display_total,
                             capture_age_ms=outbound.capture_age_ms,
                             skipped_frames=outbound.skipped_frames,
+                            source_timestamp_ns=outbound.source_timestamp_ns,
+                            source_clock_domain=outbound.source_clock_domain,
+                            detector_runs=outbound.detector_runs,
+                            processed_frames=outbound.processed_frames,
+                            producer_drops=outbound.producer_drops,
+                            consumer_skips=outbound.consumer_skips,
+                            last_true_measurement_ns=outbound.last_true_measurement_ns,
+                            measurement_age_ms=outbound.measurement_age_ms,
+                            prediction_std_px=outbound.prediction_std_px,
+                            clipping_count=self._encoder_clipping_count,
+                            reconnects=transport_snapshot["reconnects"]
+                            if transport_snapshot is not None
+                            else None,
+                            safe_stops=transport_snapshot["safe_stop_attempts"]
+                            if transport_snapshot is not None
+                            else None,
                         ),
                     )
                     _last_telemetry_time = now
@@ -483,20 +570,27 @@ class OutputProcess(mp.Process):
             self._report_error(exc)
             self._shutdown_event.set()
         finally:
+            self._shutdown_event.set()
             try:
-                self._shutdown_event.set()
-                if manual_thread.is_alive():
-                    manual_thread.join(timeout=1.0)
-                self._write_metrics_summary(
-                    profiler, sender, run_start, _display_drops, _display_total
-                )
-                if sender is not None:
-                    sender.close()
-                if display_buffer is not None:
-                    display_buffer.close()
-                ring_buffer.close()
+                # Stop/join the packet owner before sampling terminal counters or
+                # performing shutdown-only file I/O. No delivery is inferred.
+                resources.close()
             finally:
-                timer_resolution.__exit__(None, None, None)
+                if writer is not None:
+                    self._transport_snapshot = writer.telemetry_snapshot()
+                    self._terminal_telemetry_queued = put_terminal(
+                        self._telemetry_queue, TransportTelemetry(**self._transport_snapshot)
+                    )
+                    if not self._terminal_telemetry_queued:
+                        LOGGER.warning(
+                            "Terminal transport telemetry was not queued within shutdown budget"
+                        )
+                if profiler is not None:
+                    self._write_metrics_summary(
+                        profiler, sender, run_start, _display_drops, _display_total
+                    )
+                if timing is not None:
+                    timing.write_summary()
 
     def _write_metrics_summary(
         self,
@@ -514,6 +608,10 @@ class OutputProcess(mp.Process):
             run_start,
             display_drops,
             display_total,
+            log_dir=self._log_dir,
+            transport_snapshot=self._transport_snapshot,
+            encoder_clipping_count=self._encoder_clipping_count,
+            terminal_telemetry_queued=self._terminal_telemetry_queued,
         )
 
     def _reset_manual_command_history(self) -> None:
@@ -574,9 +672,7 @@ class OutputProcess(mp.Process):
             tilt_vel_dps = 0.0
         else:
             pan_vel_dps = (pan_deg - self._last_auto_output_pan_deg) / dt_s if dt_s > 0 else 0.0
-            tilt_vel_dps = (
-                (tilt_deg - self._last_auto_output_tilt_deg) / dt_s if dt_s > 0 else 0.0
-            )
+            tilt_vel_dps = (tilt_deg - self._last_auto_output_tilt_deg) / dt_s if dt_s > 0 else 0.0
 
         self._last_auto_output_pan_deg = pan_deg
         self._last_auto_output_tilt_deg = tilt_deg
@@ -655,11 +751,13 @@ class OutputProcess(mp.Process):
         tilt_lim = self._gimbal_config.tilt_limit_deg
         is_manual = self._manual_mode is not None and bool(self._manual_mode.value)
         laser_enabled = self._is_laser_enabled()
+        packet_clipped = False
 
         # --- Manual mode: bypass all controllers, send absolute angles ---
         if is_manual:
             manual_pan_deg = self._manual_pan.value if self._manual_pan is not None else 0.0
             manual_tilt_deg = self._manual_tilt.value if self._manual_tilt is not None else 0.0
+            packet_clipped = abs(manual_pan_deg) > pan_lim or abs(manual_tilt_deg) > tilt_lim
             manual_pan_deg = max(-pan_lim, min(pan_lim, manual_pan_deg))
             manual_tilt_deg = max(-tilt_lim, min(tilt_lim, manual_tilt_deg))
             if self._manual_pan is not None:
@@ -713,6 +811,7 @@ class OutputProcess(mp.Process):
                 message=message,
                 state=self._auto_controller_state,
                 config=self._auto_controller_config,
+                now_ns=time.perf_counter_ns(),
             )
 
         # Laser boresight offset: physical angular offset between the laser
@@ -722,15 +821,18 @@ class OutputProcess(mp.Process):
             pan_deg += self._read_laser_boresight_pan() * pan_sign
             tilt_deg += self._read_laser_boresight_tilt() * tilt_sign
 
+        packet_clipped |= abs(pan_deg) > pan_lim or abs(tilt_deg) > tilt_lim
         pan_deg = max(-pan_lim, min(pan_lim, pan_deg))
         tilt_deg = max(-tilt_lim, min(tilt_lim, tilt_deg))
         if not is_manual:
             pan_deg, tilt_deg, pan_vel_dps, tilt_vel_dps = (
                 self._limit_and_measure_auto_output_command(pan_deg, tilt_deg, message)
             )
+            packet_clipped |= abs(pan_deg) > pan_lim or abs(tilt_deg) > tilt_lim
             pan_deg = max(-pan_lim, min(pan_lim, pan_deg))
             tilt_deg = max(-tilt_lim, min(tilt_lim, tilt_deg))
             self._record_auto_command(pan_deg, tilt_deg, pan_sign, tilt_sign)
+        self._encoder_clipping_count += int(packet_clipped)
 
         pan_centideg = int(round(pan_deg * 100.0))
         tilt_centideg = int(round(tilt_deg * 100.0))
@@ -750,7 +852,7 @@ class OutputProcess(mp.Process):
                 velocity_magnitude_dps=vel_mag_dps,
                 is_occlusion_recovery=message.is_occlusion_recovery,
             )
-            quality = confidence
+            quality = int(max(0.0, min(1.0, message.confidence)) * QUALITY_VALUE_MASK)
         if laser_enabled and (is_manual or message.target_acquired):
             state |= FLAG_LASER_ON
         manual_relay_active = self._relay_flag is not None and self._relay_flag.value

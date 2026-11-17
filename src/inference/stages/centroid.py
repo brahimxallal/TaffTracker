@@ -41,6 +41,10 @@ class CentroidStage:
     def camera_model(self) -> CameraModel:
         return self._camera_model
 
+    def set_camera_model(self, camera_model: CameraModel) -> None:
+        """Install intrinsics matching the next frame's capture geometry."""
+        self._camera_model = camera_model
+
     @property
     def last_camera_angular_velocity(self) -> tuple[float, float] | None:
         return self._last_camera_angular_velocity

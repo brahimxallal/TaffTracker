@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +9,8 @@ from typing import Any
 import numpy as np
 import tensorrt as trt
 from cuda.bindings import runtime as cudart
+
+from src.inference.engine_format import read_serialized_engine
 
 LOGGER = logging.getLogger("trt_engine")
 
@@ -58,6 +59,13 @@ class TRTEngine:
         *,
         use_cuda_graph: bool = True,
     ) -> None:
+        self._closed = False
+        self._stream = None
+        self._cuda_graph = None
+        self._cuda_graph_exec = None
+        self._bindings: dict[str, TensorBinding] = {}
+        self._device_ptrs: list[int] = []
+        self._host_ptrs: list[int] = []
         self._engine_path = Path(engine_path)
         if not self._engine_path.exists():
             raise FileNotFoundError(f"TensorRT engine not found: {self._engine_path}")
@@ -74,25 +82,24 @@ class TRTEngine:
         if self._context is None:
             raise RuntimeError("Failed to create TensorRT execution context")
 
-        self._stream = _checked_cuda(cudart.cudaStreamCreate(), "cudaStreamCreate")
-        self._bindings: dict[str, TensorBinding] = {}
-        self._input_name = self._resolve_input_name()
-        self._set_input_shape(input_shape)
-        self._allocate_bindings()
+        try:
+            self._stream = _checked_cuda(cudart.cudaStreamCreate(), "cudaStreamCreate")
+            self._input_name = self._resolve_input_name()
+            self._set_input_shape(input_shape)
+            self._allocate_bindings()
+            # All GPU work stays on the same TensorRT/PyTorch stream.
+            import torch
 
-        # PyTorch stream wrapping the TRT CUDA stream — all GPU work stays on one stream
-        import torch
-
-        self._torch_stream = torch.cuda.ExternalStream(int(self._stream))
-
-        # Cache output tensor names (avoids dict iteration per frame)
-        self._output_names_cached = self.output_names
-
-        # CUDA graph state
-        self._use_cuda_graph = use_cuda_graph
-        self._cuda_graph = None
-        self._cuda_graph_exec = None
-        self._warmup_count = 0
+            self._torch_stream = torch.cuda.ExternalStream(int(self._stream))
+            self._output_names_cached = self.output_names
+            self._use_cuda_graph = use_cuda_graph
+            self._warmup_count = 0
+        except BaseException:
+            try:
+                self.close()
+            except RuntimeError:
+                LOGGER.exception("CUDA cleanup failed after initialization failure")
+            raise
 
     @property
     def input_name(self) -> str:
@@ -107,16 +114,26 @@ class TRTEngine:
         )
 
     def infer(self, frame: np.ndarray) -> np.ndarray | dict[str, np.ndarray]:
-        import torch
-
+        if self._closed:
+            raise RuntimeError("TensorRT engine is closed")
         input_binding = self._bindings[self._input_name]
+        expected_frame_shape = (*input_binding.shape[2:], input_binding.shape[1])
+        if frame.dtype != np.uint8 or frame.shape != expected_frame_shape:
+            raise ValueError(
+                f"Expected uint8 BGR frame {expected_frame_shape}, got {frame.shape}/{frame.dtype}"
+            )
+        import torch
 
         # GPU Preprocessing via PyTorch (pre-compiled CUDA kernels — no JIT needed)
         with torch.cuda.stream(self._torch_stream):
             # Upload uint8 HWC BGR frame to GPU
             t = torch.from_numpy(frame).to(device="cuda", non_blocking=True)
             # uint8 → float32 + normalise to [0, 1]
-            t = t.float().div_(255.0)
+            # The binding may use FP16 even though most exports keep FP32 input.
+            torch_dtype = (
+                torch.float16 if input_binding.dtype == np.dtype("float16") else torch.float32
+            )
+            t = t.to(dtype=torch_dtype).div_(255.0)
             # HWC (H,W,3) → CHW (3,H,W), BGR → RGB via flip, add batch dim
             t = t.permute(2, 0, 1).flip(0).unsqueeze(0).contiguous()
 
@@ -152,19 +169,36 @@ class TRTEngine:
         return self._collect_outputs()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        errors: list[RuntimeError] = []
+
+        def release(function, handle, label):
+            try:
+                _checked_cuda(function(handle), label)
+            except RuntimeError as exc:
+                errors.append(exc)
+
+        if self._stream is not None:
+            release(cudart.cudaStreamSynchronize, self._stream, "cudaStreamSynchronize")
         if self._cuda_graph_exec is not None:
-            _checked_cuda(
-                cudart.cudaGraphExecDestroy(self._cuda_graph_exec), "cudaGraphExecDestroy"
-            )
-            self._cuda_graph_exec = None
+            release(cudart.cudaGraphExecDestroy, self._cuda_graph_exec, "cudaGraphExecDestroy")
         if self._cuda_graph is not None:
-            _checked_cuda(cudart.cudaGraphDestroy(self._cuda_graph), "cudaGraphDestroy")
-            self._cuda_graph = None
-        for binding in self._bindings.values():
-            _checked_cuda(cudart.cudaFree(binding.device_ptr), f"cudaFree({binding.name})")
-            _checked_cuda(cudart.cudaFreeHost(binding.host_ptr), f"cudaFreeHost({binding.name})")
+            release(cudart.cudaGraphDestroy, self._cuda_graph, "cudaGraphDestroy")
+        for pointer in reversed(self._device_ptrs):
+            release(cudart.cudaFree, pointer, "cudaFree")
+        for pointer in reversed(self._host_ptrs):
+            release(cudart.cudaFreeHost, pointer, "cudaFreeHost")
+        self._device_ptrs.clear()
+        self._host_ptrs.clear()
         self._bindings.clear()
-        _checked_cuda(cudart.cudaStreamDestroy(self._stream), "cudaStreamDestroy")
+        if self._stream is not None:
+            release(cudart.cudaStreamDestroy, self._stream, "cudaStreamDestroy")
+        self._stream = self._cuda_graph = self._cuda_graph_exec = None
+        self._torch_stream = self._context = self._engine = self._runtime = None
+        if errors:
+            raise errors[0]
 
     def _execute_inference_and_d2h(self) -> None:
         if not self._context.execute_async_v3(self._stream):
@@ -191,6 +225,7 @@ class TRTEngine:
         return outputs
 
     def _capture_cuda_graph(self) -> None:
+        capture_active = False
         try:
             _checked_cuda(
                 cudart.cudaStreamBeginCapture(
@@ -198,7 +233,10 @@ class TRTEngine:
                 ),
                 "cudaStreamBeginCapture",
             )
+            capture_active = True
             self._execute_inference_and_d2h()
+            # EndCapture exits capture mode even when CUDA reports invalidation.
+            capture_active = False
             self._cuda_graph = _checked_cuda(
                 cudart.cudaStreamEndCapture(self._stream),
                 "cudaStreamEndCapture",
@@ -211,6 +249,16 @@ class TRTEngine:
         except RuntimeError as exc:
             LOGGER.warning("CUDA graph capture failed (%s), falling back to eager execution", exc)
             self._use_cuda_graph = False
+            if capture_active:
+                result = cudart.cudaStreamEndCapture(self._stream)
+                if _status_code(result[0]) == 0:
+                    self._cuda_graph = result[1]
+            if self._cuda_graph_exec is not None:
+                _checked_cuda(
+                    cudart.cudaGraphExecDestroy(self._cuda_graph_exec), "cudaGraphExecDestroy"
+                )
+            if self._cuda_graph is not None:
+                _checked_cuda(cudart.cudaGraphDestroy(self._cuda_graph), "cudaGraphDestroy")
             self._cuda_graph = None
             self._cuda_graph_exec = None
 
@@ -226,24 +274,35 @@ class TRTEngine:
         return input_names[0]
 
     def _read_serialized_engine(self, engine_path: Path) -> bytes:
-        with engine_path.open("rb") as engine_file:
-            try:
-                metadata_length = int.from_bytes(engine_file.read(4), byteorder="little")
-                json.loads(engine_file.read(metadata_length).decode("utf-8"))
-            except UnicodeDecodeError:
-                engine_file.seek(0)
-            return engine_file.read()
+        return read_serialized_engine(engine_path)
 
     def _set_input_shape(self, input_shape: tuple[int, ...]) -> None:
+        if (
+            len(input_shape) != 4
+            or input_shape[:2] != (1, 3)
+            or any(dim <= 0 for dim in input_shape)
+        ):
+            raise ValueError(
+                f"Expected positive NCHW input with batch 1 and 3 channels: {input_shape}"
+            )
         current_shape = tuple(self._engine.get_tensor_shape(self._input_name))
         if -1 in current_shape:
-            self._context.set_input_shape(self._input_name, input_shape)
+            if not self._context.set_input_shape(self._input_name, input_shape):
+                raise ValueError(f"TensorRT rejected input shape {input_shape}")
+        elif current_shape != input_shape:
+            raise ValueError(
+                f"TensorRT input shape {current_shape} differs from requested {input_shape}"
+            )
 
     def _allocate_bindings(self) -> None:
         for index in range(self._engine.num_io_tensors):
             name = self._engine.get_tensor_name(index)
             shape = tuple(int(dim) for dim in self._context.get_tensor_shape(name))
             dtype = np.dtype(trt.nptype(self._engine.get_tensor_dtype(name)))
+            if not shape or any(dim <= 0 for dim in shape):
+                raise ValueError(f"Unresolved TensorRT shape for {name}: {shape}")
+            if name == self._input_name and dtype not in (np.dtype("float32"), np.dtype("float16")):
+                raise ValueError(f"Unsupported TensorRT input dtype: {dtype}")
             nbytes = int(np.prod(shape)) * dtype.itemsize
             host_ptr = int(
                 _checked_cuda(
@@ -251,11 +310,14 @@ class TRTEngine:
                     f"cudaHostAlloc({name})",
                 )
             )
+            self._host_ptrs.append(host_ptr)
             host_array = np.ndarray(
                 shape, dtype=dtype, buffer=(ctypes.c_uint8 * nbytes).from_address(host_ptr)
             )
             device_ptr = int(_checked_cuda(cudart.cudaMalloc(nbytes), f"cudaMalloc({name})"))
-            self._context.set_tensor_address(name, device_ptr)
+            self._device_ptrs.append(device_ptr)
+            if not self._context.set_tensor_address(name, device_ptr):
+                raise RuntimeError(f"TensorRT rejected tensor address for {name}")
 
             self._bindings[name] = TensorBinding(
                 name=name,

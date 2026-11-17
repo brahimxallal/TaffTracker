@@ -99,16 +99,20 @@ def stop_processes(
             process.terminate()
             process.join(timeout=terminate_timeout)
             forced_terminations.append(process.name)
+            if process.is_alive() and hasattr(process, "kill"):
+                LOGGER.warning("Owned process %s ignored termination; killing it", process.name)
+                process.kill()
+                process.join(timeout=terminate_timeout)
     return forced_terminations
 
 
 def cleanup_runtime_resources(
     ring_buffer: SharedRingBuffer,
-    pid_lock_path: Path = Path("logs/.tracker.pid"),
+    pid_lock_path: Path | None = Path("logs/.tracker.pid"),
     *,
     display_buffer: SharedDisplayBuffer | None = None,
 ) -> None:
-    """Tear down OpenCV windows, shared buffers, and the PID lockfile.
+    """Tear down OpenCV windows and shared buffers.
 
     Every step is best-effort — the caller is shutting down, so we never
     re-raise. Missing lockfile is not an error.
@@ -126,4 +130,5 @@ def cleanup_runtime_resources(
         ring_buffer.cleanup()
     except Exception as exc:
         LOGGER.warning("Error during ring buffer cleanup: %s", exc)
-    pid_lock_path.unlink(missing_ok=True)
+    # Compatibility argument only: a PID path does not prove ownership.
+    # InstanceLock releases its own OS handle and never unlinks the lock file.

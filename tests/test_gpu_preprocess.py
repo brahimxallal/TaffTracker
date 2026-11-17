@@ -1,7 +1,7 @@
 """Deterministic tests for :mod:`src.inference.gpu_preprocess`.
 
 These cover the math and the CPU reference path. The actual GPU kernel
-is exercised by ``scripts/benchmark_preprocess.py`` on hardware; the
+is exercised by ``python -m tools.benchmarks.benchmark_preprocess`` on hardware; the
 production tests must pass on a CUDA-less CI runner.
 """
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -114,6 +115,9 @@ def test_serial_reconnect_respects_backoff() -> None:
         comm._packets_failed = 0
         comm._backoff = 0.5
         comm._last_reconnect_attempt = 0.0
+        comm._lock = threading.RLock()
+        comm._generation = 0
+        comm._closed = False
 
         # First reconnect attempt — fails, increases backoff
         comm.reconnect()
@@ -148,3 +152,26 @@ def test_serial_constructor_handles_open_failure() -> None:
         assert comm.is_connected is False
         comm.send(b"\x00")  # should not raise
         assert comm.packets_failed == 1
+
+
+@pytest.mark.unit
+def test_reconnect_candidate_cannot_install_after_close() -> None:
+    entered, release = threading.Event(), threading.Event()
+    late_serial = MagicMock()
+
+    def open_serial(**kwargs):
+        entered.set()
+        assert release.wait(2.0)
+        return late_serial
+
+    with patch("src.output.serial_comm.serial.Serial", side_effect=pyserial.SerialException()):
+        comm = SerialComm(port="COM99")
+    with patch("src.output.serial_comm.serial.Serial", side_effect=open_serial):
+        worker = threading.Thread(target=comm.reconnect)
+        worker.start()
+        assert entered.wait(2.0)
+        comm.close()
+        release.set()
+        worker.join(2.0)
+    assert not comm.is_connected
+    late_serial.close.assert_called_once()

@@ -68,6 +68,97 @@ def _make_proc(width: int = 640, height: int = 480, hold_time_s: float = 0.5) ->
     )
 
 
+def test_encoder_clipping_counter_records_actual_clamps_only():
+    proc = _make_proc()
+    proc._manual_mode = mp.Value("b", 1)
+    proc._manual_pan = mp.Value("d", 1000.0)
+    proc._manual_tilt = mp.Value("d", 0.0)
+    proc._encode_packet(_make_message(), sequence=0)
+    assert proc._encoder_clipping_count == 1
+    proc._encode_packet(_make_message(timestamp_ns=1_020_000_000), sequence=1)
+    assert proc._encoder_clipping_count == 1
+
+
+@pytest.mark.parametrize("terminal_queued", [True, False])
+def test_output_final_metrics_follow_writer_stop_and_publish_terminal_attempt(
+    tmp_path, monkeypatch, terminal_queued
+):
+    import json
+    from queue import Empty, Queue
+
+    from src.shared.telemetry import TransportTelemetry
+
+    class Sender:
+        is_connected = True
+
+        def send(self, packet):
+            pass
+
+        def close(self):
+            pass
+
+        def reconnect(self):
+            return True
+
+    proc = _make_proc()
+    proc._log_dir = tmp_path
+    proc._shutdown_event = mp.Event()
+    proc._error_queue = Queue()
+    proc._result_queue = Queue()
+    proc._result_queue.put(None)
+    proc._telemetry_queue = Queue(maxsize=1)
+    monkeypatch.setattr(proc, "_create_sender", Sender)
+    monkeypatch.setattr(proc, "_manual_tick_loop", lambda *args: None)
+    monkeypatch.setattr("src.output.process.SharedRingBuffer.attach", lambda *args: MagicMock())
+    if not terminal_queued:
+        monkeypatch.setattr("src.output.process.put_terminal", lambda *args: False)
+    proc.run()
+    if terminal_queued:
+        terminal = proc._telemetry_queue.get_nowait()
+        assert isinstance(terminal, TransportTelemetry)
+        assert terminal.safe_stop_attempts == 1
+        assert terminal.counters_final
+    else:
+        with pytest.raises(Empty):
+            proc._telemetry_queue.get_nowait()
+    metrics = json.loads((tmp_path / "output_metrics.json").read_text())
+    assert metrics["terminal_telemetry_queued"] is terminal_queued
+    assert metrics["transport_observations"]["safe_stop_attempts"] == 1
+    assert metrics["transport_observations"]["counters_final"]
+
+
+def test_startup_attach_failure_reports_and_closes_transport(monkeypatch):
+    from queue import Queue
+
+    sender = MagicMock()
+    proc = _make_proc()
+    proc._shutdown_event = mp.Event()
+    proc._error_queue = Queue()
+    monkeypatch.setattr(proc, "_create_sender", lambda: sender)
+    monkeypatch.setattr(
+        "src.output.process.SharedRingBuffer.attach",
+        MagicMock(side_effect=RuntimeError("attach failed")),
+    )
+    proc.run()
+    assert proc._shutdown_event.is_set()
+    assert "attach failed" in proc._error_queue.get_nowait().summary
+    sender.close.assert_called_once()
+
+
+def test_auto_relay_requires_explicit_current_session_arm():
+    from dataclasses import replace
+
+    proc = _make_proc()
+    proc._relay_config = replace(proc._relay_config, auto_fire_enabled=True)
+    proc._auto_relay_armed = mp.Value("b", 0)
+    message = _make_message()
+    assert not proc._is_auto_relay_active(message)
+    proc._auto_relay_armed.value = 1
+    assert proc._is_auto_relay_active(message)
+    proc._auto_relay_armed.value = 0
+    assert not proc._is_auto_relay_active(message)
+
+
 def _make_slewed_auto_proc(
     *,
     limit_dps: float = 30.0,
@@ -1019,7 +1110,10 @@ def test_run_loop_processes_messages_and_stops(monkeypatch) -> None:
 
     proc.run()
 
-    assert mock_sender.send.call_count == 1
+    assert 1 <= mock_sender.send.call_count <= 2  # pending auto may be superseded by stop
+    safe = decode_packet_v2(mock_sender.send.call_args.args[0])
+    assert safe.state == 0
+    assert safe.pan_vel == safe.tilt_vel == 0
     mock_sender.close.assert_called_once()
     mock_rb.close.assert_called_once()
     layout.cleanup()
@@ -1032,6 +1126,7 @@ def test_run_loop_reconnects_sender(monkeypatch) -> None:
     result_queue = mp.Queue()
     mock_sender = MagicMock()
     mock_sender.is_connected = False  # Force reconnect path
+    mock_sender.can_send = False
 
     proc = OutputProcess(
         layout=layout.layout,
@@ -1056,8 +1151,8 @@ def test_run_loop_reconnects_sender(monkeypatch) -> None:
 
     proc.run()
 
-    mock_sender.reconnect.assert_called_once()
-    mock_sender.send.assert_called_once()
+    assert mock_sender.reconnect.call_count >= 1
+    mock_sender.send.assert_called_once()  # disconnected auto dropped, safe send still attempted
     layout.cleanup()
 
 
@@ -1267,3 +1362,79 @@ def test_run_loop_fps_logging_triggers_at_300(monkeypatch) -> None:
     # After 300 frames, counter resets to 0, then +1 more = 1
     assert proc._frames_processed == 1
     layout.cleanup()
+
+
+@pytest.mark.unit
+def test_runtime_auto_manual_and_safe_stop_use_one_writer_and_sequence(monkeypatch) -> None:
+    packets = []
+    threads = set()
+    changed = threading.Condition()
+    mode = mp.Value("b", 0)
+    epoch = mp.Value("Q", 0, lock=mode.get_lock())
+    results = mp.Queue()
+
+    class Sender:
+        is_connected = True
+
+        def send(self, packet):
+            with changed:
+                packets.append(decode_packet_v2(packet))
+                threads.add(threading.current_thread().name)
+                changed.notify_all()
+
+        def reconnect(self):
+            return True
+
+        def close(self):
+            pass
+
+    sender = Sender()
+    proc = OutputProcess(
+        layout=None,
+        write_index=None,
+        result_queue=results,
+        shutdown_event=mp.Event(),
+        error_queue=mp.Queue(),
+        mode="camera",
+        camera_config=CameraConfig(),
+        comm_config=CommConfig(),
+        tracking_config=TrackingConfig(),
+        flags=RuntimeFlags(headless=True),
+        manual_mode=mode,
+        mode_generation=epoch,
+        manual_pan=mp.Value("d", 10),
+        manual_tilt=mp.Value("d", 0),
+    )
+    monkeypatch.setattr(proc, "_create_sender", lambda: sender)
+    monkeypatch.setattr(proc, "_write_metrics_summary", lambda *args: None)
+    monkeypatch.setattr("src.output.process.SharedRingBuffer.attach", lambda *args: MagicMock())
+    worker = threading.Thread(target=proc.run)
+    worker.start()
+    try:
+        results.put(_make_message())
+        with changed:
+            assert changed.wait_for(lambda: len(packets) >= 1, timeout=2)
+        with mode.get_lock():
+            mode.value = 1
+            epoch.value += 1
+        with changed:
+            assert changed.wait_for(
+                lambda: sum(bool(p.quality & 128) for p in packets) >= 3, timeout=2
+            )
+        with mode.get_lock():
+            mode.value = 0
+            epoch.value += 1
+        results.put(_make_message(frame_id=2, timestamp_ns=2_000_000_000))
+        with changed:
+            assert changed.wait_for(
+                lambda: packets[-1].timestamp_ms == 2000 and not packets[-1].quality & 128,
+                timeout=2,
+            )
+    finally:
+        results.put(None)
+        worker.join(3)
+    assert not worker.is_alive()
+    assert threads == {"TransportWriter"}
+    assert [p.sequence for p in packets] == list(range(len(packets)))
+    assert packets[-1].state == 0
+    assert packets[-1].pan_vel == packets[-1].tilt_vel == 0

@@ -91,6 +91,15 @@ class TrackingMessage:
     egomotion_applied_px: tuple[float, float] | None = None
     capture_age_ms: float = 0.0
     skipped_frames: int = 0
+    source_timestamp_ns: int | None = None
+    source_clock_domain: str = "unknown"
+    detector_runs: int = 0
+    processed_frames: int = 0
+    producer_drops: int = 0
+    consumer_skips: int = 0
+    last_true_measurement_ns: int | None = None
+    measurement_age_ms: float | None = None
+    prediction_std_px: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

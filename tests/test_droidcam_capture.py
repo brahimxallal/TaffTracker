@@ -44,9 +44,7 @@ def test_droidcam_video_request_uses_v5_encoded_stream_path() -> None:
         )
     )
 
-    assert request.startswith(
-        b"GET /v5/video/avc/640x480/port/0/os/win"
-    ) or request.startswith(
+    assert request.startswith(b"GET /v5/video/avc/640x480/port/0/os/win") or request.startswith(
         b"GET /v5/video/avc/640x480/port/0/os/linux"
     )
     assert b"/obs/7.0.0/client/243/nonce/5912/" in request
@@ -69,6 +67,7 @@ def test_droidcam_localhost_request_reports_adb_forward_port() -> None:
     )
 
     assert b"/port/4747/" in request
+
 
 @pytest.mark.unit
 def test_normalize_nal_payload_prefixes_single_raw_nal() -> None:
@@ -248,3 +247,36 @@ def test_remote_control_disabled_is_noop() -> None:
 
     assert result.applied == ()
     assert result.warnings == ()
+
+
+@pytest.mark.unit
+def test_latest_frame_read_bounds_nonblocking_socket_drain(monkeypatch) -> None:
+    source = DroidCamDirectCaptureSource(decoder=_FakeDecoder())
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    reads = 0
+
+    def receive(*, timeout_s: float) -> bool:
+        nonlocal reads
+        assert timeout_s == 0.0
+        reads += 1
+        assert reads <= 3, "a continuously ready producer must not starve the consumer"
+        return True
+
+    monkeypatch.setattr(source, "_recv_into_buffer", receive)
+    monkeypatch.setattr(source, "_decode_available_frames", lambda: frame)
+    try:
+        assert source._read_latest_frame() is frame
+        assert reads == 3
+    finally:
+        source.release()
+
+
+@pytest.mark.unit
+def test_release_closes_decoder_once() -> None:
+    decoder = _FakeDecoder()
+    close_calls = []
+    decoder.close = lambda: close_calls.append(1)
+    source = DroidCamDirectCaptureSource(decoder=decoder)
+    source.release()
+    source.release()
+    assert close_calls == [1]

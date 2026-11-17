@@ -145,9 +145,9 @@ def test_step_response_converges():
     try:
         positions = _simulate_closed_loop(proc, target_deg=15.0, n_frames=900)
         final_error = abs(15.0 - positions[-1])
-        assert (
-            final_error < 15.0 * 0.20
-        ), f"Failed to converge: final={positions[-1]:.2f}° error={final_error:.2f}°"
+        assert final_error < 15.0 * 0.20, (
+            f"Failed to converge: final={positions[-1]:.2f}° error={final_error:.2f}°"
+        )
     finally:
         layout.cleanup()
 
@@ -204,9 +204,9 @@ def test_step_response_settling_time():
             if all(abs(target - p) < threshold for p in positions[i:]):
                 settled_frame = i
                 break
-        assert (
-            settled_frame is not None and settled_frame < 1200
-        ), f"Did not settle within 1200 frames (settled at frame {settled_frame})"
+        assert settled_frame is not None and settled_frame < 1200, (
+            f"Did not settle within 1200 frames (settled at frame {settled_frame})"
+        )
     finally:
         layout.cleanup()
 
@@ -314,9 +314,9 @@ def test_large_step_does_not_oscillate():
         error_start = abs(50.0 - positions[60])  # error after initial transient
         error_mid = abs(50.0 - positions[300])
         error_end = abs(50.0 - positions[-1])
-        assert (
-            error_end < error_start
-        ), f"System diverging: error_start={error_start:.2f}° error_end={error_end:.2f}°"
+        assert error_end < error_start, (
+            f"System diverging: error_start={error_start:.2f}° error_end={error_end:.2f}°"
+        )
         assert error_end < error_mid or error_mid < error_start * 0.8, (
             f"System not converging: error_start={error_start:.2f}° "
             f"error_mid={error_mid:.2f}° error_end={error_end:.2f}°"

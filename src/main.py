@@ -1,17 +1,17 @@
 from __future__ import annotations
 
+import json
 import logging
 import multiprocessing as mp
 import os
 import signal
 import time
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from src.capture.process import CaptureProcess
 from src.cli import build_config, parse_args, validate_environment
-from src.inference.process import InferenceProcess
-from src.output.process import OutputProcess
+from src.config import PipelineConfig
 from src.process_supervisor import (
     all_processes_stopped,
     check_runtime_failures,
@@ -20,7 +20,8 @@ from src.process_supervisor import (
     log_error_reports,
     stop_processes,
 )
-from src.sensors.process import PhoneImuProcess
+from src.runtime.graph import RuntimeGraph
+from src.runtime.instance_lock import InstanceLock, shared_lock_path
 from src.shared.display_buffer import SharedDisplayBuffer
 from src.shared.logging_config import configure_logging_environment, configure_process_logging
 from src.shared.ring_buffer import SharedRingBuffer
@@ -40,8 +41,6 @@ __all__ = [
 
 LOGGER = logging.getLogger("main")
 
-_MAX_PROCESS_RESTARTS = 3
-
 
 def _setup_signal_handlers(shutdown_event: mp.synchronize.Event) -> None:
     """Setup signal handlers for graceful shutdown."""
@@ -54,7 +53,7 @@ def _setup_signal_handlers(shutdown_event: mp.synchronize.Event) -> None:
     signal.signal(signal.SIGTERM, signal_handler)
 
 
-def _log_system_info() -> None:
+def _log_system_info(playback_dir: Path | None = None) -> None:
     """Log system information for debugging and monitoring."""
     try:
         import platform
@@ -70,6 +69,20 @@ def _log_system_info() -> None:
             LOGGER.info(
                 "CUDA Memory: %.1f GB", torch.cuda.get_device_properties(0).total_memory / 1e9
             )
+            if playback_dir is not None:
+                import tensorrt
+
+                environment = {
+                    "platform": platform.system(),
+                    "python": platform.python_version(),
+                    "gpu": torch.cuda.get_device_name(0),
+                    "pytorch": torch.__version__,
+                    "cuda": torch.version.cuda,
+                    "tensorrt": tensorrt.__version__,
+                }
+                (playback_dir / "environment.json").write_text(
+                    json.dumps(environment, indent=2), encoding="utf-8"
+                )
     except ImportError:
         LOGGER.debug("Optional dependencies not available for system info logging")
     except Exception as e:
@@ -123,39 +136,50 @@ def _stop_processes(
 
 def _cleanup_runtime_resources(
     ring_buffer: SharedRingBuffer,
-    pid_lock_path: Path = Path("logs/.tracker.pid"),
+    pid_lock_path: Path | None = Path("logs/.tracker.pid"),
     *,
     display_buffer: SharedDisplayBuffer | None = None,
 ) -> None:
     cleanup_runtime_resources(ring_buffer, pid_lock_path, display_buffer=display_buffer)
 
 
-def _kill_previous_instance() -> None:
-    """Kill any previous tracker instance using a PID lock file."""
-    lock_path = Path("logs/.tracker.pid")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if lock_path.exists():
-        try:
-            old_pid = int(lock_path.read_text().strip())
-            if old_pid != os.getpid():
-                os.kill(old_pid, signal.SIGTERM)
-                import time
+def _kill_previous_instance() -> InstanceLock:
+    """Compatibility name: acquire ownership, never signal a PID from a file."""
+    return InstanceLock(shared_lock_path("hardware")).acquire()
 
-                time.sleep(0.5)
-                try:
-                    os.kill(old_pid, signal.SIGTERM)
-                except OSError:
-                    pass  # already dead
-                LOGGER.info("Killed previous tracker instance (PID %d)", old_pid)
-        except (ValueError, OSError):
-            pass  # stale or invalid pid file
-    lock_path.write_text(str(os.getpid()))
+
+@contextmanager
+def _claim_playback_directory(directory: Path, production_logs: Path) -> Iterator[None]:
+    directory = directory.resolve()
+    if directory in (production_logs.resolve(), Path("logs").resolve()):
+        raise ValueError("Playback requires its own empty run directory")
+    directory.mkdir(parents=True, exist_ok=True)
+    if any(directory.iterdir()):
+        raise ValueError(f"Playback run directory must be empty: {directory}")
+    pid_path = directory / ".tracker.pid"
+    with pid_path.open("x", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
+    try:
+        yield
+    finally:
+        pid_path.unlink(missing_ok=True)
 
 
 def main() -> None:
     mp.freeze_support()
     args = parse_args()
     config = build_config(args)
+    if args.run_dir is not None:
+        directory = config.paths.resolved_log_dir()
+        with _claim_playback_directory(directory, Path(args.config).resolve().parent / "logs"):
+            _run(config, directory, no_quit=args.no_quit)
+    else:
+        _run(config, no_quit=args.no_quit)
+
+
+def _run(
+    config: PipelineConfig, playback_dir: Path | None = None, *, no_quit: bool = False
+) -> None:
     resolved_log_file = (
         config.paths.resolve_path(config.flags.log_file)
         if config.flags.log_file is not None
@@ -167,206 +191,54 @@ def main() -> None:
         level_name=config.flags.log_level,
         force=True,
     )
-    validate_environment(config)
-    _kill_previous_instance()
-    config.paths.resolved_log_dir().mkdir(parents=True, exist_ok=True)
-
-    # Log system information for debugging and monitoring
-    _log_system_info()
-
-    # Multiprocessing isolates CPU-bound tracking from capture/output
-    # so the GIL does not serialize the pipeline.
-    ring_buffer, write_index = SharedRingBuffer.create(
-        (config.camera.height, config.camera.width, 3),
-        num_slots=config.flags.ring_buffer_slots,
-    )
-    result_queue: mp.Queue = mp.Queue(maxsize=1)
-    error_queue: mp.Queue = mp.Queue(maxsize=8)
-    capture_done_event = mp.Event()
-    shutdown_event = mp.Event()
-
-    # Setup signal handlers for graceful shutdown
-    _setup_signal_handlers(shutdown_event)
-
-    # Display via shared memory (zero-copy, no pickle overhead)
-    # (cv2.imshow only works reliably in main process on Windows)
-    display_buffer: SharedDisplayBuffer | None = None
-    if not config.flags.headless:
-        display_buffer = SharedDisplayBuffer.create(
-            (config.camera.height, config.camera.width, 3),
-        )
-
-    relay_flag = mp.Value("b", 0)
-    laser_enabled = mp.Value("b", int(config.laser.enabled))
-    relay_pulse_s = config.relay.pulse_ms / 1000.0
-    relay_off_time: float = 0.0
-    show_help: bool = False
-    relock_event = mp.Event()
-    cycle_target_event = mp.Event()
-
-    # Manual gimbal control shared state
-    manual_mode = mp.Value("b", 0)  # 0=auto, 1=manual
-    manual_pan = mp.Value("d", 0.0)  # absolute pan angle (degrees)
-    manual_tilt = mp.Value("d", 0.0)  # absolute tilt angle (degrees)
-    manual_keyboard = ManualKeyboardDriver(
-        ManualKeyboardConfig.from_servo_control(config.servo_control)
-    )
-
-    # Laser boresight offset (live-updated by interactive calibrator, read by OutputProcess)
-    laser_boresight_pan = mp.Value("d", float(config.laser_boresight.pan_offset_deg))
-    laser_boresight_tilt = mp.Value("d", float(config.laser_boresight.tilt_offset_deg))
-
-    from src.calibration.laser_boresight import LaserBoresight
-    from src.calibration.laser_calibrator import LaserCalibrator
-
-    laser_cal_save_path = (
-        config.paths.resolve_path(config.paths.calibration_dir) / "servo_limits.json"
-    )
-    laser_calibrator = LaserCalibrator(
-        save_path=laser_cal_save_path,
-        initial=LaserBoresight(
-            pan_offset_deg=float(config.laser_boresight.pan_offset_deg),
-            tilt_offset_deg=float(config.laser_boresight.tilt_offset_deg),
-        ),
-    )
-
-    def _make_capture():
-        return CaptureProcess(
-            ring_buffer.layout,
-            write_index,
-            config.source,
-            config.camera,
-            capture_done_event,
-            shutdown_event,
-            error_queue,
-            gpu_preprocess=config.flags.gpu_preprocess,
-            phone_camera_config=config.phone_camera,
-            droidcam_config=config.droidcam,
-        )
-
-    def _make_inference():
-        return InferenceProcess(
-            ring_buffer.layout,
-            write_index,
-            result_queue,
-            capture_done_event,
-            shutdown_event,
-            error_queue,
-            config.mode,
-            config.target,
-            config.camera,
-            config.tracking,
-            config.models,
-            config.paths,
-            config.laser,
-            preflight_config=config.preflight,
-            profile=config.flags.profile,
-            relock_event=relock_event,
-            cycle_target_event=cycle_target_event,
-            command_pan=manual_pan,
-            command_tilt=manual_tilt,
-            laser_enabled=laser_enabled,
-        )
-
-    def _make_output():
-        return OutputProcess(
-            ring_buffer.layout,
-            write_index,
-            result_queue,
-            shutdown_event,
-            error_queue,
-            config.mode,
-            config.camera,
-            config.comms,
-            config.tracking,
-            config.flags,
-            config.gimbal,
-            servo_control_config=config.servo_control,
-            search_config=config.search,
-            display_buffer_layout=display_buffer.layout if display_buffer is not None else None,
-            relay_flag=relay_flag,
-            relay_config=config.relay,
-            laser_enabled=laser_enabled,
-            manual_mode=manual_mode,
-            manual_pan=manual_pan,
-            manual_tilt=manual_tilt,
-            laser_boresight_pan=laser_boresight_pan,
-            laser_boresight_tilt=laser_boresight_tilt,
-        )
-
-    def _make_phone_imu():
-        return PhoneImuProcess(
-            config.phone_imu,
-            shutdown_event,
-            error_queue,
-        )
-
-    capture = _make_capture()
-    inference = _make_inference()
-    output = _make_output()
-    phone_imu = _make_phone_imu() if config.phone_imu.enabled else None
-
-    _process_factories: dict[str, callable] = {
-        "CaptureProcess": _make_capture,
-        "InferenceProcess": _make_inference,
-        "OutputProcess": _make_output,
-    }
-    if config.phone_imu.enabled:
-        _process_factories["PhoneImuProcess"] = _make_phone_imu
-    _restart_counts: dict[str, int] = {name: 0 for name in _process_factories}
-
-    processes = [capture, inference, output]
-    if phone_imu is not None:
-        processes.append(phone_imu)
+    _log_system_info(playback_dir)
+    graph = RuntimeGraph(config, measure_playback=playback_dir is not None)
     timer_resolution = ExitStack()
+    display_buffer = None
     try:
         timer_resolution.enter_context(WindowsTimerResolution(period_ms=1))
-        for process in processes:
-            process.start()
+        graph.start()
+        shutdown_event = graph._shutdown_event
+        display_buffer = graph._display_buffer
+        relay_flag = graph._relay_flag
+        laser_enabled = graph._laser_enabled
+        relock_event = graph._relock_event
+        cycle_target_event = graph._cycle_target_event
+        manual_mode = graph._manual_mode
+        manual_pan = graph._manual_pan
+        manual_tilt = graph._manual_tilt
+        laser_boresight_pan = graph._laser_boresight_pan
+        laser_boresight_tilt = graph._laser_boresight_tilt
+        _setup_signal_handlers(shutdown_event)
+        relay_pulse_s = config.relay.pulse_ms / 1000.0
+        relay_off_time = 0.0
+        show_help = False
+        manual_keyboard = ManualKeyboardDriver(
+            ManualKeyboardConfig.from_servo_control(config.servo_control)
+        )
+        from src.calibration.laser_boresight import LaserBoresight
+        from src.calibration.laser_calibrator import LaserCalibrator
 
-        # Main monitoring loop (includes display when not headless)
-        while not shutdown_event.is_set():
-            reports, dead_processes = _check_runtime_failures(processes, error_queue)
-            if dead_processes:
-                restarted_any = False
-                for dead in dead_processes:
-                    name = dead.name
-                    LOGGER.error("%s exited unexpectedly with code %s", name, dead.exitcode)
-                    factory = _process_factories.get(name)
-                    if factory and _restart_counts[name] < _MAX_PROCESS_RESTARTS:
-                        _restart_counts[name] += 1
-                        LOGGER.warning(
-                            "Restarting %s (attempt %d/%d)",
-                            name,
-                            _restart_counts[name],
-                            _MAX_PROCESS_RESTARTS,
-                        )
-                        new_proc = factory()
-                        idx = processes.index(dead)
-                        processes[idx] = new_proc
-                        new_proc.start()
-                        restarted_any = True
-                    else:
-                        LOGGER.error(
-                            "%s exhausted restart attempts (%d) — shutting down",
-                            name,
-                            _MAX_PROCESS_RESTARTS,
-                        )
-                        _log_error_reports(reports)
-                        shutdown_event.set()
-                        break
-                if restarted_any and not shutdown_event.is_set():
-                    _log_error_reports(reports)
-                    continue
-            if reports and not dead_processes:
-                _log_error_reports(reports)
-                shutdown_event.set()
+        calibration_dir = playback_dir or config.paths.resolve_path(config.paths.calibration_dir)
+        laser_calibrator = LaserCalibrator(
+            save_path=calibration_dir / "servo_limits.json",
+            geometry={
+                **({"hfov_deg": config.camera.fov} if config.camera.fov is not None else {}),
+                "orientation": config.camera.orientation.value,
+            },
+            initial=LaserBoresight(
+                pan_offset_deg=float(config.laser_boresight.pan_offset_deg),
+                tilt_offset_deg=float(config.laser_boresight.tilt_offset_deg),
+            ),
+        )
+        while graph.is_running and not shutdown_event.is_set():
+            if playback_dir is not None and (playback_dir / "playback.stop").is_file():
                 break
-
-            # Check if all processes have completed normally
-            if _all_processes_stopped(processes):
+            snapshot = graph.poll()
+            if not snapshot.running:
+                if playback_dir is not None and snapshot.error_summaries:
+                    raise RuntimeError("A playback worker failed")
                 break
-
             # Display frames in main process (cv2.imshow requires main process on Windows)
             if display_buffer is not None:
                 frame = display_buffer.read()
@@ -393,7 +265,7 @@ def main() -> None:
                         key = -1
                         key_low = 0
 
-                if _is_quit_hotkey(key_low, args.no_quit) and not laser_calibrator.active:
+                if _is_quit_hotkey(key_low, no_quit) and not laser_calibrator.active:
                     LOGGER.info("Quit requested via keyboard")
                     shutdown_event.set()
                     break
@@ -425,12 +297,12 @@ def main() -> None:
                 if key_low == ord("m"):
                     if manual_mode.value:
                         # Exiting manual → back to auto: snap to nearest target
-                        manual_mode.value = 0
+                        graph.set_manual_mode(False)
                         relock_event.set()
                         LOGGER.info("Switched to AUTO tracking (relock)")
                     else:
                         # Entering manual: seamless handoff from current position
-                        manual_mode.value = 1
+                        graph.set_manual_mode(True)
                         LOGGER.info(
                             "Switched to MANUAL (pan=%.1f tilt=%.1f)",
                             manual_pan.value,
@@ -460,18 +332,22 @@ def main() -> None:
 
     except KeyboardInterrupt:
         LOGGER.info("Shutdown requested by user")
-        shutdown_event.set()
-    except Exception as e:
-        LOGGER.exception("Unexpected error in main process: %s", e)
-        shutdown_event.set()
+    except Exception:
+        LOGGER.exception("Unexpected error in main process")
+        raise
     finally:
-        # Ensure shutdown event is set
-        shutdown_event.set()
-
         try:
-            _log_error_reports(_drain_error_reports(error_queue))
-            _stop_processes(processes)
-            _cleanup_runtime_resources(ring_buffer, display_buffer=display_buffer)
+            snapshot = graph.stop()
+            if display_buffer is not None:
+                import cv2
+
+                cv2.destroyAllWindows()
+            if playback_dir is not None and (
+                snapshot.error_summaries
+                or graph._forced_processes
+                or any(process.exitcode for process in snapshot.process_states)
+            ):
+                raise RuntimeError("Playback workers did not finish cleanly")
         finally:
             timer_resolution.close()
 

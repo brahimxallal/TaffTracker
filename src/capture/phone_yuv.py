@@ -98,6 +98,7 @@ class PhoneYuvCaptureSource:
         start_listening: bool = True,
     ) -> None:
         self._config = config or PhoneCameraRuntimeConfig()
+        self._lifecycle_lock = threading.Lock()
         self._frame_listener: socket.socket | None = None
         self._control_listener: socket.socket | None = None
         self._frame_sock: socket.socket | None = None
@@ -108,6 +109,8 @@ class PhoneYuvCaptureSource:
         self._latest_lock = threading.Lock()
         self._latest_frame: np.ndarray | None = None
         self._latest_header: FrameHeader | None = None
+        # Written only by the frame reader; consumers update _last_header separately.
+        self._reader_header: FrameHeader | None = None
         self._last_delivered_sequence: int | None = None
         self._released = False
         self._adb_reverse_started = False
@@ -115,6 +118,7 @@ class PhoneYuvCaptureSource:
         self._phone_app_started = False
         self._startup_controls_sent = False
         self._last_header: FrameHeader | None = None
+        self._frame_timing: tuple[int | None, str] = (None, "android_camera_sensor")
         self._last_frame_shape: tuple[int, int] | None = None
         self._stats_window_start_host_s: float | None = None
         self._stats_window_start_android_ns: int | None = None
@@ -139,6 +143,11 @@ class PhoneYuvCaptureSource:
     @property
     def last_header(self) -> FrameHeader | None:
         return self._last_header
+
+    @property
+    def frame_timing(self) -> tuple[int | None, str]:
+        """Source timing paired with the last returned frame, never the host clock."""
+        return self._frame_timing
 
     def isOpened(self) -> bool:
         if self._released:
@@ -180,10 +189,15 @@ class PhoneYuvCaptureSource:
 
         if frame is None:
             return False, None
+        if self._last_header is not None:
+            self._frame_timing = (self._last_header.timestamp_ns, "android_camera_sensor")
         return True, frame
 
     def release(self) -> None:
-        self._released = True
+        with self._lifecycle_lock:
+            if self._released:
+                return
+            self._released = True
         self._close_frame_socket()
         self._close_control_socket()
         self._close_socket_attr("_frame_listener")
@@ -192,18 +206,20 @@ class PhoneYuvCaptureSource:
             self._remove_adb_reverse()
 
     def _ensure_listening(self) -> None:
+        for attr, host, port in (
+            ("_frame_listener", self._config.frame_host, self._config.frame_port),
+            ("_control_listener", self._config.control_host, self._config.control_port),
+        ):
+            with self._lifecycle_lock:
+                if self._released:
+                    return
+                missing = getattr(self, attr) is None
+            if missing:
+                listener = self._open_listener(host, port)
+                if not self._adopt_socket(attr, listener):
+                    return
         if self._released:
             return
-        if self._frame_listener is None:
-            self._frame_listener = self._open_listener(
-                self._config.frame_host,
-                self._config.frame_port,
-            )
-        if self._control_listener is None:
-            self._control_listener = self._open_listener(
-                self._config.control_host,
-                self._config.control_port,
-            )
         if self._config.adb_reverse and not self._adb_reverse_started:
             self._start_adb_reverse()
         self._start_phone_app_once()
@@ -222,33 +238,37 @@ class PhoneYuvCaptureSource:
         return listener
 
     def _ensure_frame_socket(self) -> bool:
-        if self._frame_sock is not None:
+        with self._lifecycle_lock:
+            if self._released:
+                return False
+            connected = self._frame_sock is not None
+        if connected:
             self._accept_control_socket()
             if self._config.background_reader:
                 self._start_background_reader()
-            return True
+            return not self._released
 
         self._ensure_listening()
         self._accept_control_socket()
-        if self._frame_listener is None:
-            return False
-
+        with self._lifecycle_lock:
+            listener = self._frame_listener
+            if self._released or listener is None:
+                return False
         try:
-            sock, addr = self._frame_listener.accept()
-        except TimeoutError:
-            return False
-        except BlockingIOError:
+            sock, addr = listener.accept()
+        except OSError:
             return False
 
         sock.settimeout(self._config.read_timeout_s)
-        self._frame_sock = sock
+        if not self._adopt_socket("_frame_sock", sock):
+            return False
         self._recv_buffer.clear()
         LOGGER.info("Phone YUV frame stream connected from %s", addr)
         self._accept_control_socket()
         self._send_startup_controls()
         if self._config.background_reader:
             self._start_background_reader()
-        return True
+        return not self._released
 
     def _read_from_background_reader(self) -> tuple[bool, np.ndarray | None]:
         if not self._ensure_frame_socket():
@@ -266,20 +286,22 @@ class PhoneYuvCaptureSource:
                 return False, None
             self._last_delivered_sequence = header.sequence
             self._last_header = header
+            self._frame_timing = (header.timestamp_ns, "android_camera_sensor")
             return True, frame
 
     def _start_background_reader(self) -> None:
-        if self._reader_thread is not None and self._reader_thread.is_alive():
-            return
-        if self._frame_sock is None:
-            return
-        self._reader_stop.clear()
-        self._reader_thread = threading.Thread(
-            target=self._background_reader_loop,
-            name="PhoneYuvReader",
-            daemon=True,
-        )
-        self._reader_thread.start()
+        with self._lifecycle_lock:
+            if self._released or self._frame_sock is None:
+                return
+            if self._reader_thread is not None and self._reader_thread.is_alive():
+                return
+            self._reader_stop.clear()
+            self._reader_thread = threading.Thread(
+                target=self._background_reader_loop,
+                name="PhoneYuvReader",
+                daemon=True,
+            )
+            self._reader_thread.start()
 
     def _background_reader_loop(self) -> None:
         while not self._reader_stop.is_set() and not self._released:
@@ -287,71 +309,84 @@ class PhoneYuvCaptureSource:
                 frame = self._read_latest_frame()
             except (EOFError, OSError, ValueError) as exc:
                 if not self._reader_stop.is_set() and not self._released:
-                    LOGGER.warning("Phone YUV background reader failed; waiting for reconnect: %s", exc)
+                    LOGGER.warning(
+                        "Phone YUV background reader failed; waiting for reconnect: %s", exc
+                    )
                 self._close_frame_socket_from_reader()
                 return
             if frame is None:
                 continue
-            header = self._last_header
+            header = self._reader_header
             if header is None:
                 continue
             with self._latest_lock:
+                if self._released or self._reader_stop.is_set():
+                    return
                 self._latest_header = header
                 self._latest_frame = frame
 
     def _stop_background_reader(self) -> None:
-        self._reader_stop.set()
-        thread = self._reader_thread
+        with self._lifecycle_lock:
+            self._reader_stop.set()
+            thread = self._reader_thread
+            if threading.current_thread() is not thread:
+                self._reader_thread = None
         if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
             thread.join(timeout=0.5)
-        if threading.current_thread() is not thread:
-            self._reader_thread = None
         with self._latest_lock:
             self._latest_header = None
             self._latest_frame = None
             self._last_delivered_sequence = None
 
     def _accept_control_socket(self) -> None:
-        if self._control_sock is not None or self._control_listener is None:
+        with self._lifecycle_lock:
+            if self._released:
+                return
+            connected = self._control_sock is not None
+            listener = self._control_listener
+        if connected or listener is None:
             self._send_startup_controls()
             return
-
-        readable, _, _ = select.select([self._control_listener], [], [], 0.0)
-        if not readable:
-            return
-
         try:
-            sock, addr = self._control_listener.accept()
-        except TimeoutError:
-            return
-        except BlockingIOError:
+            readable, _, _ = select.select([listener], [], [], 0.0)
+            if not readable:
+                return
+            sock, addr = listener.accept()
+        except (OSError, ValueError):
             return
 
         sock.settimeout(self._config.control_timeout_s)
-        self._control_sock = sock
+        if not self._adopt_socket("_control_sock", sock):
+            return
         self._startup_controls_sent = False
         LOGGER.info("Phone YUV control stream connected from %s", addr)
         self._send_startup_controls()
 
     def _send_startup_controls(self) -> None:
-        if self._startup_controls_sent or self._control_sock is None:
-            return
+        with self._lifecycle_lock:
+            sock = self._control_sock
+            if self._released or self._startup_controls_sent or sock is None:
+                return
 
         payload = b"".join(
             (json.dumps(command, separators=(",", ":")) + "\n").encode("utf-8")
             for command in self._startup_commands()
         )
         if not payload:
-            self._startup_controls_sent = True
+            with self._lifecycle_lock:
+                if self._control_sock is sock and not self._released:
+                    self._startup_controls_sent = True
             return
 
         try:
-            self._control_sock.sendall(payload)
+            sock.sendall(payload)
         except OSError as exc:
             LOGGER.warning("Failed to send phone YUV startup controls: %s", exc)
             self._close_control_socket()
             return
-        self._startup_controls_sent = True
+        with self._lifecycle_lock:
+            if self._control_sock is sock and not self._released:
+                self._startup_controls_sent = True
 
     def _mode_controls(self) -> dict[str, Any]:
         controls = dict(self._config.startup_controls)
@@ -444,7 +479,9 @@ class PhoneYuvCaptureSource:
 
         header, payload = latest
         frame = self._payload_to_bgr(header, payload)
-        self._last_header = header
+        self._reader_header = header
+        if not self._config.background_reader:
+            self._last_header = header
         self._last_frame_shape = (header.height, header.width)
         self._record_stream_stats(header)
         return frame
@@ -492,19 +529,21 @@ class PhoneYuvCaptureSource:
         self._stats_frames = 1
 
     def _recv_into_buffer(self, *, timeout_s: float) -> bool:
-        if self._frame_sock is None:
-            return False
+        with self._lifecycle_lock:
+            sock = self._frame_sock
+            if self._released or sock is None:
+                return False
 
         if timeout_s <= 0.0:
-            readable, _, _ = select.select([self._frame_sock], [], [], 0.0)
+            readable, _, _ = select.select([sock], [], [], 0.0)
             if not readable:
                 return False
-            self._frame_sock.settimeout(0.0)
+            sock.settimeout(0.0)
         else:
-            self._frame_sock.settimeout(timeout_s)
+            sock.settimeout(timeout_s)
 
         try:
-            data = self._frame_sock.recv(self._config.recv_chunk_bytes)
+            data = sock.recv(self._config.recv_chunk_bytes)
         except (TimeoutError, BlockingIOError):
             return False
 
@@ -551,9 +590,7 @@ class PhoneYuvCaptureSource:
 
         expected_len = width * height * 3 // 2
         if len(payload) != expected_len:
-            raise ValueError(
-                f"invalid phone YUV payload length: {len(payload)} != {expected_len}"
-            )
+            raise ValueError(f"invalid phone YUV payload length: {len(payload)} != {expected_len}")
 
         yuv = np.frombuffer(payload, dtype=np.uint8).reshape((height * 3 // 2, width))
         if header.pixel_format == PIXEL_FORMAT_I420:
@@ -621,8 +658,8 @@ class PhoneYuvCaptureSource:
                 LOGGER.debug("Failed to remove adb reverse for phone YUV port %d", port)
 
     def _close_frame_socket(self) -> None:
-        self._stop_background_reader()
         self._close_socket_attr("_frame_sock")
+        self._stop_background_reader()
         self._recv_buffer.clear()
 
     def _close_frame_socket_from_reader(self) -> None:
@@ -637,11 +674,24 @@ class PhoneYuvCaptureSource:
         self._startup_controls_sent = False
         self._close_socket_attr("_control_sock")
 
+    def _adopt_socket(self, attr: str, sock: socket.socket) -> bool:
+        with self._lifecycle_lock:
+            adopted = not self._released and getattr(self, attr) is None
+            if adopted:
+                setattr(self, attr, sock)
+        if not adopted:
+            self._shutdown_socket(sock)
+        return adopted
+
     def _close_socket_attr(self, attr: str) -> None:
-        sock = getattr(self, attr)
-        if sock is None:
-            return
-        setattr(self, attr, None)
+        with self._lifecycle_lock:
+            sock = getattr(self, attr)
+            setattr(self, attr, None)
+        if sock is not None:
+            self._shutdown_socket(sock)
+
+    @staticmethod
+    def _shutdown_socket(sock: socket.socket) -> None:
         try:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:

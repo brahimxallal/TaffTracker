@@ -41,7 +41,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--source-backend",
         default=None,
-        choices=("opencv", "phone_yuv", "phone_mpeg", "phone_h264", "droidcam"),
+        choices=("opencv", "phone_yuv", "phone_mpeg", "phone_h264", "droidcam", "scrcpy"),
         help="Capture source implementation for the next run",
     )
     parser.add_argument(
@@ -54,6 +54,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--headless", action="store_true", help="Disable display window")
     parser.add_argument("--profile", action="store_true", help="Enable frequent profiler output")
     parser.add_argument("--log-file", type=str, default=None, help="Write logs to file")
+    parser.add_argument(
+        "--run-dir",
+        type=Path,
+        help="Isolate outputs for local file playback (--mode video --no-comm)",
+    )
     parser.add_argument(
         "--log-level",
         default=None,
@@ -78,9 +83,15 @@ def parse_args() -> argparse.Namespace:
 
 def build_config(args: argparse.Namespace) -> PipelineConfig:
     """Load YAML defaults, apply CLI overrides, and emit a summary log line."""
-    yaml_data = load_yaml_config(Path(args.config))
+    config_path = Path(args.config)
+    run_dir = getattr(args, "run_dir", None)
+    if run_dir is not None and any(
+        str(path).startswith(("//", "\\\\")) for path in (run_dir, config_path)
+    ):
+        raise ValueError("--run-dir requires local config and output paths")
+    yaml_data = load_yaml_config(config_path)
     cli_overrides = {k: v for k, v in vars(args).items() if v is not None and k != "config"}
-    config = build_config_from_yaml(yaml_data, cli_overrides)
+    config = build_config_from_yaml(yaml_data, cli_overrides, config_path=config_path)
     LOGGER.info(
         "Adaptive mode (Q=%.1f, R=%.1f, max_lost=%d) at %d FPS | controller=PID",
         config.tracking.process_noise,
@@ -98,11 +109,24 @@ def validate_environment(config: PipelineConfig) -> None:
         if config.target == "human"
         else config.models.dog_engine_path
     )
-    if not engine_path.exists():
-        raise FileNotFoundError(
-            f"Required TensorRT engine missing: {engine_path}. Run scripts/export_engines.py first."
+    export_help = "Run scripts/export_engines.py first."
+    if config.mode == "video" and not config.comms.enabled:
+        precision_args = (
+            ' --precision int8 --calib-images "path/to/existing/calibration/images"'
+            if engine_path.stem.endswith("-int8")
+            else ""
         )
-    validate_tensorrt_engine_compatibility(engine_path)
+        export_help = (
+            f"From the project checkout on this host, run python scripts/export_engines.py "
+            f"--target {config.target} --imgsz {config.models.image_size}{precision_args}. "
+            f"Place the exported engine at {engine_path}."
+        )
+    if not engine_path.exists():
+        raise FileNotFoundError(f"Required TensorRT engine missing: {engine_path}. {export_help}")
+    try:
+        validate_tensorrt_engine_compatibility(engine_path)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc} {export_help}") from exc
 
     source = config.source.strip()
     is_stream_source = source.lower().startswith(("http://", "https://", "rtsp://"))

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import struct
+
 import pytest
 
 from scripts.calibrate import (
@@ -12,6 +14,13 @@ from scripts.calibrate import (
     write_offsets_and_confirm,
 )
 from src.shared.protocol import encode_cal_get_offsets, encode_cal_set_offsets
+
+
+def _get_offsets_response(pan: float, tilt: float) -> bytes:
+    from src.shared.protocol import CAL_CMD_GET_OFFSETS, HEADER_CAL, checksum_bytes
+
+    payload = struct.pack("<BhhH", CAL_CMD_GET_OFFSETS, round(pan * 100), round(tilt * 100), 0)
+    return bytes([HEADER_CAL]) + payload + struct.pack("<H", checksum_bytes(payload))
 
 
 class _FakeTransport:
@@ -65,7 +74,9 @@ def test_read_current_offsets_skips_false_cal_header() -> None:
 @pytest.mark.unit
 def test_write_offsets_resyncs_past_firmware_logs() -> None:
     transport = _FakeTransport(
-        b"W (123) comm: calibration\r\n" + encode_cal_set_offsets(1.25, -2.5)
+        b"W (123) comm: calibration\r\n"
+        + encode_cal_set_offsets(1.25, -2.5)
+        + _get_offsets_response(1.25, -2.5)
     )
 
     assert write_offsets_and_confirm(transport, 1.25, -2.5) is True
@@ -73,6 +84,17 @@ def test_write_offsets_resyncs_past_firmware_logs() -> None:
 
 @pytest.mark.unit
 def test_write_offsets_requires_set_ack() -> None:
-    transport = _FakeTransport(encode_cal_get_offsets() + encode_cal_set_offsets(1.25, -2.5))
+    transport = _FakeTransport(
+        encode_cal_get_offsets()
+        + encode_cal_set_offsets(1.25, -2.5)
+        + _get_offsets_response(1.25, -2.5)
+    )
 
     assert write_offsets_and_confirm(transport, 1.25, -2.5) is True
+
+
+@pytest.mark.parametrize("readback", [b"", _get_offsets_response(0.0, 0.0)])
+def test_write_offsets_rejects_echo_without_matching_effective_readback(readback):
+    transport = _FakeTransport(encode_cal_set_offsets(1.25, -2.5) + readback)
+    assert not write_offsets_and_confirm(transport, 1.25, -2.5)
+    assert transport.writes[-1] == encode_cal_get_offsets()

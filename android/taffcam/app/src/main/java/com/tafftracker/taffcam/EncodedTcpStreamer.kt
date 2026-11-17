@@ -3,8 +3,6 @@ package com.tafftracker.taffcam
 import java.io.BufferedOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -24,20 +22,31 @@ data class EncodedFramePacket(
 class EncodedTcpStreamer(
     private val host: String,
     private val port: Int,
+    private val socketFactory: () -> Socket = ::Socket,
     private val status: (String) -> Unit
 ) {
-    private val running = AtomicBoolean(false)
+    @Volatile private var running = AtomicBoolean(false)
+    private var activeSocket: Socket? = null
     private val latest = AtomicReference<EncodedFramePacket?>(null)
     private val codecConfig = AtomicReference<EncodedFramePacket?>(null)
     private var worker: Thread? = null
 
+    @Synchronized
     fun start() {
-        if (running.getAndSet(true)) return
-        worker = Thread(::runLoop, "TaffCamEncodedTcp").apply { start() }
+        if (running.get()) return
+        val active = AtomicBoolean(true)
+        running = active
+        worker = Thread({ runLoop(active) }, "TaffCamEncodedTcp").apply { start() }
     }
 
+    @Synchronized
     fun stop() {
         running.set(false)
+        try {
+            activeSocket?.close()
+        } catch (_: Exception) {
+        }
+        activeSocket = null
         latest.set(null)
         codecConfig.set(null)
         worker?.interrupt()
@@ -45,6 +54,7 @@ class EncodedTcpStreamer(
     }
 
     fun offer(packet: EncodedFramePacket) {
+        PacketCodec.validate(packet)
         if ((packet.flags and FLAG_CODEC_CONFIG) != 0) {
             codecConfig.set(packet)
             return
@@ -52,19 +62,23 @@ class EncodedTcpStreamer(
         latest.set(packet)
     }
 
-    private fun runLoop() {
-        while (running.get()) {
+    private fun runLoop(active: AtomicBoolean) {
+        while (active.get()) {
             try {
-                Socket().use { socket ->
+                socketFactory().use { socket ->
+                    synchronized(this) {
+                        if (!active.get()) return
+                        activeSocket = socket
+                    }
                     socket.tcpNoDelay = true
                     socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
                     status("MPEG stream connected to $host:$port.")
                     BufferedOutputStream(socket.getOutputStream(), 1 shl 20).use { out ->
                         var sentConfigSequence = -1L
-                        while (running.get() && socket.isConnected) {
+                        while (active.get() && socket.isConnected) {
                             codecConfig.get()?.let { packet ->
                                 if (packet.sequence != sentConfigSequence) {
-                                    out.write(packet.wireHeader())
+                                    out.write(PacketCodec.encodedWireHeader(packet))
                                     out.write(packet.payload)
                                     out.flush()
                                     sentConfigSequence = packet.sequence
@@ -75,7 +89,7 @@ class EncodedTcpStreamer(
                                 Thread.sleep(IDLE_SLEEP_MS)
                                 continue
                             }
-                            out.write(packet.wireHeader())
+                            out.write(PacketCodec.encodedWireHeader(packet))
                             out.write(packet.payload)
                             out.flush()
                         }
@@ -85,7 +99,7 @@ class EncodedTcpStreamer(
                 Thread.currentThread().interrupt()
                 return
             } catch (ex: Exception) {
-                if (running.get()) {
+                if (active.get()) {
                     status("MPEG stream waiting for $host:$port (${ex.message}).")
                     try {
                         Thread.sleep(RETRY_SLEEP_MS)
@@ -98,39 +112,7 @@ class EncodedTcpStreamer(
         }
     }
 
-    private fun EncodedFramePacket.header(): ByteArray {
-        return ByteBuffer.allocate(HEADER_SIZE)
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .put(MAGIC)
-            .putShort(VERSION.toShort())
-            .putShort(HEADER_SIZE.toShort())
-            .putLong(sequence)
-            .putLong(timestampNs)
-            .putShort(width.toShort())
-            .putShort(height.toShort())
-            .putShort(codec.toShort())
-            .putShort(flags.toShort())
-            .putLong(exposureNs)
-            .putInt(iso)
-            .putFloat(focusDiopters)
-            .putInt(payload.size)
-            .array()
-    }
-
-    private fun EncodedFramePacket.wireHeader(): ByteArray {
-        val frameHeader = header()
-        return ByteBuffer.allocate(LENGTH_PREFIX_SIZE + frameHeader.size)
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .putInt(frameHeader.size + payload.size)
-            .put(frameHeader)
-            .array()
-    }
-
     private companion object {
-        val MAGIC: ByteArray = "TAFFENC1".toByteArray(Charsets.US_ASCII)
-        const val VERSION = 1
-        const val LENGTH_PREFIX_SIZE = 4
-        const val HEADER_SIZE = 56
         const val FLAG_CODEC_CONFIG = 2
         const val CONNECT_TIMEOUT_MS = 500
         const val IDLE_SLEEP_MS = 1L

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import importlib
+from dataclasses import replace
+
+import pytest
 
 from src.config_loader import build_config_from_yaml
 from src.gui.view_model import (
@@ -213,3 +216,27 @@ def test_build_runtime_diagnostic_rows_formats_latency_breakdown():
     assert rows["Wait"] == "1.2 ms"
     assert rows["Lock"] == "99% (99/100)"
     assert rows["Display drops"] == "1/120 (0.8%)"
+
+
+@pytest.mark.parametrize("fov", [float("nan"), float("inf"), 180.0, -1.0])
+def test_gui_launch_uses_same_fov_validation_as_config_loader(fov):
+    config = build_config_from_yaml({"camera": {"fov": 66.2}})
+    settings = replace(launch_settings_from_config(config), camera_fov=fov)
+
+    assert any("camera.fov" in error for error in validate_launch_settings(settings))
+    with pytest.raises(ValueError, match="camera.fov"):
+        apply_launch_settings(config, settings)
+
+
+def test_gui_tuning_rejects_nonfinite_values_before_replacing_active_config():
+    config = build_config_from_yaml({})
+    settings = replace(tuning_settings_from_config(config), gimbal_kp=float("nan"))
+
+    with pytest.raises(ValueError, match="gimbal.kp"):
+        apply_tuning_settings(config, settings)
+    assert config.gimbal.kp == 1.2
+
+
+def test_gui_launch_accepts_same_small_positive_capture_dimensions_as_cli():
+    config = build_config_from_yaml({"mode": "video", "camera": {"width": 64, "height": 48}})
+    assert validate_launch_settings(launch_settings_from_config(config)) == ()

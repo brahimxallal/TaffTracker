@@ -3,6 +3,12 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+dependencies {
+    implementation("androidx.core:core:1.15.0")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
+
 android {
     namespace = "com.tafftracker.taffcam"
     compileSdk = 35
@@ -22,5 +28,11 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    testOptions {
+        unitTests.all {
+            it.systemProperty("taffcam.vectors", rootProject.file("test-vectors.properties").absolutePath)
+        }
     }
 }

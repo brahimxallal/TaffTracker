@@ -27,7 +27,7 @@ with synthetic messages, assert the integrator behaves.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import degrees, sin
+from math import degrees, isfinite, sin
 
 from src.config import GimbalConfig, SearchConfig, ServoControlConfig
 from src.output.command_smoother import CommandSlewLimiter
@@ -53,6 +53,10 @@ class AutoControllerConfig:
     tilt_scale: float
     deadband_deg: float
     predictive_lead_s: float
+    predictive_lead_mode: str
+    predictive_lead_max_s: float
+    predictive_lead_max_measurement_age_ms: float
+    predictive_lead_max_std_px: float
     gain_schedule_threshold_deg: float
     effective_kp_far: float
     effective_kp_near: float
@@ -84,6 +88,10 @@ class AutoControllerConfig:
             tilt_scale=gimbal_config.tilt_scale,
             deadband_deg=gimbal_config.deadband_deg,
             predictive_lead_s=gimbal_config.predictive_lead_s,
+            predictive_lead_mode=gimbal_config.predictive_lead_mode,
+            predictive_lead_max_s=gimbal_config.predictive_lead_max_s,
+            predictive_lead_max_measurement_age_ms=gimbal_config.predictive_lead_max_measurement_age_ms,
+            predictive_lead_max_std_px=gimbal_config.predictive_lead_max_std_px,
             gain_schedule_threshold_deg=gimbal_config.gain_schedule_threshold_deg,
             effective_kp_far=gimbal_config.effective_kp_far,
             effective_kp_near=gimbal_config.effective_kp_near,
@@ -191,11 +199,69 @@ def _compute_dt_seconds(
     timestamp goes backwards (clock skew across processes).
     """
     fallback = 1.0 / max(message.fps, 1.0) if message.fps > 0 else 1.0 / 60.0
-    if state.last_encode_ts_ns is None:
+    if not isinstance(message.timestamp_ns, int) or not isinstance(state.last_encode_ts_ns, int):
         return fallback
     if message.timestamp_ns <= state.last_encode_ts_ns:
         return fallback
     return min((message.timestamp_ns - state.last_encode_ts_ns) / 1e9, 0.1)
+
+
+def _angular_velocity(message: TrackingMessage) -> tuple[float, float]:
+    velocity = message.servo_angular_velocity or message.angular_velocity or (0.0, 0.0)
+    if not all(isfinite(degrees(value)) for value in velocity):
+        return 0.0, 0.0
+    return velocity
+
+
+def _predictive_lead_seconds(
+    message: TrackingMessage,
+    config: AutoControllerConfig,
+    now_ns: int | None,
+) -> float:
+    """Bound host-read-to-encode age plus an explicitly configured residual delay.
+
+    The state is already predicted to message.timestamp_ns, so measurement age
+    only guards freshness; adding it again would extrapolate the same interval
+    twice. Source sensor timestamps and overlapping latency summaries are never
+    part of this host-clock calculation. Unknown uncertainty disables measured
+    lead. Fixed mode retains the established horizon and needs no new metadata.
+    """
+    velocity = message.servo_angular_velocity or message.angular_velocity or (0.0, 0.0)
+    if not all(isfinite(degrees(value)) for value in velocity):
+        return 0.0
+    if config.predictive_lead_mode == "fixed":
+        return config.predictive_lead_s if isfinite(config.predictive_lead_s) else 0.0
+    if config.predictive_lead_mode != "measured_host":
+        return 0.0
+    if (
+        not isinstance(now_ns, int)
+        or not isinstance(message.timestamp_ns, int)
+        or message.timestamp_ns <= 0
+        or now_ns < message.timestamp_ns
+    ):
+        return 0.0
+    measurement_age_ms = message.measurement_age_ms
+    std_px = message.prediction_std_px
+    if measurement_age_ms is None or std_px is None:
+        return 0.0
+    values = (
+        measurement_age_ms,
+        std_px,
+        config.predictive_lead_s,
+        config.predictive_lead_max_s,
+        config.predictive_lead_max_measurement_age_ms,
+        config.predictive_lead_max_std_px,
+    )
+    if any(not isfinite(value) or value < 0 for value in values):
+        return 0.0
+    host_age_s = (now_ns - message.timestamp_ns) / 1e9
+    if (
+        host_age_s > config.predictive_lead_max_s
+        or measurement_age_ms + host_age_s * 1000 > config.predictive_lead_max_measurement_age_ms
+        or std_px > config.predictive_lead_max_std_px
+    ):
+        return 0.0
+    return min(config.predictive_lead_max_s, host_age_s + config.predictive_lead_s)
 
 
 def _compute_lead_error_deg(
@@ -203,6 +269,7 @@ def _compute_lead_error_deg(
     state: AutoControllerState,
     config: AutoControllerConfig,
     dt: float,
+    now_ns: int | None = None,
 ) -> tuple[float, float]:
     """Error angle including velocity-based predictive lead, sign-corrected.
 
@@ -217,7 +284,7 @@ def _compute_lead_error_deg(
     pass-through so behaviour is bit-identical to pre-smoother builds.
     """
     angles_rad = message.servo_angles or message.filtered_angles or (0.0, 0.0)
-    vel_rad = message.servo_angular_velocity or message.angular_velocity or (0.0, 0.0)
+    vel_rad = _angular_velocity(message)
     pan_vel_dps = state.velocity_smoother_pan.smooth(
         degrees(vel_rad[0]), dt, config.velocity_smoother
     )
@@ -225,7 +292,7 @@ def _compute_lead_error_deg(
         degrees(vel_rad[1]), dt, config.velocity_smoother
     )
     speed_dps = (pan_vel_dps**2 + tilt_vel_dps**2) ** 0.5
-    lead = config.predictive_lead_s if speed_dps > 30.0 else 0.0
+    lead = _predictive_lead_seconds(message, config, now_ns) if speed_dps > 30.0 else 0.0
     pan_err_deg = (degrees(angles_rad[0]) + pan_vel_dps * lead) * config.pan_sign
     tilt_err_deg = (degrees(angles_rad[1]) + tilt_vel_dps * lead) * config.tilt_sign
     return pan_err_deg, tilt_err_deg
@@ -323,7 +390,7 @@ def _track_error_command(
     kp_tilt = _gain_scheduled_kp(tilt_abs, config)
 
     # Velocity feedforward (sign-corrected to controller frame).
-    ang_vel = message.servo_angular_velocity or message.angular_velocity or (0.0, 0.0)
+    ang_vel = _angular_velocity(message)
     ff_pan = config.velocity_feedforward_gain * degrees(ang_vel[0]) * config.pan_sign
     ff_tilt = config.velocity_feedforward_gain * degrees(ang_vel[1]) * config.tilt_sign
 
@@ -470,9 +537,7 @@ def _search_command(
         state.search_started_timestamp_ns = message.timestamp_ns
     state.search_active = True
 
-    search_elapsed_s = max(
-        0.0, (message.timestamp_ns - state.search_started_timestamp_ns) / 1e9
-    )
+    search_elapsed_s = max(0.0, (message.timestamp_ns - state.search_started_timestamp_ns) / 1e9)
     radius = min(
         max(0.0, search.max_radius_deg),
         max(0.0, search.initial_radius_deg)
@@ -506,11 +571,16 @@ def compute_auto_command(
     message: TrackingMessage,
     state: AutoControllerState,
     config: AutoControllerConfig,
+    now_ns: int | None = None,
 ) -> tuple[float, float]:
     """Single-tick auto-mode controller step.
 
     Returns ``(pan_deg, tilt_deg)`` — the commanded servo position in
     degrees, before laser-boresight offsets and final clamping.
+
+    ``now_ns`` must use perf_counter_ns, matching the host read timestamp.
+    Measured-host lead is disabled if the caller does not supply that clock;
+    unknown capture/decoder and transport/actuator delays remain unmeasured.
 
     Mutates ``state`` in place: integrator advances, derivative history
     rolls forward, and ``last_encode_ts_ns`` is updated. Behaviour:
@@ -524,9 +594,11 @@ def compute_auto_command(
       position without integrating new error.
     """
     dt = _compute_dt_seconds(message, state)
-    state.last_encode_ts_ns = message.timestamp_ns
+    state.last_encode_ts_ns = (
+        message.timestamp_ns if isinstance(message.timestamp_ns, int) else None
+    )
 
-    pan_err_deg, tilt_err_deg = _compute_lead_error_deg(message, state, config, dt)
+    pan_err_deg, tilt_err_deg = _compute_lead_error_deg(message, state, config, dt, now_ns)
     _prepare_relock_state(
         message=message,
         state=state,
@@ -551,7 +623,7 @@ def compute_auto_command(
             config=config,
             dt=dt,
         )
-        vel_rad = message.servo_angular_velocity or message.angular_velocity or (0.0, 0.0)
+        vel_rad = _angular_velocity(message)
         state.last_known_pan_deg = max(
             -config.pan_limit_deg,
             min(config.pan_limit_deg, command[0] + pan_err_deg),

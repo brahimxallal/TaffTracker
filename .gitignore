@@ -14,6 +14,7 @@ build/
 
 # --- Virtual environment ---
 .venv/
+.venv-software/
 venv/
 env/
 
@@ -22,6 +23,7 @@ env/
 .coverage.*
 htmlcov/
 .pytest_cache/
+/.pytest-*/
 
 # --- IDE ---
 .idea/
@@ -71,6 +73,11 @@ logs/*.csv
 logs/*.log
 logs/recordings/
 
+# --- Local rig configuration and benchmark output ---
+/config.local.yaml
+/runs/
+/tmp-s08-tests-geometry/
+
 # --- Firmware build output ---
 firmware/esp32s3_gimbal/.pio/
 firmware/esp32s3_gimbal/.vscode/
@@ -89,6 +96,7 @@ firmware/**/*.env
 .ruff_cache/
 .mypy_cache/
 .codex_tools/
+/.gsd/worktrees/
 local.properties
 
 # --- Android local/build state ---

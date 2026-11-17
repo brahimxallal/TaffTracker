@@ -8,7 +8,8 @@ still exercise the wired-up path end-to-end.
 
 from __future__ import annotations
 
-from math import radians
+from dataclasses import replace
+from math import isfinite, radians
 
 import pytest
 
@@ -255,6 +256,224 @@ def test_lead_compensation_adds_to_error_when_target_is_fast() -> None:
 
     # The fast-target integral should be larger because lead added to the error.
     assert fast.pi_integral_pan > slow.pi_integral_pan
+
+
+def _measured_lead_message(**overrides) -> TrackingMessage:
+    return replace(
+        _make_message(
+            servo_angles=(radians(5.0), 0.0),
+            servo_angular_velocity=(radians(60.0), 0.0),
+        ),
+        **{"measurement_age_ms": 0.0, "prediction_std_px": 2.0, **overrides},
+    )
+
+
+@pytest.mark.unit
+def test_measured_lead_uses_host_age_plus_residual_once() -> None:
+    cfg = _config(predictive_lead_mode="measured_host", predictive_lead_s=0.035)
+    # The source timestamp has a different clock; latency summaries overlap host age.
+    msg = _measured_lead_message(
+        source_timestamp_ns=99_000_000_000,
+        source_clock_domain="android_camera_sensor",
+        capture_age_ms=12.0,
+        total_latency_ms=18.0,
+    )
+    state = AutoControllerState()
+    compute_auto_command(message=msg, state=state, config=cfg, now_ns=_TS_BASE + 20_000_000)
+    assert state.prev_err_pan == pytest.approx(5.0 + 60.0 * 0.055)
+
+
+@pytest.mark.unit
+def test_measured_lead_caps_total_horizon() -> None:
+    cfg = _config(
+        predictive_lead_mode="measured_host", predictive_lead_s=0.08, predictive_lead_max_s=0.1
+    )
+    state = AutoControllerState()
+    compute_auto_command(
+        message=_measured_lead_message(),
+        state=state,
+        config=cfg,
+        now_ns=_TS_BASE + 50_000_000,
+    )
+    assert state.prev_err_pan == pytest.approx(11.0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("overrides", "now_ns"),
+    [
+        ({}, None),
+        ({}, float("nan")),
+        ({}, _TS_BASE - 1),
+        ({"timestamp_ns": 0}, _TS_BASE),
+        ({"timestamp_ns": float("nan")}, _TS_BASE),
+        ({}, _TS_BASE + 101_000_000),
+        ({"measurement_age_ms": None}, _TS_BASE),
+        ({"measurement_age_ms": float("nan")}, _TS_BASE),
+        ({"measurement_age_ms": float("inf")}, _TS_BASE),
+        ({"measurement_age_ms": -1.0}, _TS_BASE),
+        ({"measurement_age_ms": 110.0}, _TS_BASE + 20_000_000),
+        ({"prediction_std_px": None}, _TS_BASE),
+        ({"prediction_std_px": float("nan")}, _TS_BASE),
+        ({"prediction_std_px": float("inf")}, _TS_BASE),
+        ({"prediction_std_px": -1.0}, _TS_BASE),
+        ({"prediction_std_px": 31.0}, _TS_BASE),
+    ],
+)
+def test_measured_lead_rejects_unavailable_stale_or_invalid_metadata(overrides, now_ns) -> None:
+    state = AutoControllerState()
+    compute_auto_command(
+        message=_measured_lead_message(**overrides),
+        state=state,
+        config=_config(predictive_lead_mode="measured_host"),
+        now_ns=now_ns,
+    )
+    assert state.prev_err_pan == pytest.approx(5.0)
+
+
+@pytest.mark.unit
+def test_measured_lead_keeps_low_speed_deadband() -> None:
+    state = AutoControllerState()
+    compute_auto_command(
+        message=_measured_lead_message(servo_angular_velocity=(radians(5.0), 0.0)),
+        state=state,
+        config=_config(predictive_lead_mode="measured_host"),
+        now_ns=_TS_BASE + 20_000_000,
+    )
+    assert state.prev_err_pan == pytest.approx(5.0)
+
+
+@pytest.mark.unit
+def test_fixed_lead_preserves_existing_horizon_without_new_metadata() -> None:
+    state = AutoControllerState()
+    config = _config(predictive_lead_s=0.035)
+    assert config.predictive_lead_mode == "fixed"
+    compute_auto_command(
+        message=_make_message(
+            servo_angles=(radians(5.0), 0.0),
+            servo_angular_velocity=(radians(60.0), 0.0),
+        ),
+        state=state,
+        config=config,
+        now_ns=_TS_BASE + 10_000_000_000,
+    )
+    assert state.prev_err_pan == pytest.approx(5.0 + 60.0 * 0.035)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("velocity", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_velocity_never_poisons_controller_state(velocity) -> None:
+    state = AutoControllerState()
+    compute_auto_command(
+        message=_measured_lead_message(servo_angular_velocity=(velocity, 0.0)),
+        state=state,
+        config=_config(predictive_lead_mode="measured_host", velocity_feedforward_gain=0.5),
+        now_ns=_TS_BASE + 20_000_000,
+    )
+    assert state.prev_err_pan == pytest.approx(5.0)
+    assert state.last_known_pan_velocity_dps == 0.0
+
+
+@pytest.mark.unit
+def test_invalid_velocity_disables_lead_even_with_previous_smoothed_velocity() -> None:
+    state = AutoControllerState()
+    config = _config(
+        predictive_lead_mode="measured_host",
+        servo_control={"velocity_smoother_enabled": True},
+    )
+    compute_auto_command(
+        message=_measured_lead_message(), state=state, config=config, now_ns=_TS_BASE
+    )
+    compute_auto_command(
+        message=_measured_lead_message(
+            timestamp_ns=_TS_BASE + 20_000_000,
+            servo_angular_velocity=(float("nan"), 0.0),
+        ),
+        state=state,
+        config=config,
+        now_ns=_TS_BASE + 40_000_000,
+    )
+    assert state.prev_err_pan == pytest.approx(5.0)
+
+
+@pytest.mark.unit
+def test_measurement_age_is_a_freshness_guard_not_additional_extrapolation() -> None:
+    state = AutoControllerState()
+    compute_auto_command(
+        message=_measured_lead_message(state_source="prediction", measurement_age_ms=50.0),
+        state=state,
+        config=_config(predictive_lead_mode="measured_host", predictive_lead_s=0.035),
+        now_ns=_TS_BASE + 20_000_000,
+    )
+    assert state.prev_err_pan == pytest.approx(5.0 + 60.0 * 0.055)
+
+
+@pytest.mark.unit
+def test_nonfinite_timestamp_does_not_corrupt_the_next_control_tick() -> None:
+    state = AutoControllerState()
+    config = _config(predictive_lead_mode="measured_host")
+    for timestamp_ns in (_TS_BASE, float("nan"), _TS_BASE + 40_000_000):
+        compute_auto_command(
+            message=_measured_lead_message(timestamp_ns=timestamp_ns),
+            state=state,
+            config=config,
+            now_ns=_TS_BASE + 40_000_000,
+        )
+    assert isfinite(state.prev_d_pan)
+    assert state.prev_err_pan == pytest.approx(8.0)
+    assert 0.0 < state.pi_integral_pan < 2.0
+
+
+@pytest.mark.unit
+def test_lead_gate_toggling_preserves_the_command_slew_bound() -> None:
+    state = AutoControllerState()
+    config = _config(
+        predictive_lead_mode="measured_host",
+        predictive_lead_s=0.08,
+        kd=1.0,
+        servo_control={"auto_command_slew_limit_dps": 30.0},
+    )
+    previous = None
+    for tick in range(20):
+        timestamp = _TS_BASE + tick * 20_000_000
+        command = compute_auto_command(
+            message=_measured_lead_message(
+                timestamp_ns=timestamp, prediction_std_px=29.0 if tick % 2 else 31.0
+            ),
+            state=state,
+            config=config,
+            now_ns=timestamp + 20_000_000,
+        )
+        assert all(isfinite(value) for value in command)
+        if previous is not None:
+            assert abs(command[0] - previous[0]) <= 30.0 * 0.02 + 1e-12
+            assert abs(command[1] - previous[1]) <= 30.0 * 0.02 + 1e-12
+        previous = command
+
+
+@pytest.mark.unit
+def test_near_stationary_noise_matches_fixed_lead_commands() -> None:
+    fixed_state = AutoControllerState()
+    measured_state = AutoControllerState()
+    fixed = _config(deadband_deg=0.0)
+    measured = _config(predictive_lead_mode="measured_host", deadband_deg=0.0)
+    for tick, velocity in enumerate((1.0, -0.5, 2.0, 0.0, -2.0)):
+        timestamp = _TS_BASE + tick * 20_000_000
+        message = _measured_lead_message(
+            timestamp_ns=timestamp,
+            servo_angles=(radians(0.2 * velocity), 0.0),
+            servo_angular_velocity=(radians(velocity), 0.0),
+        )
+        old_command = compute_auto_command(
+            message=message, state=fixed_state, config=fixed, now_ns=timestamp + 20_000_000
+        )
+        command = compute_auto_command(
+            message=message,
+            state=measured_state,
+            config=measured,
+            now_ns=timestamp + 20_000_000,
+        )
+        assert command == old_command
 
 
 @pytest.mark.unit

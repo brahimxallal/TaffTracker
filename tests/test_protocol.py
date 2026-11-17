@@ -1,3 +1,7 @@
+import json
+from dataclasses import asdict
+from pathlib import Path
+
 import pytest
 
 from src.shared.protocol import (
@@ -25,6 +29,30 @@ from src.shared.protocol import (
 )
 
 # --- v2 protocol tests ---
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "vector",
+    json.loads((Path(__file__).parent / "fixtures/protocol_v2_vectors.json").read_text())[
+        "packets"
+    ],
+    ids=lambda vector: vector["name"],
+)
+def test_shared_firmware_v2_vectors(vector) -> None:
+    fields = dict(vector["fields"])
+    for wire_name, python_name in (
+        ("pan_cd", "pan"),
+        ("tilt_cd", "tilt"),
+        ("pan_vel_cdps", "pan_vel"),
+        ("tilt_vel_cdps", "tilt_vel"),
+        ("latency_ms", "latency"),
+    ):
+        fields[python_name] = fields.pop(wire_name)
+    packet = bytes.fromhex(vector["hex"])
+    assert len(packet) == 21
+    assert encode_packet_v2(**fields) == packet
+    assert asdict(decode_packet_v2(packet)) == fields
 
 
 @pytest.mark.unit

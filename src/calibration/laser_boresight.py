@@ -12,11 +12,12 @@ new file.
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from src.calibration.record import load_record, update_record
 
 LOGGER = logging.getLogger(__name__)
 
@@ -47,8 +48,8 @@ def load_boresight(path: Path) -> LaserBoresight:
     if not path.exists():
         return LaserBoresight.zero()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+        data = load_record(path)
+    except (ValueError, OSError) as exc:
         LOGGER.warning("Could not read laser boresight from %s: %s", path, exc)
         return LaserBoresight.zero()
     try:
@@ -60,22 +61,19 @@ def load_boresight(path: Path) -> LaserBoresight:
     return LaserBoresight(pan_offset_deg=pan, tilt_offset_deg=tilt)
 
 
-def save_boresight(path: Path, boresight: LaserBoresight) -> None:
+def save_boresight(path: Path, boresight: LaserBoresight, *, geometry: dict | None = None) -> None:
     """Merge boresight offsets into the servo-limits JSON, creating it if needed.
 
     Existing keys (servo center offsets, mechanical limits) are preserved; only
     the three laser-related keys are written.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing: dict[str, object] = {}
-    if path.exists():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (json.JSONDecodeError, OSError) as exc:
-            LOGGER.warning("Replacing unreadable %s: %s", path, exc)
-    existing[_PAN_KEY] = float(boresight.pan_offset_deg)
-    existing[_TILT_KEY] = float(boresight.tilt_offset_deg)
-    existing[_TIMESTAMP_KEY] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    update_record(
+        path,
+        {
+            _PAN_KEY: float(boresight.pan_offset_deg),
+            _TILT_KEY: float(boresight.tilt_offset_deg),
+            _TIMESTAMP_KEY: time.strftime("%Y-%m-%dT%H:%M:%S"),
+        },
+        source="host_boresight",
+        geometry=geometry,
+    )

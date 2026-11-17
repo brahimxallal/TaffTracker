@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from src.capture.process import CaptureProcess
-from src.config import CameraConfig, DroidCamConfig, PhoneCameraConfig
+from src.config import CameraConfig, DroidCamConfig, PhoneCameraConfig, ScrcpyConfig
 from src.shared.ring_buffer import SharedRingBuffer
 
 
@@ -675,6 +675,52 @@ def test_open_capture_uses_droidcam_direct_source(monkeypatch) -> None:
     assert runtime.video_format == "mjpg"
 
 
+@pytest.mark.unit
+def test_open_capture_uses_scrcpy_source(monkeypatch) -> None:
+    created_configs = []
+
+    class _FakeScrcpySource:
+        last_error = None
+
+        def __init__(self, config):
+            created_configs.append(config)
+            self.released = False
+
+        def isOpened(self):
+            return True
+
+        def release(self):
+            self.released = True
+
+    monkeypatch.setattr("src.capture.process.ScrcpyCaptureSource", _FakeScrcpySource)
+    scrcpy_config = ScrcpyConfig(
+        connection_mode="tcpip",
+        camera_id="0",
+        camera_size="1280x720",
+        camera_fps=120,
+        camera_high_speed=True,
+        max_fps=60.0,
+        video_codec="h265",
+    )
+    process = _build_capture_process(
+        source="0",
+        camera_config=CameraConfig(width=640, height=640, fps=60, source_backend="scrcpy"),
+        scrcpy_config=scrcpy_config,
+    )
+
+    result = process._open_capture()
+
+    assert isinstance(result, _FakeScrcpySource)
+    assert len(created_configs) == 1
+    runtime = created_configs[0]
+    assert runtime.connection_mode == "tcpip"
+    assert runtime.camera_size == "1280x720"
+    assert runtime.camera_fps == 120
+    assert runtime.camera_high_speed is True
+    assert runtime.max_fps == 60.0
+    assert runtime.video_codec == "h265"
+
+
 # --- run() loop tests ---
 
 
@@ -738,8 +784,8 @@ def test_run_captures_frames_with_letterbox(monkeypatch) -> None:
     original_write = ring_buffer.write
     write_count = [0]
 
-    def counting_write(frame, ts):
-        original_write(frame, ts)
+    def counting_write(frame, ts, **kwargs):
+        original_write(frame, ts, **kwargs)
         write_count[0] += 1
         if write_count[0] >= 3:
             shutdown_event.set()
@@ -809,8 +855,8 @@ def test_run_stream_retries_on_read_failure(monkeypatch) -> None:
     mock_rb = SharedRingBuffer.attach(ring_buffer.layout, write_index)
     original_write = mock_rb.write
 
-    def counting_write(frame, ts):
-        original_write(frame, ts)
+    def counting_write(frame, ts, **kwargs):
+        original_write(frame, ts, **kwargs)
         write_count[0] += 1
         shutdown_event.set()
 
@@ -850,11 +896,12 @@ def test_run_fps_logging_triggers_at_300(monkeypatch) -> None:
     mock_rb = SharedRingBuffer.attach(ring_buffer.layout, write_index)
     original_write = mock_rb.write
 
-    def counting_write(f, ts):
-        original_write(f, ts)
+    def counting_write(f, ts, **kwargs):
+        result = original_write(f, ts, **kwargs)
         write_count[0] += 1
         if write_count[0] >= 301:
             shutdown_event.set()
+        return result
 
     mock_rb.write = counting_write
     monkeypatch.setattr("src.capture.process.SharedRingBuffer.attach", lambda layout, wi: mock_rb)
@@ -931,8 +978,8 @@ def test_run_file_source_rewinds_on_exhaustion(monkeypatch, tmp_path) -> None:
     mock_rb = SharedRingBuffer.attach(ring_buffer.layout, write_index)
     original_write = mock_rb.write
 
-    def counting_write(frame, ts):
-        original_write(frame, ts)
+    def counting_write(frame, ts, **kwargs):
+        original_write(frame, ts, **kwargs)
         write_count[0] += 1
 
     mock_rb.write = counting_write
@@ -1022,9 +1069,9 @@ def test_run_padding_only_path(monkeypatch) -> None:
     mock_rb = SharedRingBuffer.attach(ring_buffer.layout, write_index)
     original_write = mock_rb.write
 
-    def capture_write(frame, ts):
+    def capture_write(frame, ts, **kwargs):
         written.append(frame.copy())
-        original_write(frame, ts)
+        original_write(frame, ts, **kwargs)
         shutdown_event.set()
 
     mock_rb.write = capture_write
@@ -1063,9 +1110,9 @@ def test_run_no_resize_when_same_size(monkeypatch) -> None:
     original_write = mock_rb.write
     written = []
 
-    def capture_write(frame, ts):
+    def capture_write(frame, ts, **kwargs):
         written.append(frame.copy())
-        original_write(frame, ts)
+        original_write(frame, ts, **kwargs)
         shutdown_event.set()
 
     mock_rb.write = capture_write
@@ -1143,3 +1190,130 @@ def test_run_shutdown_event_exits_immediately(monkeypatch) -> None:
     assert capture_done.is_set()
     assert mock_cap.released
     ring_buffer.cleanup()
+
+
+def test_run_publishes_actual_geometry_and_recomputes_on_next_changed_frame(monkeypatch):
+    ring_buffer, write_index = SharedRingBuffer.create((8, 8, 3), num_slots=3)
+    shutdown_event = mp.Event()
+    proc = CaptureProcess(
+        layout=ring_buffer.layout,
+        write_index=write_index,
+        source="0",
+        camera_config=CameraConfig(width=8, height=8),
+        capture_done_event=mp.Event(),
+        shutdown_event=shutdown_event,
+        error_queue=mp.Queue(),
+    )
+    capture = _FrameCapture(
+        [
+            np.full((8, 16, 3), 33, dtype=np.uint8),
+            np.full((16, 8, 3), 77, dtype=np.uint8),
+        ]
+    )
+    monkeypatch.setattr(proc, "_open_capture", lambda: capture)
+    attached = SharedRingBuffer.attach(ring_buffer.layout, write_index)
+    original_write = attached.write
+    written = []
+
+    def capture_write(frame, timestamp_ns, **kwargs):
+        written.append((frame.copy(), kwargs.get("geometry")))
+        result = original_write(frame, timestamp_ns, **kwargs)
+        if len(written) == 2:
+            shutdown_event.set()
+        return result
+
+    attached.write = capture_write
+    monkeypatch.setattr("src.capture.process.SharedRingBuffer.attach", lambda layout, wi: attached)
+    try:
+        proc.run()
+        assert len(written) == 2
+        assert written[0][1].source_size == (16, 8)
+        assert written[1][1].source_size == (8, 16)
+        assert written[0][1].padding == (0, 2)
+        assert written[1][1].padding == (2, 0)
+        # The new padding must not contain pixels left by the previous geometry.
+        assert np.all(written[1][0][:, :2] == 114)
+        assert np.all(written[1][0][:, 2:6] == 77)
+    finally:
+        ring_buffer.cleanup()
+
+
+@pytest.mark.parametrize("rotation,reflected", [(3, False), (1, True), (0, True)])
+def test_capture_preserves_backend_source_orientation_in_published_geometry(
+    monkeypatch,
+    rotation,
+    reflected,
+):
+    from src.calibration.camera_model import CameraModel, FrameGeometry
+    from src.capture.scrcpy import apply_scrcpy_orientation
+
+    ring_buffer, write_index = SharedRingBuffer.create((64, 64, 3), num_slots=2)
+    shutdown = mp.Event()
+    proc = CaptureProcess(
+        ring_buffer.layout,
+        write_index,
+        "synthetic",
+        CameraConfig(width=64, height=64),
+        mp.Event(),
+        shutdown,
+        mp.Queue(),
+    )
+    orientation = ("flip" if reflected else "") + {0: "0", 1: "270", 3: "90"}[rotation]
+    raw = np.full((72, 128, 3), 33, dtype=np.uint8)
+    processed = apply_scrcpy_orientation(raw, orientation)
+    capture = _FrameCapture([processed])
+    capture.frame_geometry = FrameGeometry.letterbox(
+        (128, 72),
+        (processed.shape[1], processed.shape[0]),
+        rotation_quarter_turns=rotation,
+        reflected=reflected,
+    )
+    monkeypatch.setattr(proc, "_open_capture", lambda: capture)
+    attached = SharedRingBuffer.attach(ring_buffer.layout, write_index)
+    original_write = attached.write
+    geometries = []
+
+    def write(frame, timestamp_ns, **kwargs):
+        geometries.append(kwargs["geometry"])
+        result = original_write(frame, timestamp_ns, **kwargs)
+        shutdown.set()
+        return result
+
+    attached.write = write
+    monkeypatch.setattr("src.capture.process.SharedRingBuffer.attach", lambda *args: attached)
+    try:
+        proc.run()
+        geometry = geometries[0]
+        assert geometry.source_size == (128, 72)
+        assert geometry.rotation_quarter_turns == rotation
+        assert geometry.reflected is reflected
+        source = CameraModel.from_fov(72.0, 128, 72)
+        output = source.with_geometry(geometry)
+        assert output.pixel_to_angle(*geometry.transform_point(80, 36)) == pytest.approx(
+            source.pixel_to_angle(80, 36),
+            abs=1e-6,
+        )
+    finally:
+        ring_buffer.cleanup()
+
+
+def test_capture_factory_bypasses_all_hardware_backends(monkeypatch):
+    ring, write_index = SharedRingBuffer.create((4, 4, 3), num_slots=1)
+    expected = object()
+    try:
+        proc = CaptureProcess(
+            ring.layout,
+            write_index,
+            "0",
+            CameraConfig(source_backend="scrcpy"),
+            mp.Event(),
+            mp.Event(),
+            mp.Queue(),
+            capture_factory=lambda camera, shutdown: expected,
+        )
+        monkeypatch.setattr(
+            "src.capture.process.ScrcpyCaptureSource", lambda *a: pytest.fail("hardware")
+        )
+        assert proc._open_capture() is expected
+    finally:
+        ring.cleanup()

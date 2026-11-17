@@ -28,6 +28,7 @@ _MAX_FRAME_SIZE = 16 * 1024 * 1024
 _MAX_BUFFER_SIZE = 32 * 1024 * 1024
 _RECV_CHUNK_BYTES = 256 * 1024
 _STATS_LOG_INTERVAL_FRAMES = 120
+_MAX_NONBLOCKING_DRAIN_READS_PER_FRAME = 3
 _DROIDCAM_OBS_VERSION = "7.0.0"
 _DROIDCAM_OBS_PLUGIN_VERSION = "243"
 _DROIDCAM_NONCE = 5912
@@ -69,11 +70,9 @@ class DroidCamControlResult:
 
 
 class DroidCamDecodeAdapter(Protocol):
-    def decode(self, *, pts: int, payload: bytes, is_config: bool) -> list[np.ndarray]:
-        ...
+    def decode(self, *, pts: int, payload: bytes, is_config: bool) -> list[np.ndarray]: ...
 
-    def close(self) -> None:
-        ...
+    def close(self) -> None: ...
 
 
 class PyAvDroidCamDecoder:
@@ -86,8 +85,7 @@ class PyAvDroidCamDecoder:
             av = importlib.import_module("av")
         except ModuleNotFoundError as exc:
             raise RuntimeError(
-                "droidcam source_backend requires PyAV (`pip install av`) "
-                "for avc/hevc streams"
+                "droidcam source_backend requires PyAV (`pip install av`) for avc/hevc streams"
             ) from exc
         codec_name = {"avc": "h264", "hevc": "hevc"}[video_format]
         self._av = av
@@ -147,9 +145,7 @@ class DroidCamRemoteControl:
         try:
             info = self._get_json("/v1/camera/info")
         except DroidCamRemoteError as exc:
-            return DroidCamControlResult(
-                warnings=(f"DroidCam remote controls unavailable: {exc}",)
-            )
+            return DroidCamControlResult(warnings=(f"DroidCam remote controls unavailable: {exc}",))
 
         def put(path: str, label: str) -> None:
             try:
@@ -294,6 +290,11 @@ class DroidCamDirectCaptureSource:
     def getBackendName(self) -> str:
         return _BACKEND_NAME
 
+    @property
+    def frame_timing(self) -> tuple[int | None, str]:
+        # The vendor PTS unit/origin is unverified; do not mislabel it nanoseconds.
+        return None, "droidcam_pts"
+
     def get(self, prop_id: int) -> float:
         if prop_id == cv2.CAP_PROP_FRAME_WIDTH:
             if self._last_frame_shape is not None:
@@ -336,6 +337,8 @@ class DroidCamDirectCaptureSource:
         return True, frame
 
     def release(self) -> None:
+        if self._released:
+            return
         self._released = True
         self._close_socket()
         self._decoder.close()
@@ -353,6 +356,9 @@ class DroidCamDirectCaptureSource:
             (self._config.host, self._config.port),
             self._config.connect_timeout_s,
         )
+        if self._released:
+            sock.close()
+            return
         try:
             sock.settimeout(self._config.read_timeout_s)
             sock.sendall(_build_video_request(self._config))
@@ -360,6 +366,9 @@ class DroidCamDirectCaptureSource:
             sock.close()
             raise
         self._sock = sock
+        if self._released:
+            self._close_socket()
+            return
         self._recv_buffer.clear()
         LOGGER.info(
             "DroidCam direct stream connected to %s:%d format=%s size=%dx%d",
@@ -380,7 +389,11 @@ class DroidCamDirectCaptureSource:
             if not self._recv_into_buffer(timeout_s=self._config.read_timeout_s):
                 return None
 
-        while self._recv_into_buffer(timeout_s=0.0):
+        drain_reads = 0
+        while drain_reads < _MAX_NONBLOCKING_DRAIN_READS_PER_FRAME and self._recv_into_buffer(
+            timeout_s=0.0
+        ):
+            drain_reads += 1
             newer = self._decode_available_frames()
             if newer is not None:
                 latest_frame = newer
@@ -465,8 +478,7 @@ class DroidCamDirectCaptureSource:
         now_s = time.monotonic()
         if self._stream_failures == 1 or now_s - self._last_failure_log_s >= 2.0:
             LOGGER.warning(
-                "DroidCam direct stream failed; reconnecting later: %s "
-                "(failures=%d)",
+                "DroidCam direct stream failed; reconnecting later: %s (failures=%d)",
                 exc,
                 self._stream_failures,
             )

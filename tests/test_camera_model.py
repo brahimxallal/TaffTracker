@@ -2,6 +2,7 @@ from math import degrees, isclose, radians, tan
 
 import pytest
 
+from src.calibration import camera_model
 from src.calibration.camera_model import CameraModel
 
 
@@ -129,3 +130,93 @@ def test_focal_lengths_px_returns_both_axes() -> None:
     model = CameraModel.from_fov(90.0, 640, 480)
 
     assert model.focal_lengths_px == pytest.approx((320.0, 320.0))
+
+
+def test_landscape_letterbox_preserves_existing_square_aiming():
+    geometry = camera_model.FrameGeometry.letterbox((640, 480), (640, 640))
+    model = CameraModel.from_fov(66.2, 640, 480).with_geometry(geometry)
+    legacy = CameraModel.from_fov(66.2, 640, 640)
+
+    assert geometry.crop_rect == (0, 0, 640, 480)
+    assert geometry.padding == (0, 80)
+    assert model.image_size == (640, 640)
+    for point in ((320, 320), (500, 240), (100, 400)):
+        assert model.pixel_to_angle(*point) == pytest.approx(legacy.pixel_to_angle(*point))
+
+
+@pytest.mark.parametrize("rotation", [0, 1, 2, 3])
+def test_rotated_cropped_letterbox_preserves_source_aiming_and_velocity(rotation):
+    source = CameraModel.from_fov(72.0, 1280, 720)
+    rotated_size = (1280, 720) if rotation % 2 == 0 else (720, 1280)
+    rw, rh = rotated_size
+    geometry = camera_model.FrameGeometry.letterbox(
+        (1280, 720),
+        (640, 640),
+        rotation_quarter_turns=rotation,
+        crop_rect=(80, 50, rw - 120, rh - 100),
+    )
+    model = source.with_geometry(geometry)
+    # Optical centre plus a known ray offset remains the same physical aim
+    # after software rotation, crop, rounded resize and padding.
+    source_pixel = (800.0, 420.0)
+    processed_pixel = geometry.transform_point(*source_pixel)
+    assert model.pixel_to_angle(*processed_pixel) == pytest.approx(
+        source.pixel_to_angle(*source_pixel), abs=1e-7
+    )
+    dx, dy = source.angular_velocity_to_pixel_velocity(0.2, -0.1, 0.5)
+    expected_delta = geometry.transform_vector(dx, dy)
+    delta = model.angular_velocity_to_pixel_velocity(0.2, -0.1, 0.5)
+    assert delta == pytest.approx(expected_delta, abs=1e-5)
+    assert model.pixel_velocity_to_angular(delta[0] / 0.5, delta[1] / 0.5) == pytest.approx(
+        (-0.2, 0.1), abs=1e-7
+    )
+
+
+def test_portrait_crop_uses_raw_frame_intrinsics():
+    geometry = camera_model.FrameGeometry.letterbox((640, 480), (640, 640), portrait_mode=True)
+    source = CameraModel.from_fov(66.2, 640, 480)
+    model = source.with_geometry(geometry)
+
+    assert geometry.crop_rect == (140, 0, 360, 480)
+    assert geometry.scaled_size == (480, 640)
+    assert geometry.padding == (80, 0)
+    assert model.pixel_to_angle(*geometry.transform_point(400, 300)) == pytest.approx(
+        source.pixel_to_angle(400, 300), abs=1e-7
+    )
+
+
+def test_letterbox_uses_actual_rounded_scale_per_axis():
+    geometry = camera_model.FrameGeometry.letterbox((853, 480), (640, 640))
+    source = CameraModel.from_fov(66.2, 853, 480)
+    model = source.with_geometry(geometry)
+    fx, fy = source.focal_lengths_px
+
+    assert geometry.scale_xy == pytest.approx((640 / 853, 360 / 480))
+    assert model.focal_lengths_px == pytest.approx((fx * 640 / 853, fy * 360 / 480))
+
+
+def test_geometry_rejects_crop_outside_rotated_source():
+    with pytest.raises(ValueError, match="crop_rect"):
+        camera_model.FrameGeometry.letterbox((640, 480), (640, 640), crop_rect=(600, 0, 100, 480))
+
+
+@pytest.mark.parametrize("rotation", [0, 1, 2, 3])
+def test_reflected_rotated_geometry_preserves_physical_aiming_and_velocity(rotation):
+    geometry = camera_model.FrameGeometry.letterbox(
+        (1280, 720),
+        (640, 640),
+        rotation_quarter_turns=rotation,
+        reflected=True,
+    )
+    source = CameraModel.from_fov(72.0, 1280, 720)
+    model = source.with_geometry(geometry)
+    pixel = (800.0, 420.0)
+    assert model.pixel_to_angle(*geometry.transform_point(*pixel)) == pytest.approx(
+        source.pixel_to_angle(*pixel), abs=1e-7
+    )
+    source_delta = source.angular_velocity_to_pixel_velocity(0.2, -0.1, 0.5)
+    delta = model.angular_velocity_to_pixel_velocity(0.2, -0.1, 0.5)
+    assert delta == pytest.approx(geometry.transform_vector(*source_delta), abs=1e-5)
+    assert model.pixel_velocity_to_angular(delta[0] / 0.5, delta[1] / 0.5) == pytest.approx(
+        (-0.2, 0.1), abs=1e-7
+    )

@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include <string.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -77,15 +78,15 @@ static esp_err_t nvs_save_offsets(float pan_deg, float tilt_deg)
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
-    int16_t pan_cd  = (int16_t)(pan_deg * 100.0f + 0.5f);
-    int16_t tilt_cd = (int16_t)(tilt_deg * 100.0f + 0.5f);
-    nvs_set_i16(h, NVS_KEY_PAN_OFFSET, pan_cd);
-    nvs_set_i16(h, NVS_KEY_TILT_OFFSET, tilt_cd);
-    err = nvs_commit(h);
+    int16_t pan_cd  = (int16_t)lroundf(pan_deg * 100.0f);
+    int16_t tilt_cd = (int16_t)lroundf(tilt_deg * 100.0f);
+    err = nvs_set_i16(h, NVS_KEY_PAN_OFFSET, pan_cd);
+    if (err == ESP_OK) err = nvs_set_i16(h, NVS_KEY_TILT_OFFSET, tilt_cd);
+    if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
     if (err == ESP_OK) {
-        s_pan_offset_deg  = pan_deg;
-        s_tilt_offset_deg = tilt_deg;
+        s_pan_offset_deg  = pan_cd / 100.0f;
+        s_tilt_offset_deg = tilt_cd / 100.0f;
         ESP_LOGI(TAG, "NVS offsets saved: pan=%.2f° tilt=%.2f°", pan_deg, tilt_deg);
     }
     return err;
@@ -96,10 +97,15 @@ static esp_err_t nvs_erase_offsets(void)
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
-    nvs_erase_key(h, NVS_KEY_PAN_OFFSET);
-    nvs_erase_key(h, NVS_KEY_TILT_OFFSET);
-    err = nvs_commit(h);
+    err = nvs_erase_key(h, NVS_KEY_PAN_OFFSET);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) {
+        err = nvs_erase_key(h, NVS_KEY_TILT_OFFSET);
+        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    }
+    if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    if (err != ESP_OK) return err;
     s_pan_offset_deg  = PAN_OFFSET_DEG;
     s_tilt_offset_deg = TILT_OFFSET_DEG;
     ESP_LOGI(TAG, "NVS offsets erased, defaults restored: pan=%.1f° tilt=%.1f°",
@@ -126,27 +132,17 @@ static portMUX_TYPE s_cmd_lock = portMUX_INITIALIZER_UNLOCKED;
 static tracking_command_t s_latest_cmd;
 static volatile bool s_cmd_valid = false;
 
-/* Per-channel freshness: prefer USB when both channels are active */
-#define CHANNEL_USB  0
-#define CHANNEL_WIFI 1
-#define USB_PRIORITY_WINDOW_US  50000  /* 50ms — use USB if fresh within this window */
+/* One freshness history spans USB and UDP, including redundant packets. */
+static protocol_receiver_t s_receiver;
 
-static volatile int64_t s_channel_last_us[2] = {0, 0};
-
-static void publish_command(const tracking_command_t *cmd, int channel)
+static void publish_command(const tracking_packet_v2_t *packet, int channel)
 {
     int64_t now_us = esp_timer_get_time();
-
     portENTER_CRITICAL(&s_cmd_lock);
-    /* Channel priority: reject WiFi packet if USB was received recently */
-    if (channel == CHANNEL_WIFI &&
-        (now_us - s_channel_last_us[CHANNEL_USB]) < USB_PRIORITY_WINDOW_US) {
-        portEXIT_CRITICAL(&s_cmd_lock);
-        return;  /* Stale WiFi — USB is active, discard */
+    if (protocol_receiver_accept(&s_receiver, packet, channel, now_us)) {
+        packet_to_command(packet, &s_latest_cmd, now_us);
+        s_cmd_valid = true;
     }
-    s_latest_cmd = *cmd;
-    s_cmd_valid = true;
-    s_channel_last_us[channel] = now_us;
     portEXIT_CRITICAL(&s_cmd_lock);
 }
 
@@ -161,53 +157,7 @@ bool comm_get_latest_command(tracking_command_t *out)
     return valid;
 }
 
-/* ── Packet parsing ──────────────────────────────────────────────────── */
-
-static uint16_t crc16_ccitt(const uint8_t *data, size_t len)
-{
-    uint16_t crc = 0xFFFF;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= (uint16_t)data[i] << 8;
-        for (int j = 0; j < 8; j++) {
-            if (crc & 0x8000)
-                crc = (crc << 1) ^ 0x1021;
-            else
-                crc = (crc << 1);
-        }
-    }
-    return crc;
-}
-
-bool packet_parse(const uint8_t *data, size_t len, tracking_packet_v2_t *out)
-{
-    if (len < PROTO_PACKET_SIZE) return false;
-    if (data[0] != PROTO_HEADER_V2) return false;
-
-    uint16_t crc = crc16_ccitt(&data[1], PROTO_PACKET_SIZE - 3);
-    uint16_t pkt_crc;
-    memcpy(&pkt_crc, &data[PROTO_PACKET_SIZE - 2], sizeof(uint16_t));
-    if (crc != pkt_crc) return false;
-
-    memcpy(out, data, PROTO_PACKET_SIZE);
-    return true;
-}
-
 /* ── Calibration packet parsing (USB only) ───────────────────────────── */
-
-static bool cal_packet_parse(const uint8_t *data, size_t len, cal_packet_t *out)
-{
-    if (len < CAL_PACKET_SIZE) return false;
-    if (data[0] != CAL_HEADER) return false;
-
-    /* CRC16 over bytes 1..7 (cmd, pan_cd, tilt_cd, reserved) */
-    uint16_t crc = crc16_ccitt(&data[1], CAL_PACKET_SIZE - 3);
-    uint16_t pkt_crc;
-    memcpy(&pkt_crc, &data[CAL_PACKET_SIZE - 2], sizeof(uint16_t));
-    if (crc != pkt_crc) return false;
-
-    memcpy(out, data, CAL_PACKET_SIZE);
-    return true;
-}
 
 static void cal_send_response(uint8_t cmd, int16_t pan_cd, int16_t tilt_cd)
 {
@@ -225,12 +175,15 @@ static void cal_send_response(uint8_t cmd, int16_t pan_cd, int16_t tilt_cd)
 
 static void handle_cal_packet(const cal_packet_t *cal)
 {
-    int16_t pan_cd  = (int16_t)(s_pan_offset_deg * 100.0f);
-    int16_t tilt_cd = (int16_t)(s_tilt_offset_deg * 100.0f);
+    int16_t pan_cd  = (int16_t)lroundf(s_pan_offset_deg * 100.0f);
+    int16_t tilt_cd = (int16_t)lroundf(s_tilt_offset_deg * 100.0f);
 
     switch (cal->command) {
     case CAL_CMD_SET_OFFSETS:
-        nvs_save_offsets(cal->pan_cd / 100.0f, cal->tilt_cd / 100.0f);
+        if (nvs_save_offsets(cal->pan_cd / 100.0f, cal->tilt_cd / 100.0f) != ESP_OK) {
+            ESP_LOGE(TAG, "Calibration persistence failed; no success response");
+            return;
+        }
         pan_cd  = cal->pan_cd;
         tilt_cd = cal->tilt_cd;
         break;
@@ -238,9 +191,12 @@ static void handle_cal_packet(const cal_packet_t *cal)
         /* Just respond with current offsets */
         break;
     case CAL_CMD_RESET_DEFAULTS:
-        nvs_erase_offsets();
-        pan_cd  = (int16_t)(PAN_OFFSET_DEG * 100.0f);
-        tilt_cd = (int16_t)(TILT_OFFSET_DEG * 100.0f);
+        if (nvs_erase_offsets() != ESP_OK) {
+            ESP_LOGE(TAG, "Calibration reset failed; no success response");
+            return;
+        }
+        pan_cd  = (int16_t)lroundf(PAN_OFFSET_DEG * 100.0f);
+        tilt_cd = (int16_t)lroundf(TILT_OFFSET_DEG * 100.0f);
         break;
     default:
         ESP_LOGW(TAG, "Unknown calibration command: 0x%02x", cal->command);
@@ -249,99 +205,29 @@ static void handle_cal_packet(const cal_packet_t *cal)
     cal_send_response(cal->command, pan_cd, tilt_cd);
 }
 
-static inline float clamp_cd(int16_t centideg, int16_t lo, int16_t hi)
-{
-    if (centideg < lo) centideg = lo;
-    if (centideg > hi) centideg = hi;
-    return centideg / 100.0f;
-}
-
-void packet_to_command(const tracking_packet_v2_t *pkt, tracking_command_t *cmd)
-{
-    /* Clamp angles to +/-110 deg (extended MG996R range) and velocity */
-    cmd->pan_deg      = clamp_cd(pkt->pan,      -11000, 11000);
-    cmd->tilt_deg     = clamp_cd(pkt->tilt,     -11000, 11000);
-    cmd->pan_vel_dps  = clamp_cd(pkt->pan_vel,  -30000, 30000);
-    cmd->tilt_vel_dps = clamp_cd(pkt->tilt_vel, -30000, 30000);
-    cmd->sequence     = pkt->sequence;
-    cmd->state        = pkt->state;
-    cmd->confidence   = pkt->confidence;
-    cmd->quality      = pkt->quality;
-    cmd->latency_ms   = pkt->latency;
-    cmd->received_at_us = esp_timer_get_time();
-}
-
 /* ── USB CDC receive task ────────────────────────────────────────────── */
+
+static void handle_usb_frame(const protocol_frame_t *frame, void *context)
+{
+    (void)context;
+    if (frame->tracking.header == PROTO_HEADER_V2)
+        publish_command(&frame->tracking, CHANNEL_USB);
+    else
+        handle_cal_packet(&frame->calibration);
+}
 
 static void usb_rx_task(void *arg)
 {
     uint8_t buf[128];
-    uint8_t frame[PROTO_PACKET_SIZE];  /* max(PROTO_PACKET_SIZE, CAL_PACKET_SIZE) */
-    int frame_pos = 0;
-    uint8_t frame_header = 0;
-    int frame_expected = 0;
+    protocol_stream_t stream = {0};
 
     ESP_LOGI(TAG, "USB CDC RX task started");
 
     while (1) {
         int n = usb_serial_jtag_read_bytes(buf, sizeof(buf), pdMS_TO_TICKS(1));
         if (n <= 0) continue;
-
-        for (int i = 0; i < n; i++) {
-            /* Start of new frame: detect header type */
-            if (frame_pos == 0) {
-                if (buf[i] == PROTO_HEADER_V2) {
-                    frame_header = PROTO_HEADER_V2;
-                    frame_expected = PROTO_PACKET_SIZE;
-                } else if (buf[i] == CAL_HEADER) {
-                    frame_header = CAL_HEADER;
-                    frame_expected = CAL_PACKET_SIZE;
-                } else {
-                    continue;  /* scan for header */
-                }
-            }
-            frame[frame_pos++] = buf[i];
-
-            if (frame_pos == frame_expected) {
-                if (frame_header == PROTO_HEADER_V2) {
-                    tracking_packet_v2_t pkt;
-                    if (packet_parse(frame, PROTO_PACKET_SIZE, &pkt)) {
-                        tracking_command_t cmd;
-                        packet_to_command(&pkt, &cmd);
-                        publish_command(&cmd, CHANNEL_USB);
-                        frame_pos = 0;
-                    } else {
-                        /* Checksum failed — resync */
-                        int resync = -1;
-                        for (int j = 1; j < frame_expected; j++) {
-                            if (frame[j] == PROTO_HEADER_V2 || frame[j] == CAL_HEADER) {
-                                resync = j;
-                                break;
-                            }
-                        }
-                        if (resync >= 0) {
-                            int keep = frame_expected - resync;
-                            memmove(frame, frame + resync, keep);
-                            frame_pos = keep;
-                            frame_header = frame[0];
-                            frame_expected = (frame_header == CAL_HEADER) ? CAL_PACKET_SIZE : PROTO_PACKET_SIZE;
-                        } else {
-                            frame_pos = 0;
-                        }
-                    }
-                } else if (frame_header == CAL_HEADER) {
-                    cal_packet_t cal;
-                    if (cal_packet_parse(frame, CAL_PACKET_SIZE, &cal)) {
-                        handle_cal_packet(&cal);
-                        frame_pos = 0;
-                    } else {
-                        frame_pos = 0;  /* Bad CRC on cal packet, discard */
-                    }
-                } else {
-                    frame_pos = 0;
-                }
-            }
-        }
+        for (int i = 0; i < n; ++i)
+            protocol_stream_feed(&stream, buf[i], handle_usb_frame, NULL);
     }
 }
 
@@ -478,9 +364,7 @@ static void udp_rx_task(void *arg)
         if (n == PROTO_PACKET_SIZE) {
             tracking_packet_v2_t pkt;
             if (packet_parse(buf, n, &pkt)) {
-                tracking_command_t cmd;
-                packet_to_command(&pkt, &cmd);
-                publish_command(&cmd, CHANNEL_WIFI);
+                publish_command(&pkt, CHANNEL_WIFI);
             }
         }
     }

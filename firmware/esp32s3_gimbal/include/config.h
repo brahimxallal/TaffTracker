@@ -9,6 +9,11 @@
 #define PIN_LAMP         6          /* auxiliary lamp, HIGH when target acquired */
 #define LAMP_OFF_DELAY_US  3000000   /* 3s before lamp turns off (relay protection) */
 #define PIN_RELAY        4
+#ifndef TAFFF_RELAY_MAX_PULSE_US
+#define TAFFF_RELAY_MAX_PULSE_US 500000  /* local 500ms cap; fresh OFF rearms */
+#endif
+#define RELAY_MAX_PULSE_US TAFFF_RELAY_MAX_PULSE_US
+_Static_assert(RELAY_MAX_PULSE_US > 0, "relay maximum pulse must be positive");
 
 /* ── LEDC PWM (14-bit, 50 Hz) ────────────────────────────────────────── */
 #define LEDC_RESOLUTION     14              /* bits                        */
@@ -80,11 +85,15 @@
 
 /* ── Manual mode flag (quality byte MSB from PC) ──────────────────────── */
 #define QUALITY_FLAG_MANUAL  0x80           /* bypass EMA + dead-zone for manual commands */
+#define QUALITY_VALUE_MASK   0x7F           /* lower seven bits hold quality, 0..127 */
 
 /* ── Watchdog timeouts (seconds) ──────────────────────────────────────── */
-#define WDT_COAST_S          0.100f
-#define WDT_HOLD_S           0.500f
-#define WDT_HOME_S           2.000f
+#define WDT_COAST_US         100000
+#define WDT_HOLD_US          500000
+#define WDT_HOME_US          2000000
+#define WDT_COAST_S          (WDT_COAST_US / 1e6f)
+#define WDT_HOLD_S           (WDT_HOLD_US / 1e6f)
+#define WDT_HOME_S           (WDT_HOME_US / 1e6f)
 #define HOME_SPEED_DPS       10.0f
 
 /* ── Communication ────────────────────────────────────────────────────── */
@@ -171,7 +180,7 @@ typedef struct __attribute__((packed)) {
     int16_t  tilt_vel;      /* centidegrees / sec          */
     uint8_t  confidence;    /* 0-255                      */
     uint8_t  state;         /* bit flags                  */
-    uint8_t  quality;       /* 0-255                      */
+    uint8_t  quality;       /* lower 7 bits quality, MSB manual flag */
     uint8_t  latency;       /* PC pipeline ms, capped 255 */
     uint16_t checksum;      /* CRC16 of bytes 1-18        */
     } __attribute__((packed)) tracking_packet_v2_t;

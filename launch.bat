@@ -3,6 +3,7 @@ setlocal EnableExtensions EnableDelayedExpansion
 
 set "ROOT=%~dp0"
 cd /d "%ROOT%"
+if /i "%~1"=="scrcpy" goto :scrcpy_direct
 
 :: --- Auto-detect Python: prefer project venv, then active venv, then PATH ---
 set "PROJECT_PYTHON=%ROOT%.venv\Scripts\python.exe"
@@ -67,6 +68,7 @@ echo    5 - Export Engines     [TensorRT build]
 echo    6 - Diagnostics       [laser debug, camera test]
 echo    7 - Firmware           [build / upload / monitor]
 echo    8 - Edit Config        [open config.yaml]
+echo    9 - Wireless phone camera [scrcpy preview]
 echo    0 - Exit
 echo.
 set "MC="
@@ -79,6 +81,7 @@ if "%MC%"=="5" goto :export_menu
 if "%MC%"=="6" goto :diagnostics_menu
 if "%MC%"=="7" goto :firmware_menu
 if "%MC%"=="8" goto :edit_config
+if "%MC%"=="9" goto :scrcpy_menu
 if "%MC%"=="0" goto :exit_clean
 goto :menu
 
@@ -445,6 +448,39 @@ if not errorlevel 1 (
     start "" notepad "%ROOT%config.yaml"
 )
 goto :menu
+
+:: ================================================================
+::  9 - WIRELESS CAMERA PREVIEW
+:: ================================================================
+:scrcpy_direct
+call :scrcpy_preview
+exit /b %errorlevel%
+
+:scrcpy_menu
+call :scrcpy_preview
+if errorlevel 1 pause
+goto :menu
+
+:scrcpy_preview
+setlocal DisableDelayedExpansion
+set "SCRCPY_DIR=%ROOT%.codex_tools\scrcpy-win64-v5.0.1"
+if exist "%SCRCPY_DIR%\scrcpy.exe" (
+    set "PREVIEW_EXE=%SCRCPY_DIR%\scrcpy.exe"
+    set "ADB=%SCRCPY_DIR%\adb.exe"
+) else (
+    where scrcpy.exe >nul 2>&1
+    if errorlevel 1 (
+        echo scrcpy was not found. Install scrcpy for Windows and retry.
+        endlocal & exit /b 1
+    )
+    set "PREVIEW_EXE=scrcpy.exe"
+)
+"%PREVIEW_EXE%" --select-tcpip --video-source=camera --camera-facing=back ^
+    --camera-size=1280x720 --camera-fps=30 --video-codec=h264 --video-bit-rate=4M ^
+    --video-buffer=0 --no-audio --no-control --print-fps --window-title="Wireless phone camera"
+set "PREVIEW_RC=%errorlevel%"
+if not "%PREVIEW_RC%"=="0" echo Check the scrcpy message above. For a connection error, connect one phone using Android Wireless debugging and retry.
+endlocal & exit /b %PREVIEW_RC%
 
 :: ================================================================
 ::  EXIT / FATAL

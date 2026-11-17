@@ -61,8 +61,15 @@ class LaserCalibrator:
     the prior offset is restored.
     """
 
-    def __init__(self, save_path: Path, initial: LaserBoresight | None = None) -> None:
+    def __init__(
+        self,
+        save_path: Path,
+        initial: LaserBoresight | None = None,
+        *,
+        geometry: dict | None = None,
+    ) -> None:
         self._save_path = save_path
+        self._geometry = dict(geometry) if geometry is not None else None
         self._current = initial or LaserBoresight.zero()
         self._snapshot = self._current
         self._state = CalibrationState.IDLE
@@ -107,7 +114,7 @@ class LaserCalibrator:
         """Persist the current offset and exit calibration mode."""
         if self._state is CalibrationState.IDLE:
             return self._current
-        save_boresight(self._save_path, self._current)
+        save_boresight(self._save_path, self._current, geometry=self._geometry)
         self._snapshot = self._current
         self._state = CalibrationState.IDLE
         LOGGER.info(

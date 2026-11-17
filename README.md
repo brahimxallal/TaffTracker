@@ -1,44 +1,78 @@
 # Vision Gimbal Tracker
 
-Ultra-low-latency YOLO + TensorRT pose-tracking pipeline that drives an
-ESP32-S3 pan/tilt gimbal. ~59 fps end-to-end on a GTX 1650 SUPER, ~10 ms
-PC-side latency, sub-50 ms system latency including servo travel.
+Low-latency YOLO + TensorRT pose tracking for an ESP32-S3 pan/tilt gimbal,
+with a hardware-free desktop demo and reproducible software checks.
+Measure performance on the actual camera, engine, driver and rig; host
+processing age does not establish sensor-to-actuator latency or servo travel.
 
 ## Features
 
-- 3-process pipeline (Capture → Inference → Output) with lock-free shared memory
+- Three-process pipeline (Capture → Inference → Output) with leased zero-copy frames
 - Ultralytics YOLO26n pose models (human 17-kp, dog 24-kp) exported to TensorRT FP16
 - Adaptive Kalman filter with innovation gating and OC-SORT observation-replay
+- Optional detector skipping bounded by covariance, measurement age and image-motion checks
+- Fixed or measured-host predictive lead with explicit freshness and horizon limits
 - Optional laser boresight calibration and laser-dot overlay
 - ESP32-S3 firmware: 200 Hz FreeRTOS control loop, USB + WiFi UDP transports
+- One packet writer across manual/automatic modes; bounded latest-command delivery
+- Shared CLI/GUI lifecycle, responsive desktop controls and explicit auxiliary arming
+- Strict configuration, source-aware crop/rotation geometry and atomic calibration records
 
 ## Hardware
 
-- NVIDIA GPU with TensorRT-compatible drivers (tested on GTX 1650 SUPER, CUDA 12)
+- NVIDIA GPU with TensorRT-compatible drivers for real inference (development rig: GTX 1650 SUPER)
 - USB camera or phone-as-webcam (1080p60 recommended)
 - ESP32-S3 board + two MG996R servos + power supply
 - Optional: laser diode for boresight calibration
 
 ## Quick start
 
-```bash
-git clone https://github.com/brahimxallal/TaffTracker.git
-cd TaffTracker
-python -m venv .venv && .venv\Scripts\activate   # Windows
-pip install -r requirements-dev.txt
-python scripts/export_engines.py --target human   # one-time TRT export
-python -m src.main --mode camera --target human --source 0
+For the software demo and tests, use Python 3.12 in a new project environment:
+
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements-dev.txt
+.venv\Scripts\python -m pip install --no-deps -e .
+.venv\Scripts\python scripts/check.py
+.venv\Scripts\python -m src.gui.app --demo
 ```
 
-Full setup (TRT export, firmware flash, calibration): [docs/INSTALL.md](docs/INSTALL.md).
-System overview and pipeline walkthrough: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-Live tuning (lead, smoother, GPU preprocess): [docs/TUNING.md](docs/TUNING.md).
+On Linux, use `python3.12` and `.venv/bin/python`. The demo exercises the actual
+three-process tracking graph with synthetic input and forces transports and
+auxiliaries off. For CLI display use `python -m src.main --demo`. Run `--help`
+for supported options. Locked `uv` profiles and the separate GPU installation
+are documented in [INSTALL](docs/INSTALL.md).
+
+On Windows, connect one Android 12+ phone with wireless ADB and run
+`launch.bat scrcpy` from the checkout, or choose **9 – Wireless phone camera**
+in the launcher. This opens a standalone rear-camera preview at 1280×720,
+30 FPS, H.264 at 4 Mbps, with zero added display buffering. Close the preview
+window to return to the menu when launched from option 9.
+
+For offline playback, use Python 3.12, the NVIDIA runtime, local human-model
+weights, and a video file. Run these commands from the checkout with the
+project environment active.
+
+```bash
+python -m pip install -r requirements-gpu.txt
+python -m pip install --no-deps -e .
+python scripts/export_engines.py --target human
+python -m src.main --mode video --target human --source "videos/numbered.avi" --config config.yaml --no-comm
+```
+
+Supply your own clip at the example path or pass its actual path. The tracker
+uses TensorRT for playback and disables serial and UDP output with `--no-comm`.
+See the [installation guide](docs/INSTALL.md) for environment and asset setup,
+the [architecture guide](docs/ARCHITECTURE.md) for process boundaries, and
+the [tuning guide](docs/TUNING.md) for repeatable playback benchmarks.
 
 ## Project layout
 
 ```
 src/
   main.py              orchestrator, hotkey loop
+  runtime/             shared graph, lifecycle and owned instance locks
+  demo.py              synthetic factories using the production process graph
   config.py            frozen-dataclass config schema
   config_loader.py     YAML → PipelineConfig + CLI override
   capture/             camera read + letterbox
@@ -48,23 +82,40 @@ src/
   calibration/         pinhole model and laser boresight
   laser/               HSV laser-dot detector
   shared/              ring buffer, display buffer, protocol, types
+  gui/ ui/             PySide6 controls and OpenCV overlays
 firmware/esp32s3_gimbal/   ESP-IDF firmware (200 Hz control loop)
+android/taffcam/        Android app
 tests/                 pytest suite (unit / integration / perf markers)
-scripts/               export, calibrate, benchmark utilities
-config.yaml            runtime tuning (tracked, no secrets)
+scripts/               operator commands, calibration, export and shared checks
+tools/benchmarks/      offline playback, preprocessing and filter measurements
+tools/diagnostics/     local run reports and sensor clock diagnostics
+tools/validation/      deterministic tracking and firmware-model regression suite
+runs/                  local benchmark output, separated by run and ignored by Git
+models/ engines/       local weights and generated TensorRT plans
+videos/ logs/          local clips and ordinary runtime output
+config.yaml            shared configuration
+config.local.yaml      optional complete per-rig configuration, ignored by Git
 ```
 
 ## Testing
 
 ```bash
-pytest                   # full suite (CPU-only, no CUDA needed)
+python scripts/check.py  # lint, Ruff format, enforced typed boundaries, software tests
+pytest -m "not perf"     # software suite without scheduler-sensitive measurements
 pytest -m unit           # fast unit tests
 pytest -m integration    # cross-process tests
 pytest --cov=src         # coverage report
 ```
 
 `tests/conftest.py` stubs TensorRT/CUDA at collection time, so the suite
-runs on any machine.
+runs without CUDA. Compiled firmware contract tests require GCC or Clang;
+native GUI, Android device, GPU parity and electrical timing are separate gates.
+
+Automatic quality now uses bits 0–6; bit 7 exclusively selects manual mode.
+Validate control filtering on the rig after upgrading the host/firmware pair.
+Auxiliaries start disarmed, stale commands turn them off, and a new command
+epoch waits for the firmware's quiet restart interval. CRC and freshness checks
+do not authenticate a sender.
 
 ## Contributing
 
@@ -74,6 +125,7 @@ more depth.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Note: Ultralytics YOLO is AGPL-licensed;
-commercial use of the trained models requires a separate Ultralytics
-license.
+Repository code: see [LICENSE](LICENSE). Dependencies and model assets retain
+their own terms; this repository's license does not replace them. Review the
+[Ultralytics licensing terms](https://www.ultralytics.com/license) for its code
+and models before distribution or deployment.

@@ -48,7 +48,7 @@ def _make_manual_proc():
     return proc, layout, manual_mode, manual_pan, manual_tilt
 
 
-@pytest.mark.unit
+@pytest.mark.perf
 def test_manual_emits_at_100hz():
     """Manual tick thread emits packets at ~100 Hz when manual mode is active."""
     proc, layout, manual_mode, manual_pan, manual_tilt = _make_manual_proc()
@@ -79,12 +79,12 @@ def test_manual_emits_at_100hz():
 
         # At 100 Hz this normally reaches 35 packets in ~0.35s. The wider
         # timeout keeps this a thread-liveness smoke test, not a scheduler test.
-        assert (
-            call_count >= 35
-        ), f"Manual thread too slow: {call_count} packets in 0.8s (expected ≥35)"
-        assert (
-            call_count <= 100
-        ), f"Manual thread too fast: {call_count} packets before stop (expected ≤100)"
+        assert call_count >= 35, (
+            f"Manual thread too slow: {call_count} packets in 0.8s (expected ≥35)"
+        )
+        assert call_count <= 100, (
+            f"Manual thread too fast: {call_count} packets before stop (expected ≤100)"
+        )
     finally:
         layout.cleanup()
 
@@ -115,9 +115,9 @@ def test_auto_mode_thread_idle():
         shutdown.set()
         thread.join(timeout=1.0)
 
-        assert (
-            sender.send.call_count == 0
-        ), f"Thread emitted {sender.send.call_count} packets while manual_mode=0"
+        assert sender.send.call_count == 0, (
+            f"Thread emitted {sender.send.call_count} packets while manual_mode=0"
+        )
     finally:
         layout.cleanup()
 
@@ -154,9 +154,9 @@ def test_manual_thread_stops_on_mode_switch():
         time.sleep(0.2)
 
         # Should have emitted 0 or very few (one straggler at most)
-        assert (
-            sender.send.call_count <= 1
-        ), f"Thread still emitting after mode switch: {sender.send.call_count} packets"
+        assert sender.send.call_count <= 1, (
+            f"Thread still emitting after mode switch: {sender.send.call_count} packets"
+        )
 
         shutdown.set()
         thread.join(timeout=1.0)

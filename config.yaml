@@ -22,6 +22,43 @@ camera:
   capture_width: 640   # Native source width; matches model width for the lowest-latency path
   capture_height: 480  # OpenCV fallback request only
 
+# --- scrcpy 5.x Direct Camera Stream (USB or Wireless ADB) ---
+# Replaces DroidCam using scrcpy-server 5.0.1 Camera2 high-speed capture + PyAV decode.
+# Works over USB ADB or Android Wireless debugging (`adb connect <ip:port>`).
+scrcpy:
+  scrcpy_dir: .codex_tools/scrcpy-win64-v5.0.1
+  server_version: "5.0.1"
+  adb_serial: null         # null = auto-select connected ADB device (USB preferred, else wireless TCP/IP)
+  connection_mode: auto    # auto | tcpip | usb
+  tcpip_target: "192.168.100.29:36273" # Auto-reconnects Wireless ADB when offline
+  video_source: camera     # camera | display
+  camera_id: "0"           # "0" = rear main sensor (supports 1280x720 @ 120 FPS high-speed on Redmi)
+  camera_facing: back      # Used only when camera_id is null (back | front | external)
+  camera_size: 1280x720
+  camera_ar: null
+  camera_fps: 30           # Standard Camera2 hardware 3A + ISP denoise stream (crisp full 8-bit dynamic range)
+  camera_high_speed: false # True unlocks 120 FPS CameraConstrainedHighSpeedCaptureSession (low-ISO/grainy indoors)
+  max_fps: null            # null = unthrottled (or set cap like 60 when camera_high_speed: true)
+  camera_torch: false
+  camera_zoom: null
+  capture_orientation: null # null/"0" (upright); host-side flip/rotate when camera_high_speed: true
+  angle: null
+  video_codec: h264        # h264 | h265 | av1 | vp8 | vp9
+  video_bit_rate: 16000000
+  video_encoder: null
+  video_codec_options: "i-frame-interval=1"
+  low_light_boost: false
+  low_light_target_mean: 130.0
+  low_light_max_gain: 18.0
+  low_light_gamma: 0.65
+  stay_awake: false        # Avoids WRITE_SECURE_SETTINGS exception on MIUI/Xiaomi devices
+  power_on: true
+  cleanup: true
+  tunnel_mode: auto        # auto | reverse | forward
+  port: 0                  # 0 = ephemeral loopback port
+  connect_timeout_s: 15.0
+  read_timeout_s: 0.05
+
 # --- DroidCam Classic Integration ---
 # Current direct path: DroidCam phone app -> raw /v5 MJPEG TCP stream -> TaffTracker.
 # Close the Windows DroidCam client before using this backend; DroidCam usually allows
@@ -111,7 +148,7 @@ comms:
   channel: auto           # auto | serial | udp  (auto: USB serial first, fallback to WiFi UDP)
   serial_port: COM4
   baud_rate: 921600
-  udp_host: 192.168.1.12   # ESP32 IP on the local 2.4 GHz network
+  udp_host: 192.168.100.30 # ESP32 IP on ZORGATI (DHCP, MAC 98:88:e0:11:a6:b0)
   udp_port: 6000
   udp_redundancy: 2         # Duplicate WiFi packets to ride through short 2.4GHz fades
   enabled: true
@@ -133,7 +170,11 @@ gimbal:
   kp_far: 2.6            # kp when |error| > gain_schedule_threshold_deg
   kp_near: 1.0           # kp when |error| <= gain_schedule_threshold_deg
   gain_schedule_threshold_deg: 4.0
-  predictive_lead_s: 0.035  # Small lead to compensate camera+inference+servo delay while moving
+  predictive_lead_s: 0.035  # Fixed lead; residual actuator delay only in measured_host mode
+  predictive_lead_mode: fixed  # Opt into measured_host only after hardware validation
+  predictive_lead_max_s: 0.1  # measured_host: cap host-read age + residual delay
+  predictive_lead_max_measurement_age_ms: 120.0  # measured_host: includes host-read age
+  predictive_lead_max_std_px: 30.0  # measured_host: current frame-pixel uncertainty limit
 
 
 # --- Models ---
@@ -153,7 +194,7 @@ runtime:
   log_level: INFO     # DEBUG | INFO | WARNING | ERROR
   ring_buffer_slots: 8
   # Opt-in GPU letterbox path. Off by default — flip only after running
-  # `python scripts/benchmark_preprocess.py` on this host and confirming
+  # `python -m tools.benchmarks.benchmark_preprocess` on this host and confirming
   # the GPU path is faster (small frames usually lose to H2D overhead).
   gpu_preprocess: false
 
@@ -242,6 +283,11 @@ tracking:
     detector_locked_stride: 1          # Precision preset: YOLO every frame for minimum aim error
     detector_min_skip_confidence: 0.68 # Below this, run YOLO every frame and search for a stronger target
     detector_max_prediction_age_ms: 120.0 # Hard cap on Kalman-only prediction age
+    prediction_sigma_multiplier: 3.0   # Covariance heuristic; no calibrated probability guarantee
+    prediction_max_uncertainty_deg: 1.0 # Reject a larger next-frame angular uncertainty bound
+    motion_roi_max_size_px: 160        # Sparse flow operates only on this bounded grayscale ROI
+    motion_min_points: 6              # Too few reliable image features forces YOLO
+    motion_max_residual_px: 6.0        # Maximum image/model disagreement in inference pixels
 
   # --- Kalman filter ---
   kalman:

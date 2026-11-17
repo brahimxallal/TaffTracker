@@ -12,6 +12,7 @@ from math import isclose
 
 import pytest
 
+from src.calibration.camera_model import CameraModel, FrameGeometry
 from src.config import CameraConfig, ModelConfig, RuntimePaths
 from src.inference.bootstrap import (
     compute_dt,
@@ -125,3 +126,20 @@ def test_compute_dt_handles_zero_fps() -> None:
     # camera_fps <= 0 must not divide-by-zero on the first-frame path.
     dt = compute_dt(current_timestamp_ns=0, last_timestamp_ns=None, camera_fps=0)
     assert dt == 1.0
+
+
+def test_load_camera_model_uses_actual_source_geometry_instead_of_capture_request():
+    geometry = FrameGeometry.letterbox((1280, 720), (640, 640), portrait_mode=True)
+    model = load_camera_model(
+        "camera",
+        CameraConfig(fov=72.0, capture_width=1920, capture_height=1080),
+        RuntimePaths(),
+        _LOGGER,
+        geometry=geometry,
+    )
+    reference = CameraModel.from_fov(72.0, 1280, 720)
+
+    assert model.image_size == (640, 640)
+    assert model.pixel_to_angle(*geometry.transform_point(700.0, 400.0)) == pytest.approx(
+        reference.pixel_to_angle(700.0, 400.0), abs=1e-7
+    )

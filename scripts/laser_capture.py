@@ -74,7 +74,9 @@ for i in range(5):
     x, y = loc
     bh_val, bs_val, bv_val = hsv[y, x]
     bb_val, bg_val, br_val = frame[y, x]
-    print(f"  #{i+1}: pos=({x},{y}) V={mx} H={bh_val} S={bs_val} BGR=({bb_val},{bg_val},{br_val})")
+    print(
+        f"  #{i + 1}: pos=({x},{y}) V={mx} H={bh_val} S={bs_val} BGR=({bb_val},{bg_val},{br_val})"
+    )
     # Suppress this region
     cv2.circle(v_copy, (x, y), 15, 0, -1)
 

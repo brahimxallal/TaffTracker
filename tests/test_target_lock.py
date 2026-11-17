@@ -52,7 +52,6 @@ def _select(stage: TrackerStage, tracks: list[Track]) -> Track | None:
 
 @pytest.mark.unit
 class TestTargetLock:
-
     def test_locks_first_best_track(self):
         stage = _make_stage()
         t1 = _make_track(track_id=1, score=0.9)

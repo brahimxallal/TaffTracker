@@ -34,7 +34,7 @@ class TestConfigLoader:
 
         assert config.comms.channel == "auto"
         assert config.comms.serial_port == "COM4"
-        assert config.comms.udp_host == "192.168.1.12"
+        assert config.comms.udp_host == "192.168.100.30"
         assert config.comms.udp_port == 6000
 
     def test_live_config_uses_precision_aim_preset(self):
@@ -142,6 +142,37 @@ class TestConfigLoader:
         assert config.gimbal.gain_schedule_threshold_deg == 3.0
         assert config.gimbal.predictive_lead_s == 0.08
 
+    def test_measured_predictive_lead_from_yaml(self):
+        config = build_config_from_yaml(
+            {
+                "gimbal": {
+                    "predictive_lead_mode": "measured_host",
+                    "predictive_lead_max_s": 0.08,
+                    "predictive_lead_max_measurement_age_ms": 100.0,
+                    "predictive_lead_max_std_px": 20.0,
+                }
+            }
+        )
+        assert config.gimbal.predictive_lead_mode == "measured_host"
+        assert config.gimbal.predictive_lead_max_s == 0.08
+        assert config.gimbal.predictive_lead_max_measurement_age_ms == 100.0
+        assert config.gimbal.predictive_lead_max_std_px == 20.0
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("predictive_lead_mode", "camera_clock"),
+            ("predictive_lead_max_s", -0.1),
+            ("predictive_lead_max_s", float("inf")),
+            ("predictive_lead_max_measurement_age_ms", -1.0),
+            ("predictive_lead_max_std_px", -1.0),
+            ("predictive_lead_max_std_px", float("nan")),
+        ],
+    )
+    def test_invalid_predictive_lead_settings_rejected(self, field, value):
+        with pytest.raises(ValueError, match=field):
+            build_config_from_yaml({"gimbal": {field: value}})
+
     def test_search_config_from_yaml(self):
         yaml_data = {
             "search": {
@@ -186,6 +217,34 @@ class TestConfigLoader:
 
         with pytest.raises(ValueError, match="detector_locked_stride"):
             build_config_from_yaml(yaml_data)
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("prediction_sigma_multiplier", 0),
+            ("prediction_max_uncertainty_deg", -1),
+            ("motion_roi_max_size_px", 1024),
+            ("motion_roi_max_size_px", 10),
+            ("motion_min_points", 2),
+            ("motion_min_points", 100),
+            ("motion_max_residual_px", 0),
+        ],
+    )
+    def test_invalid_adaptive_schedule_rejected(self, field, value):
+        with pytest.raises(ValueError, match=field):
+            build_config_from_yaml({"tracking": {"inference_schedule": {field: value}}})
+
+    def test_adaptive_schedule_round_trips(self):
+        values = dict(
+            prediction_sigma_multiplier=2.5,
+            prediction_max_uncertainty_deg=0.7,
+            motion_roi_max_size_px=128,
+            motion_min_points=8,
+            motion_max_residual_px=4.0,
+        )
+        config = build_config_from_yaml({"tracking": {"inference_schedule": values}})
+        for key, value in values.items():
+            assert getattr(config.tracking.inference_schedule, key) == value
 
     def test_servo_control_relock_and_backlash_from_yaml(self):
         yaml_data = {
@@ -564,3 +623,119 @@ class TestConfigLoader:
     def test_model_precision_defaults_to_fp16(self):
         config = build_config_from_yaml({})
         assert config.models.precision == "fp16"
+
+    def test_scrcpy_config_from_yaml_supports_nullable_fields(self):
+        yaml_data = {
+            "camera": {"source_backend": "scrcpy"},
+            "scrcpy": {
+                "connection_mode": "tcpip",
+                "camera_id": None,
+                "camera_facing": "front",
+                "camera_size": None,
+                "max_fps": None,
+                "video_codec": "h265",
+                "camera_zoom": 1.5,
+            },
+        }
+        config = build_config_from_yaml(yaml_data)
+
+        assert config.camera.source_backend == "scrcpy"
+        assert config.scrcpy.connection_mode == "tcpip"
+        assert config.scrcpy.camera_id is None
+        assert config.scrcpy.camera_facing == "front"
+        assert config.scrcpy.camera_size is None
+        assert config.scrcpy.max_fps is None
+        assert config.scrcpy.video_codec == "h265"
+        assert config.scrcpy.camera_zoom == 1.5
+
+    def test_invalid_scrcpy_video_codec_raises(self):
+        with pytest.raises(ValueError, match="scrcpy.video_codec"):
+            build_config_from_yaml({"scrcpy": {"video_codec": "mjpg"}})
+
+    def test_invalid_scrcpy_low_light_params_raise(self):
+        with pytest.raises(ValueError, match="scrcpy.low_light_target_mean"):
+            build_config_from_yaml({"scrcpy": {"low_light_target_mean": 0.0}})
+        with pytest.raises(ValueError, match="scrcpy.low_light_max_gain"):
+            build_config_from_yaml({"scrcpy": {"low_light_max_gain": 0.5}})
+        with pytest.raises(ValueError, match="scrcpy.low_light_gamma"):
+            build_config_from_yaml({"scrcpy": {"low_light_gamma": 0.0}})
+
+    @pytest.mark.parametrize("value", ["false", "true", 0, 1])
+    def test_detector_skip_rejects_quoted_or_numeric_booleans(self, value):
+        with pytest.raises(ValueError, match="tracking.inference_schedule.detector_skip_enabled"):
+            build_config_from_yaml(
+                {"tracking": {"inference_schedule": {"detector_skip_enabled": value}}}
+            )
+
+    @pytest.mark.parametrize("value", [False, True])
+    def test_detector_skip_preserves_real_booleans(self, value):
+        config = build_config_from_yaml(
+            {"tracking": {"inference_schedule": {"detector_skip_enabled": value}}}
+        )
+        assert config.tracking.inference_schedule.detector_skip_enabled is value
+
+    @pytest.mark.parametrize(
+        ("section", "key", "value"),
+        [
+            ("runtime", "gpu_preprocess", "false"),
+            ("camera", "portrait_mode", "false"),
+            ("comms", "enabled", "false"),
+            ("gimbal", "invert_pan", "false"),
+            ("droidcam", "exposure_lock", "false"),
+            ("phone_camera", "awb_enabled", "false"),
+            ("laser", "enabled", "false"),
+            ("camera", "fov", float("nan")),
+            ("camera", "fov", 180.0),
+            ("camera", "width", 0),
+            ("camera", "fps", float("inf")),
+            ("camera", "orientation", "upside_down"),
+            ("tracking", "max_lost_frames", -1),
+            ("tracking", "confidence_threshold", 1.1),
+            ("gimbal", "kp", float("inf")),
+            ("phone_camera", "read_timeout_s", 0.0),
+        ],
+    )
+    def test_invalid_values_report_qualified_field(self, section, key, value):
+        with pytest.raises(ValueError, match=rf"{section}\.{key}"):
+            build_config_from_yaml({section: {key: value}})
+
+    @pytest.mark.parametrize(
+        ("section", "values", "field"),
+        [
+            ("adaptive", {"hold_time_min_s": 2.0, "hold_time_max_s": 1.0}, "hold_time"),
+            ("kalman", {"adaptive_r_min": 30.0, "adaptive_r_max": 20.0}, "adaptive_r"),
+            (
+                "inference_schedule",
+                {"detector_max_prediction_age_ms": float("nan")},
+                "detector_max_prediction_age_ms",
+            ),
+        ],
+    )
+    def test_invalid_tracking_cross_fields_rejected(self, section, values, field):
+        with pytest.raises(ValueError, match=rf"tracking\.{section}\.{field}"):
+            build_config_from_yaml({"tracking": {section: values}})
+
+    def test_cli_nonfinite_override_is_rejected(self):
+        with pytest.raises(ValueError, match="camera.fov"):
+            build_config_from_yaml({}, {"fov": float("nan")})
+
+    def test_dog_tracking_overrides_cannot_bypass_strict_boolean_validation(self):
+        with pytest.raises(ValueError, match="tracking_dog.egomotion_compensation_enabled"):
+            build_config_from_yaml(
+                {
+                    "target": "dog",
+                    "tracking_dog": {
+                        "egomotion_compensation_enabled": "false",
+                    },
+                }
+            )
+
+    def test_cli_no_comm_rejects_string_before_truthiness_can_disable_hardware(self):
+        with pytest.raises(ValueError, match="cli.no_comm"):
+            build_config_from_yaml({}, {"no_comm": "false"})
+
+    def test_non_mapping_yaml_root_is_rejected(self, tmp_path):
+        config_path = tmp_path / "invalid.yaml"
+        config_path.write_text("- camera\n- video\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="config"):
+            load_yaml_config(config_path)

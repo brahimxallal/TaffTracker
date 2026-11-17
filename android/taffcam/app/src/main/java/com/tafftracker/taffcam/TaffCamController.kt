@@ -24,6 +24,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Build
 import android.util.Log
 import android.util.Range
 import android.util.Size
@@ -31,7 +32,6 @@ import android.view.Surface
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
@@ -43,11 +43,12 @@ class TaffCamController(
     private val status: (String) -> Unit
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-    private val yuvStreamer = YuvTcpStreamer(STREAM_HOST, STREAM_PORT, status)
-    private val encodedStreamer = EncodedTcpStreamer(STREAM_HOST, STREAM_PORT, status)
+    private val yuvStreamer = YuvTcpStreamer(STREAM_HOST, STREAM_PORT, status = status)
+    private val encodedStreamer = EncodedTcpStreamer(STREAM_HOST, STREAM_PORT, status = status)
     private val controlServer = TaffControlServer(CONTROL_HOST, CONTROL_PORT, ::handleCommand, status)
     private val sequence = AtomicLong(0)
-    private val running = AtomicBoolean(false)
+    private val lifecycle = CameraLifecycle()
+    private val mainHandler = Handler(context.mainLooper)
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -94,34 +95,58 @@ class TaffCamController(
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
-            reportedExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: exposureNs
-            reportedIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: iso
-            reportedFocusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: focusDiopters
+            val generation = lifecycle.current() ?: return
+            lifecycle.runIfCurrent(generation) {
+                if (session === captureSession) {
+                    reportedExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: exposureNs
+                    reportedIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: iso
+                    reportedFocusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: focusDiopters
+                }
+            }
         }
     }
 
+    @Synchronized
     fun start() {
-        if (running.getAndSet(true)) return
         if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             status("Camera permission missing.")
-            running.set(false)
             return
         }
-
-        startCameraThread()
-        controlServer.start()
-        startActiveStreamer()
-        openCamera()
+        val generation = lifecycle.start() ?: return
+        try {
+            startCameraThread()
+            controlServer.start()
+            startActiveStreamer()
+            openCamera(generation)
+        } catch (ex: Exception) {
+            requestFailure(generation, "Start camera failed: ${ex.message}")
+        }
     }
 
+    @Synchronized
     fun stop() {
-        if (!running.getAndSet(false)) return
+        lifecycle.stop(::closeRunResources)
+        stopCameraThread()
+        status("TaffCam stopped.")
+    }
+
+    private fun closeRunResources() {
         closeCamera()
         yuvStreamer.stop()
         encodedStreamer.stop()
         controlServer.stop()
-        stopCameraThread()
-        status("TaffCam stopped.")
+    }
+
+    private fun requestFailure(generation: Long, message: String) {
+        // Do not join the camera callback thread from inside that thread.
+        mainHandler.post {
+            synchronized(this) {
+                if (lifecycle.fail(generation, ::closeRunResources)) {
+                    stopCameraThread()
+                    status(message)
+                }
+            }
+        }
     }
 
     fun close() {
@@ -157,8 +182,12 @@ class TaffCamController(
         return text
     }
 
+    @Synchronized
     fun applyLaunchIntent(intent: Intent?) {
         if (intent == null) return
+        // The caller starts the requested run after applying these settings.
+        // Retire the old run before changing fields read by codec callbacks.
+        if (lifecycle.current() != null) stop()
         if (intent.hasExtra(EXTRA_WIDTH) || intent.hasExtra(EXTRA_HEIGHT) || intent.hasExtra(EXTRA_FPS) ||
             intent.hasExtra(EXTRA_STREAM_FORMAT) || intent.hasExtra(EXTRA_CODEC) ||
             intent.hasExtra(EXTRA_BITRATE_BPS) || intent.hasExtra(EXTRA_KEYFRAME_INTERVAL_S)
@@ -198,7 +227,7 @@ class TaffCamController(
         }
     }
 
-    private fun openCamera() {
+    private fun openCamera(generation: Long) {
         val handler = cameraHandler ?: return
         try {
             val selectedId = chooseCameraId()
@@ -210,48 +239,52 @@ class TaffCamController(
             @Suppress("MissingPermission")
             cameraManager.openCamera(selectedId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    cameraDevice = camera
-                    createCaptureSession(camera)
+                    lifecycle.runIfCurrent(generation, { camera.close() }) {
+                        cameraDevice = camera
+                        try {
+                            createCaptureSession(camera, generation)
+                        } catch (ex: Exception) {
+                            requestFailure(generation, "Create session failed: ${ex.message}")
+                        }
+                    }
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    status("Camera disconnected.")
                     camera.close()
-                    cameraDevice = null
+                    requestFailure(generation, "Camera disconnected.")
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    status("Camera error: $error")
                     camera.close()
-                    cameraDevice = null
-                    running.set(false)
+                    requestFailure(generation, "Camera error: $error")
                 }
             }, handler)
         } catch (ex: Exception) {
-            running.set(false)
-            status("Open camera failed: ${ex.message}")
+            requestFailure(generation, "Open camera failed: ${ex.message}")
         }
     }
 
-    private fun createCaptureSession(camera: CameraDevice) {
+    private fun createCaptureSession(camera: CameraDevice, generation: Long) {
         val chars = characteristics ?: return
         val actual = chooseMode(chars, mode)
         mode = actual
         try {
             closeStreamSurfaces()
             previewSurface = if (isMpegStream()) {
-                prepareEncoder(actual)
+                prepareEncoder(actual, generation)
             } else {
                 ImageReader.newInstance(actual.width, actual.height, ImageFormat.YUV_420_888, MAX_IMAGES).apply {
                     setOnImageAvailableListener({ reader ->
-                        val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                        handleImage(image)
+                        lifecycle.runIfCurrent(generation, { reader.close() }) {
+                            val image = reader.acquireLatestImage()
+                            if (image != null) handleImage(image)
+                        }
                     }, cameraHandler)
                     imageReader = this
                 }.surface
             }
         } catch (ex: Exception) {
-            status("Create stream surface failed: ${ex.message}")
+            requestFailure(generation, "Create stream surface failed: ${ex.message}")
             return
         }
         val surface = previewSurface ?: return
@@ -265,21 +298,24 @@ class TaffCamController(
             applyRepeatingRequest()
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    captureSession = session
-                    applyRepeatingRequest()
-                    val kind = when {
-                        isMpegStream() -> codecName.uppercase()
-                        highSpeedActive -> "high-speed"
-                        else -> "YUV"
+                    lifecycle.runIfCurrent(generation, { session.close() }) {
+                        captureSession = session
+                        applyRepeatingRequest()
+                        val kind = when {
+                            isMpegStream() -> codecName.uppercase()
+                            highSpeedActive -> "high-speed"
+                            else -> "YUV"
+                        }
+                        status(
+                            "Streaming $kind ${actual.width}x${actual.height} requested=${actual.fps}fps " +
+                                "ae=${aeFpsRange.lower}-${aeFpsRange.upper} to $STREAM_HOST:$STREAM_PORT."
+                        )
                     }
-                    status(
-                        "Streaming $kind ${actual.width}x${actual.height} requested=${actual.fps}fps " +
-                            "ae=${aeFpsRange.lower}-${aeFpsRange.upper} to $STREAM_HOST:$STREAM_PORT."
-                    )
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    status("Camera session configure failed (capture_mode=$captureMode high_speed=$highSpeedActive).")
+                    session.close()
+                    requestFailure(generation, "Camera session configure failed (capture_mode=$captureMode high_speed=$highSpeedActive).")
                 }
             }
             if (highSpeedActive) {
@@ -288,13 +324,13 @@ class TaffCamController(
                 camera.createCaptureSession(listOf(surface), callback, cameraHandler)
             }
         } catch (ex: CameraAccessException) {
-            status("Create session failed: ${ex.message}")
+            requestFailure(generation, "Create session failed: ${ex.message}")
         } catch (ex: RuntimeException) {
-            status("Create session failed: ${ex.message}")
+            requestFailure(generation, "Create session failed: ${ex.message}")
         }
     }
 
-    private fun prepareEncoder(actual: CaptureMode): Surface? {
+    private fun prepareEncoder(actual: CaptureMode, generation: Long): Surface? {
         val mime = codecMime(codecName)
         val format = buildEncoderFormat(mime, actual, preferCbr = true)
         val fallbackFormat = buildEncoderFormat(mime, actual, preferCbr = false)
@@ -304,8 +340,9 @@ class TaffCamController(
             ?: firstEncoderForMime(codecList, mime)
             ?: throw IllegalStateException("No encoder for $mime ${actual.width}x${actual.height}@${actual.fps}")
         var codec = MediaCodec.createByCodecName(encoderName)
+        encoder = codec // Own partial initialization so configure/surface failures unwind.
         try {
-            configureEncoder(codec, format, actual)
+            configureEncoder(codec, format, actual, generation)
         } catch (ex: IllegalArgumentException) {
             try {
                 codec.release()
@@ -313,10 +350,10 @@ class TaffCamController(
             }
             status("MPEG encoder rejected CBR settings; retrying default bitrate mode.")
             codec = MediaCodec.createByCodecName(encoderName)
-            configureEncoder(codec, fallbackFormat, actual)
+            encoder = codec
+            configureEncoder(codec, fallbackFormat, actual, generation)
         }
         encoderSurface = codec.createInputSurface()
-        encoder = codec
         codec.start()
         return encoderSurface
     }
@@ -324,7 +361,8 @@ class TaffCamController(
     private fun configureEncoder(
         codec: MediaCodec,
         format: MediaFormat,
-        actual: CaptureMode
+        actual: CaptureMode,
+        generation: Long
     ) {
         codec.setCallback(object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
@@ -334,16 +372,31 @@ class TaffCamController(
                 index: Int,
                 info: MediaCodec.BufferInfo
             ) {
-                handleEncodedOutput(codec, index, info, actual)
+                var handled = false
+                lifecycle.runIfCurrent(generation) {
+                    if (codec === encoder) {
+                        handled = true
+                        handleEncodedOutput(codec, index, info, actual)
+                    }
+                }
+                if (!handled) {
+                    try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) { }
+                }
             }
 
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                status("MPEG encoder format: $format")
-                sendCodecConfig(format, actual)
+                lifecycle.runIfCurrent(generation) {
+                    if (codec === encoder) {
+                        status("MPEG encoder format: $format")
+                        sendCodecConfig(format, actual)
+                    }
+                }
             }
 
             override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                status("MPEG encoder error: ${e.message}")
+                lifecycle.runIfCurrent(generation) {
+                    if (codec === encoder) requestFailure(generation, "MPEG encoder error: ${e.message}")
+                }
             }
         }, cameraHandler)
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -470,6 +523,11 @@ class TaffCamController(
     }
 
     private fun applyRepeatingRequest() {
+        val generation = lifecycle.current() ?: return
+        lifecycle.runIfCurrent(generation) { applyCurrentRepeatingRequest() }
+    }
+
+    private fun applyCurrentRepeatingRequest() {
         val builder = requestBuilder ?: return
         val session = captureSession ?: return
         val chars = characteristics
@@ -513,7 +571,12 @@ class TaffCamController(
         }
     }
 
+    @Synchronized
     private fun setMode(command: JSONObject): JSONObject {
+        return synchronized(lifecycle) { setModeWithOwnership(command) }
+    }
+
+    private fun setModeWithOwnership(command: JSONObject): JSONObject {
         val newMode = CaptureMode(
             width = command.optInt("width", DEFAULT_WIDTH),
             height = command.optInt("height", DEFAULT_HEIGHT),
@@ -570,17 +633,21 @@ class TaffCamController(
         bitrateBps = newBitrateBps
         keyframeIntervalS = newKeyframeIntervalS
         requestedCameraId = newRequestedCameraId
-        if (running.get()) {
-            if (changed) {
-                closeCamera()
-                restartActiveStreamer()
-                openCamera()
-            } else {
-                characteristics?.let {
-                    vendorHfpsActive = shouldUseVendorHfps(it, mode.fps)
-                    aeFpsRange = chooseRequestedFpsRange(it, mode.fps)
+        val generation = lifecycle.current()
+        if (generation != null) {
+            lifecycle.runIfCurrent(generation) {
+                if (changed) {
+                    val nextGeneration = lifecycle.restart()!!
+                    closeCamera()
+                    restartActiveStreamer()
+                    openCamera(nextGeneration)
+                } else {
+                    characteristics?.let {
+                        vendorHfpsActive = shouldUseVendorHfps(it, mode.fps)
+                        aeFpsRange = chooseRequestedFpsRange(it, mode.fps)
+                    }
+                    applyRepeatingRequest()
                 }
-                applyRepeatingRequest()
             }
         }
         return JSONObject()
@@ -718,7 +785,7 @@ class TaffCamController(
     }
 
     private fun applyVendorHfps(builder: CaptureRequest.Builder, chars: CameraCharacteristics?) {
-        if (!vendorHfpsActive || chars == null) return
+        if (!vendorHfpsActive || chars == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         try {
             @Suppress("UNCHECKED_CAST")
             val hfpsKey = (vendorHfpsRequestKey(chars) as? CaptureRequest.Key<IntArray>)
@@ -748,7 +815,8 @@ class TaffCamController(
     }
 
     private fun applyVendorRecordState(builder: CaptureRequest.Builder, chars: CameraCharacteristics?) {
-        if (!isMpegStream() || chars == null || !hasMtkStreamingFeature(chars)) return
+        if (!isMpegStream() || chars == null || !hasMtkStreamingFeature(chars) ||
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         try {
             @Suppress("UNCHECKED_CAST")
             val recordKey = (vendorRecordStateRequestKey(chars) as? CaptureRequest.Key<IntArray>)
@@ -804,19 +872,25 @@ class TaffCamController(
     }
 
     private fun closeCamera() {
+        val session = captureSession
+        val camera = cameraDevice
+        captureSession = null
+        cameraDevice = null
+        requestBuilder = null
+        previewSurface = null
+        highSpeedActive = false
+        vendorHfpsActive = false
         try {
-            captureSession?.close()
-            captureSession = null
-            cameraDevice?.close()
-            cameraDevice = null
-            closeStreamSurfaces()
-            requestBuilder = null
-            previewSurface = null
-            highSpeedActive = false
-            vendorHfpsActive = false
+            session?.close()
         } catch (ex: Exception) {
-            Log.w(TAG, "Close camera failed", ex)
+            Log.w(TAG, "Close camera session failed", ex)
         }
+        try {
+            camera?.close()
+        } catch (ex: Exception) {
+            Log.w(TAG, "Close camera device failed", ex)
+        }
+        closeStreamSurfaces()
     }
 
     private fun closeStreamSurfaces() {
@@ -829,10 +903,12 @@ class TaffCamController(
         } catch (_: Exception) {
         }
         encoder = null
-        encoderSurface?.release()
+        val surface = encoderSurface
+        val reader = imageReader
         encoderSurface = null
-        imageReader?.close()
         imageReader = null
+        try { surface?.release() } catch (_: Exception) { }
+        try { reader?.close() } catch (_: Exception) { }
     }
 
     private fun startActiveStreamer() {
@@ -1012,7 +1088,8 @@ class TaffCamController(
     }
 
     private fun shouldUseVendorHfps(chars: CameraCharacteristics, requestedFps: Int): Boolean {
-        return requestedFps > publicMaxFps(chars) && hasMtkStreamingFeature(chars)
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            requestedFps > publicMaxFps(chars) && hasMtkStreamingFeature(chars)
     }
 
     private fun vendorHfpsRequestKey(chars: CameraCharacteristics): CaptureRequest.Key<*>? {

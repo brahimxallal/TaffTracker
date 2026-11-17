@@ -102,6 +102,39 @@ def test_codec_name_validation() -> None:
 
 
 @pytest.mark.unit
+def test_latest_frame_read_bounds_nonblocking_socket_drain(monkeypatch) -> None:
+    source = PhoneMpegCaptureSource(decoder=_FakeDecoder(), start_listening=False)
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    reads = 0
+
+    def receive(*, timeout_s: float) -> bool:
+        nonlocal reads
+        assert timeout_s == 0.0
+        reads += 1
+        assert reads <= 3, "a continuously ready producer must not starve the consumer"
+        return True
+
+    monkeypatch.setattr(source, "_recv_into_buffer", receive)
+    monkeypatch.setattr(source, "_decode_available_access_units", lambda: frame)
+    try:
+        assert source._read_latest_frame() is frame
+        assert reads == 3
+    finally:
+        source.release()
+
+
+@pytest.mark.unit
+def test_release_closes_decoder_once() -> None:
+    decoder = _FakeDecoder()
+    close_calls = []
+    decoder.close = lambda: close_calls.append(1)
+    source = PhoneMpegCaptureSource(decoder=decoder, start_listening=False)
+    source.release()
+    source.release()
+    assert close_calls == [1]
+
+
+@pytest.mark.unit
 def test_decoder_injection_returns_bgr_uint8_frame() -> None:
     sender, receiver = _socket_pair()
     decoder = _FakeDecoder()

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -67,3 +69,52 @@ def test_prompt_engine_ready_verifies_existing_engine_deserializes() -> None:
 
     assert 'call :verify_engine_compatible "%~2"' in prompt_engine_ready
     assert "TRTEngine" in content
+
+
+def test_scrcpy_preview_has_direct_and_menu_entry_points() -> None:
+    content = Path("launch.bat").read_text(encoding="utf-8")
+    direct = 'if /i "%~1"=="scrcpy" goto :scrcpy_direct'
+    assert direct in content
+    assert content.index(direct) < content.index('set "PROJECT_PYTHON=')
+    assert 'if "%MC%"=="9" goto :scrcpy_menu' in content
+    for label, next_label in (("scrcpy_direct", "scrcpy_menu"), ("scrcpy_menu", "scrcpy_preview")):
+        assert "call :scrcpy_preview" in _label_block(content, label, next_label)
+
+
+def test_scrcpy_preview_only_opens_wireless_rear_camera() -> None:
+    content = Path("launch.bat").read_text(encoding="utf-8")
+    preview = _label_block(content, "scrcpy_preview", "exit_clean")
+    for option in (
+        "--select-tcpip",
+        "--video-source=camera",
+        "--camera-facing=back",
+        "--camera-size=1280x720",
+        "--camera-fps=30",
+        "--video-codec=h264",
+        "--video-bit-rate=4M",
+        "--video-buffer=0",
+        "--no-audio",
+        "--no-control",
+    ):
+        assert option in preview
+    assert ".codex_tools" in preview and "adb.exe" in preview
+    assert "src.main" not in preview and "--record" not in preview
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows launcher")
+def test_direct_preview_reports_missing_scrcpy_without_tracker_dependencies(tmp_path: Path) -> None:
+    checkout = tmp_path / "preview only"
+    checkout.mkdir()
+    (checkout / "launch.bat").write_bytes(Path("launch.bat").read_bytes())
+    system32 = Path(os.environ["SystemRoot"]) / "System32"
+    result = subprocess.run(
+        [str(system32 / "cmd.exe"), "/d", "/c", "launch.bat", "scrcpy"],
+        cwd=checkout,
+        env={**os.environ, "PATH": str(system32)},
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    assert result.returncode == 1
+    assert "scrcpy was not found" in result.stdout

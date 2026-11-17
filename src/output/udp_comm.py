@@ -59,6 +59,8 @@ class UDPComm:
         self._connected = False
         self._reachability_probe = reachability_probe or _default_reachability_probe
         self._monitor_stop = threading.Event()
+        self._send_lock = threading.Lock()
+        self._closed = False
         self._monitor_thread: threading.Thread | None = None
         if start_monitor:
             self._monitor_thread = threading.Thread(
@@ -73,6 +75,11 @@ class UDPComm:
         return self._connected
 
     @property
+    def can_send(self) -> bool:
+        # ICMP may be blocked while UDP still reaches the receiver.
+        return not self._closed
+
+    @property
     def packets_sent(self) -> int:
         return self._packets_sent
 
@@ -81,12 +88,15 @@ class UDPComm:
         return self._packets_failed
 
     def send(self, packet: bytes) -> None:
-        try:
-            for _ in range(self._redundancy):
-                self._socket.sendto(packet, self._address)
-            self._packets_sent += 1
-        except OSError:
-            self._packets_failed += 1
+        with self._send_lock:
+            if self._closed:
+                return
+            try:
+                for _ in range(self._redundancy):
+                    self._socket.sendto(packet, self._address)
+                self._packets_sent += 1
+            except OSError:
+                self._packets_failed += 1
 
     def reconnect(self) -> bool:
         return self._connected
@@ -101,14 +111,22 @@ class UDPComm:
 
     def close(self) -> None:
         self._monitor_stop.set()
+        with self._send_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._connected = False
+            self._socket.close()
         if self._monitor_thread is not None:
             self._monitor_thread.join(timeout=self._PROBE_INTERVAL_S + 0.5)
-        self._socket.close()
 
     def _monitor_reachability(self) -> None:
-        self._connected = self._probe_reachability()
-        while not self._monitor_stop.wait(self._PROBE_INTERVAL_S):
-            self._connected = self._probe_reachability()
+        while not self._monitor_stop.is_set():
+            connected = self._probe_reachability()
+            if self._monitor_stop.is_set():
+                break
+            self._connected = connected
+            self._monitor_stop.wait(self._PROBE_INTERVAL_S)
 
     def _probe_reachability(self) -> bool:
         try:

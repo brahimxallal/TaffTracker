@@ -10,13 +10,18 @@ TargetKind = Literal["human", "dog"]
 CommChannel = Literal["serial", "udp", "auto"]
 Precision = Literal["fp16", "int8"]
 Backend = Literal["auto", "msmf", "dshow", "ffmpeg"]
-SourceBackend = Literal["opencv", "phone_yuv", "phone_mpeg", "phone_h264", "droidcam"]
+SourceBackend = Literal["opencv", "phone_yuv", "phone_mpeg", "phone_h264", "droidcam", "scrcpy"]
 PhoneStreamFormat = Literal["yuv", "mpeg"]
 PhonePixelFormat = Literal["i420", "nv12", "nv21"]
 PhoneCaptureMode = Literal["auto", "normal", "yuv", "high_speed"]
 PhoneVideoCodec = Literal["mpeg4", "h264"]
 PhoneDecodeBackend = Literal["pyav"]
 DroidCamVideoFormat = Literal["avc", "jpg", "mjpg", "hevc"]
+ScrcpyVideoCodec = Literal["h264", "h265", "av1", "vp8", "vp9"]
+ScrcpyCameraFacing = Literal["back", "front", "external"]
+ScrcpyConnectionMode = Literal["auto", "tcpip", "usb"]
+ScrcpyVideoSource = Literal["camera", "display"]
+ScrcpyTunnelMode = Literal["auto", "reverse", "forward"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
 
@@ -36,7 +41,7 @@ class CameraConfig:
     source_backend: SourceBackend = "opencv"
     buffer_size: int = 1
     orientation: Orientation = Orientation.LANDSCAPE_NATIVE
-    fov: float | None = None
+    fov: float | None = None  # Horizontal FOV before host crop/resize/padding
     capture_width: int = 1920  # Native camera resolution to request
     capture_height: int = 1080  # (letterbox rescales to width x height)
 
@@ -56,6 +61,7 @@ class LaserBoresightConfig:
 
     pan_offset_deg: float = 0.0
     tilt_offset_deg: float = 0.0
+    source: Literal["auto", "inline"] = "auto"
 
 
 @dataclass(frozen=True)
@@ -132,9 +138,15 @@ class SmoothingConfig:
 @dataclass(frozen=True)
 class InferenceScheduleConfig:
     detector_skip_enabled: bool = True
-    detector_locked_stride: int = 3
+    detector_locked_stride: int = 1
     detector_min_skip_confidence: float = 0.60
     detector_max_prediction_age_ms: float = 120.0
+    # Uncalibrated covariance heuristic, not a probability of target containment.
+    prediction_sigma_multiplier: float = 3.0
+    prediction_max_uncertainty_deg: float = 1.0
+    motion_roi_max_size_px: int = 160
+    motion_min_points: int = 6
+    motion_max_residual_px: float = 6.0
 
 
 @dataclass(frozen=True)
@@ -231,7 +243,11 @@ class GimbalConfig:
     kp_far: float | None = None  # kp when error > gain_schedule_threshold_deg (None → kp)
     kp_near: float | None = None  # kp when error <= gain_schedule_threshold_deg (None → kp)
     gain_schedule_threshold_deg: float = 3.0  # Boundary between far/near kp
-    predictive_lead_s: float = 0.0  # Velocity-based lead time (0 = disabled)
+    predictive_lead_s: float = 0.0  # Fixed lead; residual actuator delay in measured_host mode
+    predictive_lead_mode: Literal["fixed", "measured_host"] = "fixed"
+    predictive_lead_max_s: float = 0.1  # Total horizon cap in measured_host mode
+    predictive_lead_max_measurement_age_ms: float = 120.0
+    predictive_lead_max_std_px: float = 30.0  # Current Kalman position std in frame pixels
 
     @property
     def effective_kp_far(self) -> float:
@@ -405,6 +421,46 @@ class DroidCamConfig:
 
 
 @dataclass(frozen=True)
+class ScrcpyConfig:
+    """scrcpy 5.x camera/display stream integration over USB or wireless ADB."""
+
+    scrcpy_dir: str = ""  # explicit bundle, PATH discovery, then legacy local fallback
+    adb_path: str | None = None
+    server_path: str | None = None
+    server_version: str = "5.0.1"
+    adb_serial: str | None = None
+    connection_mode: ScrcpyConnectionMode = "auto"
+    tcpip_target: str | None = None
+    video_source: ScrcpyVideoSource = "camera"
+    camera_id: str | None = "0"
+    camera_facing: ScrcpyCameraFacing = "back"
+    camera_size: str | None = "1280x720"
+    camera_ar: str | None = None
+    camera_fps: int = 30
+    camera_high_speed: bool = False
+    max_fps: float | None = None
+    camera_torch: bool = False
+    camera_zoom: float | None = None
+    capture_orientation: str | None = None
+    angle: float | None = None
+    video_codec: ScrcpyVideoCodec = "h264"
+    video_bit_rate: int = 16_000_000
+    video_encoder: str | None = None
+    video_codec_options: str | None = "i-frame-interval=1"
+    low_light_boost: bool = False
+    low_light_target_mean: float = 130.0
+    low_light_max_gain: float = 18.0
+    low_light_gamma: float = 0.65
+    stay_awake: bool = False
+    power_on: bool = True
+    cleanup: bool = True
+    tunnel_mode: ScrcpyTunnelMode = "auto"
+    port: int = 0
+    connect_timeout_s: float = 15.0
+    read_timeout_s: float = 0.05
+
+
+@dataclass(frozen=True)
 class SearchConfig:
     """Intelligent target-lost sweep used by the output controller."""
 
@@ -457,6 +513,7 @@ class PipelineConfig:
     phone_camera: PhoneCameraConfig = field(default_factory=PhoneCameraConfig)
     phone_imu: PhoneImuConfig = field(default_factory=PhoneImuConfig)
     droidcam: DroidCamConfig = field(default_factory=DroidCamConfig)
+    scrcpy: ScrcpyConfig = field(default_factory=ScrcpyConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
 
 

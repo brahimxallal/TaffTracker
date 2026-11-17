@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "TaffCam"
 include(":app")
+include(":protocol-tests")

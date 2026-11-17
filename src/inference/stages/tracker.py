@@ -84,6 +84,17 @@ class TrackerStage:
     def request_cycle(self) -> None:
         self._cycle_requested = True
 
+    def reset_frame_geometry(self) -> None:
+        """Discard state expressed in pixels of the previous frame transform."""
+        self.tracker.reset()
+        self.kalman.reset()
+        self.stabilizer.reset()
+        self.reid_buffer.clear()
+        self._track_state_cache.clear()
+        self.request_relock()
+        self._cycle_requested = False
+        self._proximity_transfer = False
+
     def request_relock(self) -> None:
         self._last_locked_velocity = None
         self._last_locked_timestamp_ns = None
@@ -203,17 +214,14 @@ class TrackerStage:
                         return track, False
                     if track.lost_frames <= self._max_lost_frames:
                         reference_center = self._last_locked_reference_center(timestamp_ns)
-                        best_prox, best_dist = self._nearest_visible_track(
-                            tracks, reference_center
-                        )
+                        best_prox, best_dist = self._nearest_visible_track(tracks, reference_center)
                         if best_prox is not None:
                             old_id = self._locked_track_id
                             self._locked_track_id = best_prox.track_id
                             self._locked_missing_frames = 0
                             self._proximity_transfer = True
                             LOGGER.info(
-                                "Stale-lock proximity transfer: %d -> %d "
-                                "(lost=%d dist=%.1fpx)",
+                                "Stale-lock proximity transfer: %d -> %d (lost=%d dist=%.1fpx)",
                                 old_id,
                                 best_prox.track_id,
                                 track.lost_frames,

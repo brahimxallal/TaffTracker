@@ -19,7 +19,11 @@ void app_main(void)
              PIN_SERVO_PAN, PIN_SERVO_TILT, TAFFF_CONTROL_HZ);
     ESP_LOGI(TAG, "╚══════════════════════════════════════╝");
 
-    /* 0a. Laser GPIO init (default ON, protocol bit 6 controls at runtime) */
+    /* Preload safe output latches before enabling the GPIO output drivers. */
+    gpio_set_level(PIN_LASER, 0);
+    gpio_set_level(PIN_LAMP, 1);
+    gpio_set_level(PIN_RELAY, 1);
+    /* 0a. Laser GPIO init (OFF until a fresh host command enables it) */
     gpio_config_t laser_cfg = {
         .pin_bit_mask = (1ULL << PIN_LASER) | (1ULL << PIN_LAMP),
         .mode         = GPIO_MODE_OUTPUT,
@@ -28,9 +32,9 @@ void app_main(void)
         .intr_type    = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&laser_cfg));
-    gpio_set_level(PIN_LASER, 1);
+    gpio_set_level(PIN_LASER, 0);
     gpio_set_level(PIN_LAMP, 1);  /* lamp OFF (active-low relay) */
-    ESP_LOGI(TAG, "Laser ON (GPIO%d), Lamp OFF (GPIO%d)", PIN_LASER, PIN_LAMP);
+    ESP_LOGI(TAG, "Laser OFF (GPIO%d), Lamp OFF (GPIO%d)", PIN_LASER, PIN_LAMP);
 
     /* 0b. Relay GPIO init (default OFF, protocol bit 7 controls at runtime) */
     gpio_config_t relay_cfg = {

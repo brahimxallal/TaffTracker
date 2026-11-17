@@ -9,6 +9,7 @@ from traceback import format_exc
 import cv2
 import numpy as np
 
+from src.calibration.camera_model import FrameGeometry
 from src.capture.droidcam import (
     DroidCamDirectCaptureSource,
     DroidCamRuntimeConfig,
@@ -16,7 +17,8 @@ from src.capture.droidcam import (
 )
 from src.capture.phone_mpeg import PhoneMpegCaptureSource, PhoneMpegRuntimeConfig
 from src.capture.phone_yuv import PhoneCameraRuntimeConfig, PhoneYuvCaptureSource
-from src.config import CameraConfig, DroidCamConfig, PhoneCameraConfig
+from src.capture.scrcpy import ScrcpyCaptureSource, ScrcpyRuntimeConfig
+from src.config import CameraConfig, DroidCamConfig, PhoneCameraConfig, ScrcpyConfig
 from src.shared.logging_config import configure_process_logging
 from src.shared.ring_buffer import RingBufferLayout, SharedRingBuffer
 from src.shared.types import ProcessErrorReport
@@ -47,6 +49,8 @@ class CaptureProcess(mp.Process):
         gpu_preprocess: bool = False,
         phone_camera_config: PhoneCameraConfig | None = None,
         droidcam_config: DroidCamConfig | None = None,
+        scrcpy_config: ScrcpyConfig | None = None,
+        capture_factory=None,
     ) -> None:
         super().__init__(name="CaptureProcess")
         self._layout = layout
@@ -59,6 +63,8 @@ class CaptureProcess(mp.Process):
         self._gpu_preprocess = gpu_preprocess
         self._phone_camera_config = phone_camera_config or PhoneCameraConfig()
         self._droidcam_config = droidcam_config or DroidCamConfig()
+        self._scrcpy_config = scrcpy_config or ScrcpyConfig()
+        self._capture_factory = capture_factory
         self._frame_count = 0
         self._last_log_time = time.perf_counter()
         self._phone_app_start_pending = True
@@ -85,10 +91,9 @@ class CaptureProcess(mp.Process):
                 "phone_yuv",
                 *_ENCODED_PHONE_BACKENDS,
                 "droidcam",
+                "scrcpy",
             )
-            source_is_file = (
-                not phone_source and isinstance(source, str) and Path(source).exists()
-            )
+            source_is_file = not phone_source and isinstance(source, str) and Path(source).exists()
             source_is_stream = isinstance(source, str) and not source_is_file
             live_source = phone_source or isinstance(source, int) or source_is_stream
             playback_interval_s = self._resolve_playback_interval(capture, source_is_file)
@@ -106,8 +111,9 @@ class CaptureProcess(mp.Process):
             lb_needs_resize = False
             portrait_crop_x = 0
             portrait_crop_w = 0
+            frame_geometry: FrameGeometry | None = None
             last_frame_shape: tuple[int, int] | None = None
-            frames_since_size_check = 0
+            last_backend_geometry: FrameGeometry | None = None
             consecutive_read_failures = 0
             first_read_failure_ns: int | None = None
             capture_has_delivered_frame = False
@@ -119,7 +125,6 @@ class CaptureProcess(mp.Process):
                         lb_ready = False
                         portrait_crop_w = 0
                         last_frame_shape = None
-                        frames_since_size_check = 0
                         consecutive_read_failures = 0
                         first_read_failure_ns = None
                         capture_has_delivered_frame = False
@@ -137,17 +142,19 @@ class CaptureProcess(mp.Process):
                     next_frame_deadline_ns += int(playback_interval_s * 1_000_000_000.0)
 
                 success, frame = capture.read()
+                # Host read completion includes subsequent letterbox/copy time in age.
+                # Source clocks remain separate and must never be subtracted from this.
+                read_complete_ns = time.perf_counter_ns()
+                source_timestamp_ns, source_clock_domain = getattr(
+                    capture, "frame_timing", (None, "unknown")
+                )
                 if not success or frame is None:
                     if live_source:
                         consecutive_read_failures += 1
                         if first_read_failure_ns is None:
                             first_read_failure_ns = time.perf_counter_ns()
-                        stall_ms = (
-                            time.perf_counter_ns() - first_read_failure_ns
-                        ) / 1_000_000.0
-                        phone_latest_frame_wait = (
-                            self._camera_config.source_backend == "phone_yuv"
-                        )
+                        stall_ms = (time.perf_counter_ns() - first_read_failure_ns) / 1_000_000.0
+                        phone_latest_frame_wait = self._camera_config.source_backend == "phone_yuv"
                         phone_yuv_stall_limit_ms = (
                             _PHONE_YUV_REOPEN_STALL_MS
                             if capture_has_delivered_frame
@@ -204,44 +211,48 @@ class CaptureProcess(mp.Process):
                     first_read_failure_ns = None
                 capture_has_delivered_frame = True
 
-                # Resolution watcher: if the DroidCam user changes resolution
-                # mid-session the shape changes, so we force a letterbox recompute.
-                frames_since_size_check += 1
-                if frames_since_size_check >= 60:
-                    frames_since_size_check = 0
-                    current_shape = frame.shape[:2]
-                    if last_frame_shape is not None and current_shape != last_frame_shape:
-                        LOGGER.info(
-                            "Capture resolution changed %s -> %s; recomputing letterbox",
-                            last_frame_shape,
-                            current_shape,
-                        )
-                        lb_ready = False
-                        portrait_crop_w = 0
-                    last_frame_shape = current_shape
+                # Recompute before processing the first frame of a new shape.
+                # Waiting for a periodic check can publish wrong coordinate metadata.
+                current_shape = frame.shape[:2]
+                backend_geometry = getattr(capture, "frame_geometry", None)
+                if not isinstance(backend_geometry, FrameGeometry):
+                    backend_geometry = None
+                if backend_geometry is not None and backend_geometry.output_size != (
+                    current_shape[1],
+                    current_shape[0],
+                ):
+                    raise ValueError("capture backend geometry does not match returned frame")
+                if lb_ready and (
+                    current_shape != last_frame_shape or backend_geometry != last_backend_geometry
+                ):
+                    LOGGER.info(
+                        "Capture resolution changed %s -> %s", last_frame_shape, current_shape
+                    )
+                    lb_ready = False
 
                 # Letterbox: scale to fit + pad (preserves aspect ratio)
                 if not lb_ready:
                     h_orig, w_orig = frame.shape[:2]
                     last_frame_shape = (h_orig, w_orig)
-
-                    if self._camera_config.portrait_mode and w_orig > h_orig:
-                        # Extract the inner vertical slice from the landscape padding
-                        actual_aspect = w_orig / h_orig
-                        active_w = int(h_orig * (1.0 / actual_aspect))
-                        portrait_crop_x = (w_orig - active_w) // 2
-                        portrait_crop_w = active_w
-                        w_orig = active_w
-                    else:
-                        portrait_crop_x = 0
-                        portrait_crop_w = 0
-
-                    scale = min(target_w / w_orig, target_h / h_orig)
-                    lb_new_w = int(round(w_orig * scale))
-                    lb_new_h = int(round(h_orig * scale))
-                    lb_pad_left = (target_w - lb_new_w) // 2
-                    lb_pad_top = (target_h - lb_new_h) // 2
+                    last_backend_geometry = backend_geometry
+                    frame_geometry = FrameGeometry.letterbox(
+                        backend_geometry.source_size if backend_geometry else (w_orig, h_orig),
+                        (target_w, target_h),
+                        rotation_quarter_turns=(
+                            backend_geometry.rotation_quarter_turns if backend_geometry else 0
+                        ),
+                        reflected=backend_geometry.reflected if backend_geometry else False,
+                        portrait_mode=self._camera_config.portrait_mode,
+                    )
+                    portrait_crop_x = frame_geometry.crop_rect[0]
+                    active_w = frame_geometry.crop_rect[2]
+                    portrait_crop_w = active_w if active_w != w_orig else 0
+                    w_orig = active_w
+                    lb_new_w, lb_new_h = frame_geometry.scaled_size
+                    lb_pad_left, lb_pad_top = frame_geometry.padding
+                    scale = frame_geometry.scale_xy[0]
                     lb_needs_resize = lb_new_w != w_orig or lb_new_h != h_orig
+                    resized_frame.fill(114)
                     lb_ready = True
                     LOGGER.info(
                         "Letterbox: %dx%d -> %dx%d in %dx%d (pad_top=%d pad_left=%d scale=%.3f)",
@@ -281,7 +292,15 @@ class CaptureProcess(mp.Process):
                     ] = frame
                 else:
                     np.copyto(resized_frame, frame)
-                ring_buffer.write(resized_frame, time.perf_counter_ns())
+                frame_id = ring_buffer.write(
+                    resized_frame,
+                    read_complete_ns,
+                    geometry=frame_geometry,
+                    source_timestamp_ns=source_timestamp_ns,
+                    source_clock_domain=source_clock_domain,
+                )
+                if frame_id is None:
+                    continue
 
                 # Performance monitoring
                 self._frame_count += 1
@@ -289,7 +308,12 @@ class CaptureProcess(mp.Process):
                     current_time = time.perf_counter()
                     elapsed = current_time - self._last_log_time
                     fps = self._frame_count / elapsed if elapsed > 0 else 0
-                    LOGGER.info("Capture FPS: %.1f (frames: %d)", fps, self._frame_count)
+                    LOGGER.info(
+                        "Capture FPS: %.1f (frames: %d, dropped inputs: %d)",
+                        fps,
+                        self._frame_count,
+                        ring_buffer.dropped_input_count,
+                    )
                     self._frame_count = 0
                     self._last_log_time = current_time
         except BaseException as exc:
@@ -303,8 +327,30 @@ class CaptureProcess(mp.Process):
             ring_buffer.close()
 
     def _open_capture(self):
+        if self._capture_factory is not None:
+            return self._capture_factory(self._camera_config, self._shutdown_event)
         if self._camera_config.source_backend in ("opencv", "droidcam"):
             apply_droidcam_startup_controls(self._droidcam_config)
+
+        if self._camera_config.source_backend == "scrcpy":
+            if self._scrcpy_config.angle not in (None, 0.0):
+                raise ValueError(
+                    "scrcpy.angle must be 0 or unset for calibrated aiming; "
+                    "arbitrary-angle geometry is unsupported"
+                )
+            capture = ScrcpyCaptureSource(ScrcpyRuntimeConfig.from_config(self._scrcpy_config))
+            if not capture.isOpened():
+                detail = f": {capture.last_error}" if capture.last_error else ""
+                capture.release()
+                raise RuntimeError(f"Failed to open scrcpy source{detail}")
+            LOGGER.info(
+                "Opened scrcpy source mode=%s codec=%s size=%s fps=%s",
+                self._scrcpy_config.connection_mode,
+                self._scrcpy_config.video_codec,
+                self._scrcpy_config.camera_size,
+                self._scrcpy_config.max_fps or self._scrcpy_config.camera_fps,
+            )
+            return capture
 
         if self._camera_config.source_backend == "droidcam":
             capture = DroidCamDirectCaptureSource(
@@ -450,7 +496,9 @@ class CaptureProcess(mp.Process):
         phone = self._phone_camera_config
         return bool(phone.start_app_on_open and phone.adb_reverse_enabled)
 
-    def _build_phone_runtime_config(self, *, start_phone_app: bool = False) -> PhoneCameraRuntimeConfig:
+    def _build_phone_runtime_config(
+        self, *, start_phone_app: bool = False
+    ) -> PhoneCameraRuntimeConfig:
         phone = self._phone_camera_config
         return PhoneCameraRuntimeConfig(
             frame_host=phone.bind_host,

@@ -7,6 +7,7 @@ import logging
 import select
 import socket
 import subprocess
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ LOGGER = logging.getLogger(__name__)
 
 _BACKEND_NAME = "TAFF_PHONE_MPEG"
 _STATS_LOG_INTERVAL_FRAMES = 120
+_MAX_NONBLOCKING_DRAIN_READS_PER_FRAME = 3
 
 
 def _validate_bind_host(host: str, *, allow_remote_clients: bool) -> None:
@@ -98,11 +100,9 @@ class EncodedVideoDecoder(Protocol):
         self,
         header: EncodedAccessUnitHeader,
         payload: bytes,
-    ) -> np.ndarray | list[np.ndarray] | tuple[np.ndarray, ...] | None:
-        ...
+    ) -> np.ndarray | list[np.ndarray] | tuple[np.ndarray, ...] | None: ...
 
-    def close(self) -> None:
-        ...
+    def close(self) -> None: ...
 
 
 class PyAvVideoDecoder:
@@ -155,6 +155,7 @@ class PhoneMpegCaptureSource:
         self._config = config or PhoneMpegRuntimeConfig()
         self._expected_codec_id = codec_name_to_id(self._config.codec)
         self._decoder = decoder or PyAvVideoDecoder(self._config.codec)
+        self._lifecycle_lock = threading.Lock()
         self._frame_listener: socket.socket | None = None
         self._control_listener: socket.socket | None = None
         self._frame_sock: socket.socket | None = None
@@ -166,6 +167,7 @@ class PhoneMpegCaptureSource:
         self._phone_app_started = False
         self._startup_controls_sent = False
         self._last_header: EncodedAccessUnitHeader | None = None
+        self._frame_timing: tuple[int | None, str] = (None, "android_media_presentation")
         self._last_frame_shape: tuple[int, int] | None = None
         self._stats_window_start_host_s: float | None = None
         self._stats_window_start_android_ns: int | None = None
@@ -192,6 +194,11 @@ class PhoneMpegCaptureSource:
     @property
     def last_header(self) -> EncodedAccessUnitHeader | None:
         return self._last_header
+
+    @property
+    def frame_timing(self) -> tuple[int | None, str]:
+        """MediaCodec presentation nanoseconds, with no host-clock conversion."""
+        return self._frame_timing
 
     def isOpened(self) -> bool:
         if self._released:
@@ -231,10 +238,15 @@ class PhoneMpegCaptureSource:
 
         if frame is None:
             return False, None
+        if self._last_header is not None:
+            self._frame_timing = (self._last_header.timestamp_ns, "android_media_presentation")
         return True, frame
 
     def release(self) -> None:
-        self._released = True
+        with self._lifecycle_lock:
+            if self._released:
+                return
+            self._released = True
         self._close_frame_socket()
         self._close_control_socket()
         self._close_socket_attr("_frame_listener")
@@ -244,18 +256,20 @@ class PhoneMpegCaptureSource:
             self._remove_adb_reverse()
 
     def _ensure_listening(self) -> None:
+        for attr, host, port in (
+            ("_frame_listener", self._config.frame_host, self._config.frame_port),
+            ("_control_listener", self._config.control_host, self._config.control_port),
+        ):
+            with self._lifecycle_lock:
+                if self._released:
+                    return
+                missing = getattr(self, attr) is None
+            if missing:
+                listener = self._open_listener(host, port)
+                if not self._adopt_socket(attr, listener):
+                    return
         if self._released:
             return
-        if self._frame_listener is None:
-            self._frame_listener = self._open_listener(
-                self._config.frame_host,
-                self._config.frame_port,
-            )
-        if self._control_listener is None:
-            self._control_listener = self._open_listener(
-                self._config.control_host,
-                self._config.control_port,
-            )
         if self._config.adb_reverse and not self._adb_reverse_started:
             self._start_adb_reverse()
         self._start_phone_app_once()
@@ -274,71 +288,83 @@ class PhoneMpegCaptureSource:
         return listener
 
     def _ensure_frame_socket(self) -> bool:
-        if self._frame_sock is not None:
+        with self._lifecycle_lock:
+            if self._released:
+                return False
+            connected = self._frame_sock is not None
+        if connected:
             self._accept_control_socket()
-            return True
+            return not self._released
 
         self._ensure_listening()
         self._accept_control_socket()
-        if self._frame_listener is None:
-            return False
-
+        with self._lifecycle_lock:
+            listener = self._frame_listener
+            if self._released or listener is None:
+                return False
         try:
-            sock, addr = self._frame_listener.accept()
-        except TimeoutError:
-            return False
-        except BlockingIOError:
+            sock, addr = listener.accept()
+        except OSError:
             return False
 
         sock.settimeout(self._config.read_timeout_s)
-        self._frame_sock = sock
+        if not self._adopt_socket("_frame_sock", sock):
+            return False
         self._recv_buffer.clear()
         LOGGER.info("Phone MPEG frame stream connected from %s", addr)
         self._accept_control_socket()
         self._send_startup_controls()
-        return True
+        return not self._released
 
     def _accept_control_socket(self) -> None:
-        if self._control_sock is not None or self._control_listener is None:
+        with self._lifecycle_lock:
+            if self._released:
+                return
+            connected = self._control_sock is not None
+            listener = self._control_listener
+        if connected or listener is None:
             self._send_startup_controls()
             return
-
-        readable, _, _ = select.select([self._control_listener], [], [], 0.0)
-        if not readable:
-            return
-
         try:
-            sock, addr = self._control_listener.accept()
-        except TimeoutError:
-            return
-        except BlockingIOError:
+            readable, _, _ = select.select([listener], [], [], 0.0)
+            if not readable:
+                return
+            sock, addr = listener.accept()
+        except (OSError, ValueError):
             return
 
         sock.settimeout(self._config.control_timeout_s)
-        self._control_sock = sock
+        if not self._adopt_socket("_control_sock", sock):
+            return
         self._startup_controls_sent = False
         LOGGER.info("Phone MPEG control stream connected from %s", addr)
         self._send_startup_controls()
 
     def _send_startup_controls(self) -> None:
-        if self._startup_controls_sent or self._control_sock is None:
-            return
+        with self._lifecycle_lock:
+            sock = self._control_sock
+            if self._released or self._startup_controls_sent or sock is None:
+                return
 
         payload = b"".join(
             (json.dumps(command, separators=(",", ":")) + "\n").encode("utf-8")
             for command in self._startup_commands()
         )
         if not payload:
-            self._startup_controls_sent = True
+            with self._lifecycle_lock:
+                if self._control_sock is sock and not self._released:
+                    self._startup_controls_sent = True
             return
 
         try:
-            self._control_sock.sendall(payload)
+            sock.sendall(payload)
         except OSError as exc:
             LOGGER.warning("Failed to send phone MPEG startup controls: %s", exc)
             self._close_control_socket()
             return
-        self._startup_controls_sent = True
+        with self._lifecycle_lock:
+            if self._control_sock is sock and not self._released:
+                self._startup_controls_sent = True
 
     def _mode_controls(self) -> dict[str, Any]:
         controls = dict(self._config.startup_controls)
@@ -429,7 +455,11 @@ class PhoneMpegCaptureSource:
             if not self._recv_into_buffer(timeout_s=remaining):
                 return None
 
-        while self._recv_into_buffer(timeout_s=0.0):
+        drain_reads = 0
+        while drain_reads < _MAX_NONBLOCKING_DRAIN_READS_PER_FRAME and self._recv_into_buffer(
+            timeout_s=0.0
+        ):
+            drain_reads += 1
             newer = self._decode_available_access_units()
             if newer is not None:
                 latest_frame = newer
@@ -579,19 +609,21 @@ class PhoneMpegCaptureSource:
         self._stats_frames = 1
 
     def _recv_into_buffer(self, *, timeout_s: float) -> bool:
-        if self._frame_sock is None:
-            return False
+        with self._lifecycle_lock:
+            sock = self._frame_sock
+            if self._released or sock is None:
+                return False
 
         if timeout_s <= 0.0:
-            readable, _, _ = select.select([self._frame_sock], [], [], 0.0)
+            readable, _, _ = select.select([sock], [], [], 0.0)
             if not readable:
                 return False
-            self._frame_sock.settimeout(0.0)
+            sock.settimeout(0.0)
         else:
-            self._frame_sock.settimeout(timeout_s)
+            sock.settimeout(timeout_s)
 
         try:
-            data = self._frame_sock.recv(self._config.recv_chunk_bytes)
+            data = sock.recv(self._config.recv_chunk_bytes)
         except (TimeoutError, BlockingIOError):
             return False
 
@@ -615,9 +647,6 @@ class PhoneMpegCaptureSource:
             raise ValueError(f"phone MPEG packet too large: {packet_len}")
 
         total_len = LENGTH_PREFIX_SIZE + packet_len
-        if len(self._recv_buffer) < total_len:
-            return None
-
         header_start = LENGTH_PREFIX_SIZE
         header = parse_access_unit_header(
             bytes(self._recv_buffer[header_start : header_start + HEADER_SIZE])
@@ -631,6 +660,8 @@ class PhoneMpegCaptureSource:
             )
         if payload_len > self._config.max_payload_bytes:
             raise ValueError(f"phone MPEG payload too large: {payload_len}")
+        if len(self._recv_buffer) < total_len:
+            return None
 
         payload_start = LENGTH_PREFIX_SIZE + header.header_size
         payload_end = total_len
@@ -704,11 +735,24 @@ class PhoneMpegCaptureSource:
         self._startup_controls_sent = False
         self._close_socket_attr("_control_sock")
 
+    def _adopt_socket(self, attr: str, sock: socket.socket) -> bool:
+        with self._lifecycle_lock:
+            adopted = not self._released and getattr(self, attr) is None
+            if adopted:
+                setattr(self, attr, sock)
+        if not adopted:
+            self._shutdown_socket(sock)
+        return adopted
+
     def _close_socket_attr(self, attr: str) -> None:
-        sock = getattr(self, attr)
-        if sock is None:
-            return
-        setattr(self, attr, None)
+        with self._lifecycle_lock:
+            sock = getattr(self, attr)
+            setattr(self, attr, None)
+        if sock is not None:
+            self._shutdown_socket(sock)
+
+    @staticmethod
+    def _shutdown_socket(sock: socket.socket) -> None:
         try:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:

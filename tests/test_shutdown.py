@@ -228,8 +228,27 @@ def test_stop_processes_skips_never_started_processes() -> None:
     assert not_started.terminate_calls == 0
 
 
+def test_stop_processes_kills_only_owned_child_that_ignores_terminate() -> None:
+    class StubbornProcess(_FakeProcess):
+        kill_calls = 0
+
+        def terminate(self):
+            self.terminate_calls += 1
+
+        def kill(self):
+            self.kill_calls += 1
+            self._alive_states = [False]
+
+    process = StubbornProcess("Stubborn", [True], exitcode=None)
+    assert _stop_processes([process], join_timeout=0, terminate_timeout=0) == ["Stubborn"]
+    assert process.terminate_calls == process.kill_calls == 1
+    assert not process.is_alive()
+
+
 @pytest.mark.unit
-def test_cleanup_runtime_resources_removes_pid_lock_even_on_cleanup_failure(tmp_path: Path) -> None:
+def test_cleanup_runtime_resources_preserves_unowned_pid_path_on_cleanup_failure(
+    tmp_path: Path,
+) -> None:
     pid_lock = tmp_path / ".tracker.pid"
     pid_lock.write_text("1234", encoding="utf-8")
     ring_buffer = _DummyRingBuffer(should_fail=True)
@@ -237,4 +256,4 @@ def test_cleanup_runtime_resources_removes_pid_lock_even_on_cleanup_failure(tmp_
     _cleanup_runtime_resources(ring_buffer, pid_lock)
 
     assert ring_buffer.cleanup_calls == 1
-    assert not pid_lock.exists()
+    assert pid_lock.exists()

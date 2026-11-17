@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from src.calibration.camera_model import CameraModel
+from src.calibration.camera_model import CameraModel, FrameGeometry
 from src.config import CameraConfig, Mode, ModelConfig, RuntimePaths, TargetKind
 from src.shared.pose_schema import PoseSchema, get_pose_schema
 
@@ -27,6 +27,8 @@ def load_camera_model(
     camera_config: CameraConfig,
     runtime_paths: RuntimePaths,
     logger: logging.Logger,
+    *,
+    geometry: FrameGeometry | None = None,
 ) -> CameraModel:
     """Resolve the camera model from configured FOV (or identity in video mode).
 
@@ -40,16 +42,23 @@ def load_camera_model(
     the camera HFOV once and set ``camera.fov`` in ``config.yaml``.
     """
     del runtime_paths  # no longer needed; kept in signature for callers
+    width, height = (
+        geometry.source_size
+        if geometry is not None
+        else (camera_config.width, camera_config.height)
+    )
     if camera_config.fov is not None:
         logger.info("Using configured FOV %.1f deg", camera_config.fov)
-        return CameraModel.from_fov(camera_config.fov, camera_config.width, camera_config.height)
+        model = CameraModel.from_fov(camera_config.fov, width, height)
+        return model.with_geometry(geometry) if geometry is not None else model
     if mode == "camera":
         raise ValueError(
             "camera.fov must be set in config.yaml for camera mode "
             "(intrinsic checkerboard calibration is no longer supported)"
         )
     logger.warning("No FOV configured, falling back to identity camera model")
-    return CameraModel.identity(camera_config.width, camera_config.height)
+    model = CameraModel.identity(width, height)
+    return model.with_geometry(geometry) if geometry is not None else model
 
 
 def load_pose_schema(

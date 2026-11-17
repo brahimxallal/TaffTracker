@@ -14,6 +14,7 @@ from src.config import (
     adapt_tracking_for_fps,
     default_tracking_config,
 )
+from src.config_loader import validate_config
 from src.shared.telemetry import RuntimeTelemetry
 
 PanelId = Literal[
@@ -248,7 +249,7 @@ def apply_launch_settings(
             default_tracking_config(settings.target),
             settings.camera_fps,
         )
-    return replace(
+    updated = replace(
         config,
         mode=settings.mode,
         target=settings.target,
@@ -262,6 +263,8 @@ def apply_launch_settings(
         ),
         tracking=tracking,
     )
+    validate_config(updated)
+    return updated
 
 
 def validate_launch_settings(settings: LaunchSettings) -> tuple[str, ...]:
@@ -270,12 +273,12 @@ def validate_launch_settings(settings: LaunchSettings) -> tuple[str, ...]:
         errors.append("source is required")
     if settings.mode == "camera" and settings.camera_fov is None:
         errors.append("camera mode requires FOV > 0 deg")
-    if settings.camera_width < 160 or settings.camera_height < 160:
-        errors.append("camera width/height must be at least 160 px")
-    if settings.camera_fps <= 0:
-        errors.append("camera FPS must be greater than 0")
     if settings.model_image_size <= 0 or settings.model_image_size % 32 != 0:
         errors.append("model image size must be a positive multiple of 32")
+    try:
+        apply_launch_settings(PipelineConfig("video", "human", "0"), settings)
+    except ValueError as exc:
+        errors.append(str(exc))
     return tuple(errors)
 
 
@@ -302,7 +305,7 @@ def apply_tuning_settings(
     config: PipelineConfig,
     settings: TuningSettings,
 ) -> PipelineConfig:
-    return replace(
+    updated = replace(
         config,
         tracking=replace(
             config.tracking,
@@ -328,6 +331,8 @@ def apply_tuning_settings(
             tilt_offset_deg=settings.boresight_tilt_offset_deg,
         ),
     )
+    validate_config(updated)
+    return updated
 
 
 def suggest_source_for_mode(mode: Mode, current_source: str) -> str:

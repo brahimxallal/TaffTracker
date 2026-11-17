@@ -36,6 +36,7 @@ FLAG_RELAY_ON = 1 << 7
 
 # Quality byte flags (MSB used for manual mode signalling to firmware)
 QUALITY_FLAG_MANUAL = 1 << 7  # Bit 7 of quality byte: bypass firmware EMA/deadzone
+QUALITY_VALUE_MASK = QUALITY_FLAG_MANUAL - 1  # Bits 0..6: normalized quality (0-127)
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,7 @@ class TrackingPacketV2:
     tilt_vel: int  # centidegrees/sec
     confidence: int  # 0-255
     state: int  # state flags byte
-    quality: int  # 0-255
+    quality: int  # lower 7 bits: quality 0-127; bit 7: manual-mode flag
     latency: int  # PC pipeline latency in ms, 0-255
 
 

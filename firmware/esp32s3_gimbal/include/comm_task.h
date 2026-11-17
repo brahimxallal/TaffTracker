@@ -4,18 +4,8 @@
 #include <stddef.h>
 
 #include "config.h"
+#include "protocol.h"
 #include "esp_err.h"
-
-/**
- * Parse raw bytes for a valid v2 packet (0xBB header, checksum match).
- * Returns true and populates *out on success.
- */
-bool packet_parse(const uint8_t *data, size_t len, tracking_packet_v2_t *out);
-
-/**
- * Convert a parsed packet into a runtime tracking command.
- */
-void packet_to_command(const tracking_packet_v2_t *pkt, tracking_command_t *cmd);
 
 /**
  * Start the USB CDC receive task (pinned to Core 0).

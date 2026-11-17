@@ -2,6 +2,7 @@
 #include "config.h"
 #include "comm_task.h"
 #include "servo_driver.h"
+#include "safety_policy.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -27,9 +28,7 @@ static const char *TAG = "ctrl";
 static float s_current[2]  = {SERVO_CENTER_DEG, SERVO_CENTER_DEG};
 static float s_smoothed[2] = {SERVO_CENTER_DEG, SERVO_CENTER_DEG};
 static float s_prev_dp[2]  = {0.0f, 0.0f};
-static bool s_laser_on = true;
-static bool s_lamp_on = false;
-static int64_t s_lamp_last_target_us = 0;  /* last time we saw a target */
+static safety_policy_t s_safety = {.relay_armed = true};
 
 #if LEAD_COMP_ENABLED
 static float s_prev_vel[2] = {0.0f, 0.0f};
@@ -103,13 +102,6 @@ static void coast_decelerate(float dt_since)
 
 static void return_to_center(void)
 {
-    gpio_set_level(PIN_LASER, s_laser_on ? 1 : 0);
-    /* Lamp: debounced off — only extinguish after sustained no-target */
-    int64_t now_us = esp_timer_get_time();
-    if (s_lamp_on && (now_us - s_lamp_last_target_us) > LAMP_OFF_DELAY_US) {
-        s_lamp_on = false;
-        gpio_set_level(PIN_LAMP, 1);  /* active-low: HIGH = OFF */
-    }
     float step = HOME_SPEED_DPS * DT_CTRL;
 
     if (fabsf(s_current[0] - SERVO_CENTER_DEG) > step)
@@ -138,44 +130,25 @@ static void return_to_center(void)
 static void control_loop_cb(void *arg)
 {
     tracking_command_t cmd;
-    if (!comm_get_latest_command(&cmd)) {
-        return;  /* No command received yet */
-    }
-
-    /* Laser control via protocol bit 6 (default ON until first host command). */
-    s_laser_on = (cmd.state & FLAG_LASER_ON) != 0;
-    gpio_set_level(PIN_LASER, s_laser_on ? 1 : 0);
-    /* Lamp: debounced — ON immediately when target acquired, OFF after 3s delay */
-    {
-        bool target_now = (cmd.state & FLAG_TARGET_ACQUIRED) != 0;
-        int64_t now_lamp = esp_timer_get_time();
-        if (target_now) {
-            s_lamp_last_target_us = now_lamp;
-            if (!s_lamp_on) {
-                s_lamp_on = true;
-                gpio_set_level(PIN_LAMP, 0);  /* active-low: LOW = ON */
-            }
-        } else if (s_lamp_on && (now_lamp - s_lamp_last_target_us) > LAMP_OFF_DELAY_US) {
-            s_lamp_on = false;
-            gpio_set_level(PIN_LAMP, 1);  /* active-low: HIGH = OFF */
-        }
-    }
-    /* Relay control via protocol bit 7 */
-    gpio_set_level(PIN_RELAY, (cmd.state & FLAG_RELAY_ON) ? 0 : 1);  /* active-low */
-
+    bool valid = comm_get_latest_command(&cmd);
     int64_t now_us = esp_timer_get_time();
+    safety_outputs_t outputs = safety_policy_step(&s_safety, valid ? &cmd : NULL, now_us);
+    gpio_set_level(PIN_LASER, outputs.laser_on ? 1 : 0);
+    gpio_set_level(PIN_RELAY, outputs.relay_on ? 0 : 1);  /* active-low */
+    gpio_set_level(PIN_LAMP, outputs.lamp_on ? 0 : 1);    /* active-low */
+    if (outputs.motion == SAFETY_NO_COMMAND) return;
     float dt_since = (now_us - cmd.received_at_us) / 1e6f;
 
     /* ── Watchdog ── */
-    if (dt_since > WDT_HOME_S) {
+    if (outputs.motion == SAFETY_HOME) {
         return_to_center();
         return;
     }
-    if (dt_since > WDT_HOLD_S) {
+    if (outputs.motion == SAFETY_HOLD) {
         /* Hold position, do nothing */
         return;
     }
-    if (dt_since > WDT_COAST_S) {
+    if (outputs.motion == SAFETY_COAST) {
         coast_decelerate(dt_since);
         return;
     }

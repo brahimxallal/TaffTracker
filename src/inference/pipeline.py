@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
-from math import degrees
+from dataclasses import dataclass, replace
+from math import degrees, isfinite, sqrt
 from time import perf_counter_ns
 
 import numpy as np
 
+from src.calibration.camera_model import CameraModel
 from src.config import TrackingConfig
 from src.inference.postprocess import (
     compute_stabilized_centroid,
@@ -19,6 +20,12 @@ from src.shared.types import Detection, TrackingMessage
 from src.tracking.adaptive import AdaptiveController
 
 LOGGER = logging.getLogger("inference.pipeline")
+
+
+@dataclass(frozen=True, slots=True)
+class PredictionForecast:
+    position: tuple[float, float]
+    uncertainty_deg: float
 
 
 class TrackingPipeline:
@@ -52,6 +59,7 @@ class TrackingPipeline:
         self._measurement_gated_count = 0
         self._accepted_lock_track_id: int | None = None
         self._low_confidence_frames = 0
+        self._last_true_measurement_ns: int | None = None
 
     @property
     def measurement_update_count(self) -> int:
@@ -60,6 +68,51 @@ class TrackingPipeline:
     @property
     def measurement_gated_count(self) -> int:
         return self._measurement_gated_count
+
+    def forecast_for_detector(self, dt: float) -> PredictionForecast | None:
+        """Return a non-mutating next-frame angular covariance heuristic.
+
+        The inverse pinhole projection includes capture rotation/reflection and
+        scale. Since atan has slope at most one, a ray-space bound also bounds
+        angle change off-axis. The sigma multiplier is tuned, not calibrated to
+        a containment probability.
+        """
+        forecast = self.tracker_stage.kalman.forecast_position(dt)
+        if forecast is None:
+            return None
+        position, covariance = forecast
+        if not np.allclose(covariance, covariance.T, atol=1e-9):
+            return None
+        if float(np.linalg.eigvalsh(covariance)[0]) < 0.0:
+            return None
+        camera = self.centroid_stage.camera_model
+        projection = np.column_stack(
+            (
+                camera.pixel_velocity_to_angular(1.0, 0.0),
+                camera.pixel_velocity_to_angular(0.0, 1.0),
+            )
+        )
+        angular_variance = float(np.trace(projection @ covariance @ projection.T))
+        if not isfinite(angular_variance) or angular_variance < 0.0:
+            return None
+        bound = degrees(
+            self._tracking_config.inference_schedule.prediction_sigma_multiplier
+            * sqrt(angular_variance)
+        )
+        return PredictionForecast(position, bound) if isfinite(bound) else None
+
+    def update_camera_model(self, camera_model: CameraModel, *, reset_tracking: bool) -> None:
+        """Apply capture geometry before producing angles or predictions."""
+        self.centroid_stage.set_camera_model(camera_model)
+        if reset_tracking:
+            self.tracker_stage.reset_frame_geometry()
+            self.adaptive.reset()
+            empty_filter = {"x_prev": None, "dx_prev": None, "t_prev": None}
+            self._ema_pixel.restore(empty_filter)
+            self._servo_ema_pixel.restore(empty_filter)
+            self._accepted_lock_track_id = None
+            self._low_confidence_frames = 0
+            self._last_true_measurement_ns = None
 
     def process_frame(
         self,
@@ -90,6 +143,8 @@ class TrackingPipeline:
 
         # Handle lock transitions
         if current_locked != prev_locked_id:
+            # Cached/restored states are not new observations of this identity.
+            self._last_true_measurement_ns = None
             if proximity_transfer:
                 LOGGER.info(
                     "Lock transition: %s -> %s (proximity, no reset)",
@@ -163,8 +218,6 @@ class TrackingPipeline:
                         ),
                     )
 
-        prev_locked_bbox = tuple(primary_track.bbox) if primary_track is not None else None
-
         # Build message
         message, next_was_lost = self._build_message(
             primary_track=primary_track,
@@ -189,6 +242,16 @@ class TrackingPipeline:
         ts.tracker.set_track_threshold(self.adaptive.confidence_threshold)
         message = replace(message, hold_time_s=self.adaptive.hold_time_s)
         current_locked = ts.locked_track_id
+        # _build_message may choose a higher-confidence alternative identity.
+        # Image-motion evidence must come from the final lock, never the outgoing box.
+        prev_locked_bbox = next(
+            (
+                tuple(track.bbox)
+                for track in tracks
+                if track.track_id == current_locked and track.lost_frames == 0
+            ),
+            None,
+        )
 
         if message.state_source == "measurement":
             self._measurement_update_count += 1
@@ -325,6 +388,10 @@ class TrackingPipeline:
                     primary_track.track_id if primary_track is not None else None,
                     alternative.track_id,
                 )
+                if alternative.track_id != ts.locked_track_id:
+                    # This fallback happens after process_frame's lock-transition
+                    # handling. A gated new identity has no true measurement yet.
+                    self._last_true_measurement_ns = None
                 ts.force_lock(alternative.track_id)
                 primary_track = alternative
                 measurement_accepted = self._accept_measurement(primary_track)
@@ -361,6 +428,8 @@ class TrackingPipeline:
                 egomotion_applied_px = compensation.applied_delta_px
 
             filtered_state = kalman.update(measurement_pixel, dt)
+            if kalman.last_measurement_accepted:
+                self._last_true_measurement_ns = record.timestamp_ns
             filtered_pixel = filtered_state.position if filtered_state is not None else raw_pixel
             ts.last_locked_centroid = filtered_pixel
 
@@ -472,5 +541,12 @@ class TrackingPipeline:
             laser_pixel=laser_pixel,
             other_targets=other_targets,
             egomotion_applied_px=egomotion_applied_px,
+            last_true_measurement_ns=self._last_true_measurement_ns,
+            measurement_age_ms=(
+                max(0.0, (record.timestamp_ns - self._last_true_measurement_ns) / 1e6)
+                if self._last_true_measurement_ns is not None
+                else None
+            ),
+            prediction_std_px=kalman.position_std_px,
         )
         return msg, next_was_lost

@@ -395,3 +395,34 @@ def test_manual_loop_drops_missed_deadlines_after_overrun() -> None:
     assert len(sender.sent_packets) == 3
     assert sleep_calls
     assert all(seconds == pytest.approx(cfg.tick_s) for seconds in sleep_calls)
+
+
+@pytest.mark.unit
+def test_manual_loop_publishes_without_reserving_or_writing_sequence() -> None:
+    stop = threading.Event()
+    sender = MagicMock()
+    get_sequence = MagicMock()
+    published = []
+
+    def publish(packet, generation):
+        published.append((packet, generation))
+        stop.set()
+
+    run_manual_tick_loop(
+        sender=sender,
+        shutdown_event=stop,
+        manual_mode=mp.Value("b", 1),
+        manual_pan=mp.Value("d", 10),
+        manual_tilt=mp.Value("d", 0),
+        relay_flag=None,
+        laser_enabled=None,
+        loop_config=_make_config(),
+        get_next_sequence=get_sequence,
+        submit_packet=publish,
+        get_mode_generation=lambda: 7,
+    )
+    assert len(published) == 1
+    assert published[0][1] == 7
+    assert decode_packet_v2(published[0][0]).sequence == 0
+    sender.send.assert_not_called()
+    get_sequence.assert_not_called()

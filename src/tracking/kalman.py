@@ -58,6 +58,7 @@ class KalmanFilter:
         # Phase 5 additions
         self._consecutive_predictions: int = 0
         self._last_innovation_gated: bool = False
+        self._last_measurement_accepted = False
         self._oru_cache: deque[tuple[tuple[float, float], float]] = deque(
             maxlen=self._config.oru_cache_size
         )
@@ -74,6 +75,23 @@ class KalmanFilter:
     def last_innovation_gated(self) -> bool:
         return self._last_innovation_gated
 
+    @property
+    def last_measurement_accepted(self) -> bool:
+        """True only if the last filter operation incorporated a new observation."""
+        return self._last_measurement_accepted
+
+    @property
+    def position_std_px(self) -> float | None:
+        """Bounded radial position standard deviation summary (not confidence)."""
+        if not self._initialized:
+            return None
+        variance = float(self._covariance[0, 0] + self._covariance[1, 1])
+        return (
+            min(1_000_000.0, math.sqrt(max(0.0, variance)))
+            if math.isfinite(variance)
+            else 1_000_000.0
+        )
+
     def reset(self) -> None:
         self._state.fill(0.0)
         self._covariance = np.eye(4, dtype=np.float64) * 500.0
@@ -81,7 +99,28 @@ class KalmanFilter:
         self._last_dt = -1.0
         self._consecutive_predictions = 0
         self._last_innovation_gated = False
+        self._last_measurement_accepted = False
         self._oru_cache.clear()
+
+    def forecast_position(self, dt: float) -> tuple[tuple[float, float], np.ndarray] | None:
+        """Forecast position/covariance without advancing state or measurement age."""
+        if (
+            not self._initialized
+            or not math.isfinite(dt)
+            or dt <= 0.0
+            or self._consecutive_predictions >= self._config.max_consecutive_predictions
+            or not np.all(np.isfinite(self._state))
+            or not np.all(np.isfinite(self._covariance))
+        ):
+            return None
+        delta_t = max(dt, 1e-3)
+        projection = np.array([[1.0, 0.0, delta_t, 0.0], [0.0, 1.0, 0.0, delta_t]])
+        position = projection @ self._state
+        covariance = projection @ self._covariance @ projection.T
+        covariance += np.eye(2) * (delta_t**4 / 4.0) * self._process_noise
+        if not np.all(np.isfinite(position)) or not np.all(np.isfinite(covariance)):
+            return None
+        return (float(position[0, 0]), float(position[1, 0])), covariance
 
     def _reset_to_measurement(self, z: np.ndarray) -> None:
         """Hard-reset state to the given measurement, preserving initialization."""
@@ -89,6 +128,7 @@ class KalmanFilter:
         self._covariance = np.eye(4, dtype=np.float64) * 500.0
         self._consecutive_predictions = 0
         self._last_innovation_gated = False
+        self._last_measurement_accepted = True
 
     def snapshot(self) -> dict:
         """Return an independent copy of the filter state for later restoration."""
@@ -106,9 +146,11 @@ class KalmanFilter:
         self._initialized = snap["initialized"]
         self._consecutive_predictions = snap["consecutive_predictions"]
         self._last_innovation_gated = False
+        self._last_measurement_accepted = False
         self._oru_cache.clear()
 
     def predict(self, dt: float) -> KalmanState | None:
+        self._last_measurement_accepted = False
         if not self._initialized:
             return None
         self._consecutive_predictions += 1
@@ -134,6 +176,7 @@ class KalmanFilter:
         measurement: tuple[float, float],
         dt: float,
     ) -> KalmanState:
+        self._last_measurement_accepted = False
         measurement_vector = np.array([[measurement[0]], [measurement[1]]], dtype=np.float64)
         if not self._initialized:
             self._state = np.array(
@@ -143,6 +186,7 @@ class KalmanFilter:
             self._initialized = True
             self._consecutive_predictions = 0
             self._oru_cache.append((measurement, dt))
+            self._last_measurement_accepted = True
             return self.current_state()
 
         # Adaptive R/Q based on current speed estimate
@@ -206,6 +250,7 @@ class KalmanFilter:
 
         # OC-SORT ORU: cache observation for re-update after occlusion
         self._oru_cache.append((measurement, dt))
+        self._last_measurement_accepted = True
 
         return self.current_state()
 

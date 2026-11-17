@@ -13,6 +13,7 @@ if no new frame has been written since the last read.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from multiprocessing.shared_memory import SharedMemory
 from typing import Self
@@ -63,24 +64,35 @@ class SharedDisplayBuffer:
     ) -> Self:
         dtype = np.dtype(frame_dtype)
         data_bytes = int(np.prod(frame_shape, dtype=np.int64)) * dtype.itemsize
-        data_shm = SharedMemory(create=True, size=data_bytes)
-        meta_shm = SharedMemory(create=True, size=_META_DTYPE.itemsize)
-        layout = DisplayBufferLayout(
-            data_name=data_shm.name,
-            meta_name=meta_shm.name,
-            frame_shape=frame_shape,
-            frame_dtype=dtype.str,
-        )
-        buf = cls(layout, data_shm, meta_shm, owner=True)
-        buf._meta[0] = (0, 0)
-        buf._frame[:] = 0
-        return buf
+        with ExitStack() as rollback:
+            data_shm = SharedMemory(create=True, size=data_bytes)
+            rollback.callback(data_shm.unlink)
+            rollback.callback(data_shm.close)
+            meta_shm = SharedMemory(create=True, size=_META_DTYPE.itemsize)
+            rollback.callback(meta_shm.unlink)
+            rollback.callback(meta_shm.close)
+            layout = DisplayBufferLayout(
+                data_name=data_shm.name,
+                meta_name=meta_shm.name,
+                frame_shape=frame_shape,
+                frame_dtype=dtype.str,
+            )
+            buf = cls(layout, data_shm, meta_shm, owner=True)
+            buf._meta[0] = (0, 0)
+            buf._frame[:] = 0
+            rollback.pop_all()
+            return buf
 
     @classmethod
     def attach(cls, layout: DisplayBufferLayout) -> Self:
-        data_shm = SharedMemory(name=layout.data_name)
-        meta_shm = SharedMemory(name=layout.meta_name)
-        return cls(layout, data_shm, meta_shm, owner=False)
+        with ExitStack() as rollback:
+            data_shm = SharedMemory(name=layout.data_name)
+            rollback.callback(data_shm.close)
+            meta_shm = SharedMemory(name=layout.meta_name)
+            rollback.callback(meta_shm.close)
+            buf = cls(layout, data_shm, meta_shm, owner=False)
+            rollback.pop_all()
+            return buf
 
     @property
     def layout(self) -> DisplayBufferLayout:

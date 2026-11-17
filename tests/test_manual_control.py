@@ -156,6 +156,9 @@ def test_build_manual_packet_uses_manual_quality_flag() -> None:
     decoded = decode_packet_v2(packet)
     assert decoded is not None
     assert decoded.quality & 0x80  # QUALITY_FLAG_MANUAL
+    assert decoded.quality == 0x80
+    assert decoded.confidence == 0
+    assert packet.hex() == "bb0000d2040000960038ffe8030cfe0002800085fc"
 
 
 @pytest.mark.unit

@@ -81,6 +81,8 @@ def run_manual_tick_loop(
     laser_enabled: Synchronized | None,
     loop_config: ManualLoopConfig,
     get_next_sequence: Callable[[], int],
+    submit_packet: Callable[[bytes, int | None], object] | None = None,
+    get_mode_generation: Callable[[], int] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -106,6 +108,8 @@ def run_manual_tick_loop(
             sleep(tick_s)
             continue
 
+        generation = get_mode_generation() if get_mode_generation is not None else None
+
         manual_pan_deg = float(manual_pan.value) if manual_pan is not None else 0.0
         manual_tilt_deg = float(manual_tilt.value) if manual_tilt is not None else 0.0
         manual_pan_deg = max(
@@ -118,7 +122,11 @@ def run_manual_tick_loop(
         pan_deg = manual_pan_deg * loop_config.pan_sign
         tilt_deg = manual_tilt_deg * loop_config.tilt_sign
         now_s = monotonic()
-        dt_s = tick_s if last_command_time_s is None else min(max(now_s - last_command_time_s, 0.0), 0.1)
+        dt_s = (
+            tick_s
+            if last_command_time_s is None
+            else min(max(now_s - last_command_time_s, 0.0), 0.1)
+        )
         last_command_time_s = now_s
         pan_deg, tilt_deg = command_limiter.limit(
             pan_deg,
@@ -144,11 +152,13 @@ def run_manual_tick_loop(
             relay_on=relay_on,
         )
 
-        seq = get_next_sequence()
-        packet = rewrite_packet_sequence(packet, seq)
-
-        if sender.is_connected:
-            sender.send(packet)
+        if submit_packet is not None:
+            submit_packet(packet, generation)
+        else:
+            seq = get_next_sequence()
+            packet = rewrite_packet_sequence(packet, seq)
+            if sender.is_connected:
+                sender.send(packet)
 
         next_tick_s += tick_s
         now_s = monotonic()

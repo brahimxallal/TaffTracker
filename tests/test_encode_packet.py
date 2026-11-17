@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import math
 import multiprocessing as mp
+from dataclasses import replace
 
 import pytest
 
 from src.config import CameraConfig, CommConfig, GimbalConfig, RelayConfig, TrackingConfig
+from src.output.auto_controller import AutoControllerConfig
 from src.output.process import OutputProcess
 from src.shared.protocol import (
     FLAG_HIGH_CONFIDENCE,
@@ -14,6 +16,7 @@ from src.shared.protocol import (
     FLAG_TARGET_ACQUIRED,
     HEADER_V2,
     PACKET_V2_SIZE,
+    QUALITY_FLAG_MANUAL,
     decode_packet_v2,
 )
 from src.shared.ring_buffer import SharedRingBuffer
@@ -94,6 +97,28 @@ def test_zero_angles_produce_zero_pan_tilt(output_process: OutputProcess) -> Non
     decoded = decode_packet_v2(packet)
     assert decoded.pan == 0
     assert decoded.tilt == 0
+
+
+@pytest.mark.unit
+def test_encode_predictive_lead_samples_the_host_clock(output_process: OutputProcess, monkeypatch):
+    output_process._gimbal_config = replace(
+        output_process._gimbal_config,
+        predictive_lead_mode="measured_host",
+        predictive_lead_s=0.035,
+    )
+    output_process._auto_controller_config = AutoControllerConfig.from_configs(
+        output_process._gimbal_config, output_process._servo_control_config
+    )
+    monkeypatch.setattr("src.output.process.time.perf_counter_ns", lambda: 1_020_000_000)
+    message = _msg(
+        servo_angles=(math.radians(5.0), 0.0),
+        servo_angular_velocity=(math.radians(60.0), 0.0),
+        measurement_age_ms=0.0,
+        prediction_std_px=2.0,
+    )
+    decoded = decode_packet_v2(output_process._encode_packet(message, sequence=0))
+    assert decoded is not None
+    assert output_process._auto_controller_state.prev_err_pan == pytest.approx(8.3)
 
 
 # ── servo_angles takes priority over filtered_angles ─────────────
@@ -375,6 +400,34 @@ def test_confidence_mapping(output_process: OutputProcess) -> None:
     msg0 = _msg(confidence=0.0)
     decoded0 = decode_packet_v2(output_process._encode_packet(msg0, 0))
     assert decoded0.confidence == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("confidence", "confidence_byte", "quality", "wire_hex"),
+    [
+        (0.0, 0, 0, "bb2a00e8030000000000000000000000460008b0af"),
+        (0.49, 124, 62, "bb2a00e803000000000000000000007c463e086d84"),
+        (0.502, 128, 63, "bb2a00e8030000000000000000000080463f082367"),
+        (0.95, 242, 120, "bb2a00e80300000000000000000000f24e7808c4f5"),
+        (1.0, 255, 127, "bb2a00e80300000000000000000000ff4e7f08d555"),
+    ],
+)
+def test_auto_quality_reserves_manual_flag(
+    output_process: OutputProcess,
+    confidence: float,
+    confidence_byte: int,
+    quality: int,
+    wire_hex: str,
+) -> None:
+    packet = output_process._encode_packet(_msg(confidence=confidence), sequence=42)
+    decoded = decode_packet_v2(packet)
+    assert decoded is not None
+    assert not (decoded.quality & QUALITY_FLAG_MANUAL)
+    assert decoded.quality == quality
+    assert decoded.confidence == confidence_byte
+    # Fixed independently with CRC16-CCITT: catches layout and checksum drift.
+    assert packet.hex() == wire_hex
 
 
 # ── High confidence flag set when confidence > 0.7 ───────────────

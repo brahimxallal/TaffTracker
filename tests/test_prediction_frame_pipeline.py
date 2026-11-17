@@ -68,3 +68,53 @@ def test_planned_prediction_frame_keeps_target_acquired_for_control() -> None:
     assert message.servo_angles is not None
     assert next_was_lost is False
     assert current_locked == 7
+
+
+def test_geometry_change_discards_predictions_and_coordinate_dependent_state():
+    config = TrackingConfig()
+    kalman = KalmanFilter()
+    kalman.update((320.0, 300.0), dt=1 / 60)
+    stage = TrackerStage(
+        tracker=BoTSORT(),
+        kalman=kalman,
+        stabilizer=KeypointStabilizer(),
+        reid_buffer=ReIDBuffer(),
+        max_lost_frames=30,
+    )
+    stage.force_lock(7)
+    display_filter, servo_filter = OneEuroFilter2D(), OneEuroFilter2D()
+    display_filter((320, 300), 1.0)
+    servo_filter((320, 300), 1.0)
+    stage.save_track_state(7, display_filter.snapshot(), servo_filter.snapshot(), 1_000_000_000)
+    pipeline = TrackingPipeline(
+        tracker_stage=stage,
+        centroid_stage=CentroidStage(CameraModel.from_fov(66.2, 640, 640), "human"),
+        servo_stage=ServoStage(),
+        adaptive=AdaptiveController(config),
+        tracking_config=config,
+        pose_schema=get_pose_schema("human"),
+        ema_pixel=display_filter,
+        servo_ema_pixel=servo_filter,
+    )
+    model = CameraModel.from_fov(66.2, 640, 480)
+    pipeline.update_camera_model(model, reset_tracking=False)
+    assert stage.kalman.initialized
+    pipeline.update_camera_model(model, reset_tracking=True)
+
+    assert pipeline.centroid_stage.camera_model is model
+    assert stage.locked_track_id is None
+    assert not stage.kalman.initialized
+    assert display_filter.x_prev is None and servo_filter.x_prev is None
+    assert not stage.restore_track_state(7, display_filter, servo_filter, 1_100_000_000)
+    message, *_ = pipeline.process_prediction_frame(
+        record=SimpleNamespace(frame_id=3, timestamp_ns=1_100_000_000),
+        frame=np.zeros((640, 640, 3), dtype=np.uint8),
+        prev_locked_id=None,
+        was_lost=True,
+        dt=1 / 60,
+        fps=60.0,
+        wait_ms=0.0,
+        prediction_confidence=0.9,
+    )
+    assert not message.target_acquired
+    assert message.servo_angles is None
