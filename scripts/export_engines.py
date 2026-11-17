@@ -9,6 +9,7 @@ from pathlib import Path
 from ultralytics import YOLO
 
 from src.inference.engine_manifest import write_engine_manifest
+from src.shared.pose_schema import get_pose_schema
 
 LOGGER = logging.getLogger("export_engines")
 
@@ -149,6 +150,21 @@ def export_model(
 ) -> Path:
     LOGGER.info("Exporting %s (precision=%s)", model_path.name, precision)
     model = YOLO(model_path)
+    if target in ("human", "dog"):
+        expected = get_pose_schema("human" if target == "human" else "dog").keypoint_count
+        try:
+            shape = tuple(model.model.model[-1].kpt_shape)
+        except (AttributeError, IndexError, TypeError) as exc:
+            raise ValueError(
+                f"Cannot verify {target} keypoints in {model_path}; use pose weights with "
+                f"kpt_shape=({expected}, 3) before exporting."
+            ) from exc
+        if shape != (expected, 3):
+            raise ValueError(
+                f"Cannot export {target} keypoints from {model_path}: model kpt_shape={shape}, "
+                f"but the tracker requires ({expected}, 3). Obtain matching {target} pose "
+                "weights; renaming an engine cannot change its keypoint layout."
+            )
 
     export_kwargs: dict = dict(
         format="engine",

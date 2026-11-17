@@ -39,9 +39,30 @@ py -3.12 -m venv .venv
 
 On Linux, use `python3.12` and `.venv/bin/python`. The demo exercises the actual
 three-process tracking graph with synthetic input and forces transports and
-auxiliaries off. For CLI display use `python -m src.main --demo`. Run `--help`
-for supported options. Locked `uv` profiles and the separate GPU installation
+auxiliaries off. Run `--help` for supported options. Locked `uv` profiles and the separate GPU installation
 are documented in [INSTALL](docs/INSTALL.md).
+
+On Windows, run `launch.bat` for the menu, or use a direct action from PowerShell:
+
+```powershell
+.\launch.bat human                 # Live human tracking
+.\launch.bat gui                   # Desktop controls; press Start when ready
+.\launch.bat demo                  # Software demo without camera or ESP32
+.\launch.bat check                 # Read-only environment and serial-port checks
+.\launch.bat firmware upload --dry-run  # Inspect the upload command without flashing
+```
+
+The launcher preserves the project `.venv`, validates Python 3.12 64-bit, and
+checks GPU dependencies only for tracking/export. Set `$env:TAFF_PYTHON` to an
+existing interpreter to override selection. Launched tools disable Ultralytics
+telemetry and automatic package installation. When the configured serial port is
+absent, a single connected native Espressif USB device is selected for that run;
+use `--serial-port COM14` to choose explicitly. Configuration files are not
+rewritten. Custom video playback disables hardware output, and custom options
+are saved as validated JSON under `logs/`. Firmware actions use the VS Code task
+definitions and their `C:\PIO` setting. `launch.bat --help` lists direct actions.
+Engine checks also validate the target's keypoint layout. Dog tracking needs
+24-keypoint pose weights; a 17-keypoint model cannot be substituted by renaming it.
 
 On Windows, connect one Android 12+ phone with wireless ADB and run
 `launch.bat scrcpy` from the checkout, or choose **9 – Wireless phone camera**

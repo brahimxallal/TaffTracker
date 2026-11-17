@@ -342,12 +342,13 @@ def _run(
                 import cv2
 
                 cv2.destroyAllWindows()
-            if playback_dir is not None and (
+            if (
                 snapshot.error_summaries
                 or graph._forced_processes
                 or any(process.exitcode for process in snapshot.process_states)
             ):
-                raise RuntimeError("Playback workers did not finish cleanly")
+                session = "Playback" if playback_dir is not None else "Tracking"
+                raise RuntimeError(f"{session} workers did not finish cleanly")
         finally:
             timer_resolution.close()
 

@@ -6,7 +6,7 @@ This repository is a low-latency vision-guided gimbal tracker with a Python mult
 
 - Python dependencies: isolated Python 3.12, `uv sync --locked --extra dev --extra gui`, or generated `requirements-dev.txt` plus `pip install --no-deps -e .`. Keep working GPU environments until replacement playback is verified.
 - For offline playback, use `python -m src.main --mode video --source videos/numbered.avi --config config.yaml --no-comm` with a local clip and a compatible TensorRT engine.
-- Use `launch.bat` for the interactive launcher; it prefers the project venv, then the active venv, then PATH. `python -m src.gui.app --demo` is the hardware-free desktop entry point.
+- Use `launch.bat` for the interactive launcher. It preserves the project venv, supports an explicit `TAFF_PYTHON` override, and validates Python 3.12 64-bit before falling back to other environments. `launch.bat check` is read-only; `launch.bat demo` is the hardware-free desktop entry point. Commands and device selection live in `scripts/launcher.py`.
 - TensorRT engines are required before first run. Export them with `python scripts/export_engines.py --target all` or a single target.
 - Run `python scripts/check.py` for shared local/CI lint, format, typed-boundary and software checks. Performance-marked tests and hardware gates are separate.
 - Run maintained tools as modules from the repository root. The playback benchmark stores its report, telemetry, and PID state under a unique `runs/` directory. Use `python scripts/check.py` for the same source, test, script, tool and firmware scopes as CI.

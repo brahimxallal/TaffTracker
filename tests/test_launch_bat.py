@@ -1,120 +1,112 @@
 from __future__ import annotations
 
+import json
 import os
-import re
 import subprocess
+import venv
 from pathlib import Path
 
 import pytest
 
-
-def _label_block(content: str, label: str, next_label: str) -> str:
-    start = content.index(f"\n:{label}\n")
-    end = content.index(f"\n:{next_label}\n", start)
-    return content[start:end]
+ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.unit
-def test_launch_batch_internal_call_labels_exist() -> None:
-    launch_path = Path("launch.bat")
-    content = launch_path.read_text(encoding="utf-8")
-
-    called_labels = set(re.findall(r"(?im)^\s*call\s+:([a-z0-9_]+)\b", content))
-    defined_labels = set(re.findall(r"(?im)^\s*:([a-z0-9_]+)\b", content))
-
-    missing = sorted(called_labels - defined_labels)
-
-    assert missing == []
-
-
-@pytest.mark.unit
-def test_launch_batch_does_not_use_broken_check_engine_call() -> None:
-    content = Path("launch.bat").read_text(encoding="utf-8")
-
-    assert "call :check_engine" not in content
-
-
-@pytest.mark.unit
-def test_launch_batch_keeps_crlf_line_endings_for_cmd() -> None:
-    data = Path("launch.bat").read_bytes()
-
+def test_launch_batch_keeps_crlf_line_endings_for_cmd():
+    data = (ROOT / "launch.bat").read_bytes()
     assert data.count(b"\n") == data.count(b"\r\n")
 
 
-@pytest.mark.unit
-def test_launch_batch_prefers_project_venv_over_active_virtualenv() -> None:
-    content = Path("launch.bat").read_text(encoding="utf-8")
-
-    project_venv = 'if exist "%ROOT%.venv\\Scripts\\python.exe"'
-    active_venv = "else if defined VIRTUAL_ENV"
-
-    assert project_venv in content
-    assert active_venv in content
-    assert content.index(project_venv) < content.index(active_venv)
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows launcher")
 
 
-@pytest.mark.unit
-def test_quick_launch_uses_engine_compatibility_check() -> None:
-    content = Path("launch.bat").read_text(encoding="utf-8")
-    quick_track = _label_block(content, "quick_track", "qt_launch")
-
-    assert 'call :prompt_engine_ready "%QT_TARGET%" "%QT_ENGINE%"' in quick_track
-    assert 'scripts\\export_engines.py" --target %QT_TARGET%' not in quick_track
-
-
-@pytest.mark.unit
-def test_prompt_engine_ready_verifies_existing_engine_deserializes() -> None:
-    content = Path("launch.bat").read_text(encoding="utf-8")
-    prompt_engine_ready = _label_block(content, "prompt_engine_ready", "select_mode")
-
-    assert 'call :verify_engine_compatible "%~2"' in prompt_engine_ready
-    assert "TRTEngine" in content
-
-
-def test_scrcpy_preview_has_direct_and_menu_entry_points() -> None:
-    content = Path("launch.bat").read_text(encoding="utf-8")
-    direct = 'if /i "%~1"=="scrcpy" goto :scrcpy_direct'
-    assert direct in content
-    assert content.index(direct) < content.index('set "PROJECT_PYTHON=')
-    assert 'if "%MC%"=="9" goto :scrcpy_menu' in content
-    for label, next_label in (("scrcpy_direct", "scrcpy_menu"), ("scrcpy_menu", "scrcpy_preview")):
-        assert "call :scrcpy_preview" in _label_block(content, label, next_label)
-
-
-def test_scrcpy_preview_only_opens_wireless_rear_camera() -> None:
-    content = Path("launch.bat").read_text(encoding="utf-8")
-    preview = _label_block(content, "scrcpy_preview", "exit_clean")
-    for option in (
-        "--select-tcpip",
-        "--video-source=camera",
-        "--camera-facing=back",
-        "--camera-size=1280x720",
-        "--camera-fps=30",
-        "--video-codec=h264",
-        "--video-bit-rate=4M",
-        "--video-buffer=0",
-        "--no-audio",
-        "--no-control",
-    ):
-        assert option in preview
-    assert ".codex_tools" in preview and "adb.exe" in preview
-    assert "src.main" not in preview and "--record" not in preview
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows launcher")
-def test_direct_preview_reports_missing_scrcpy_without_tracker_dependencies(tmp_path: Path) -> None:
-    checkout = tmp_path / "preview only"
-    checkout.mkdir()
-    (checkout / "launch.bat").write_bytes(Path("launch.bat").read_bytes())
-    system32 = Path(os.environ["SystemRoot"]) / "System32"
-    result = subprocess.run(
-        [str(system32 / "cmd.exe"), "/d", "/c", "launch.bat", "scrcpy"],
-        cwd=checkout,
-        env={**os.environ, "PATH": str(system32)},
-        input="",
+def run_batch(checkout, *arguments, input_text="", env=None, timeout=15):
+    cmd = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
+    args = " ".join('"' + arg + '"' for arg in arguments)
+    command = f'"{cmd}" /d /v:off /s /c ""{checkout / "launch.bat"}" {args}"'
+    return subprocess.run(
+        command,
+        cwd=checkout.parent,
+        env={**os.environ, **(env or {})},
+        input=input_text,
         capture_output=True,
         text=True,
-        timeout=8,
+        timeout=timeout,
     )
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    directory = tmp_path / "tracker 100% ! & (test)"
+    directory.mkdir()
+    (directory / "launch.bat").write_bytes((ROOT / "launch.bat").read_bytes())
+    (directory / "scripts").mkdir()
+    venv.EnvBuilder(with_pip=False).create(directory / ".venv")
+    return directory
+
+
+def test_bootstrap_preserves_arguments_and_child_exit_code(checkout):
+    (checkout / "scripts/launcher.py").write_text(
+        "import json,sys\nfrom pathlib import Path\n"
+        "Path('observed.json').write_text(json.dumps({'argv':sys.argv[1:], 'python':sys.executable, 'cwd':str(Path.cwd())}))\n"
+        "sys.exit(23)\n"
+    )
+    source = "https://example.invalid/feed?first=1&second=!two!"
+    result = run_batch(
+        checkout,
+        "human",
+        "--source",
+        source,
+        env={"TAFF_PYTHON": "", "VIRTUAL_ENV": str(checkout / "missing active env")},
+    )
+    assert result.returncode == 23, result.stdout + result.stderr
+    observed = json.loads((checkout / "observed.json").read_text())
+    assert observed["argv"] == ["human", "--source", source]
+    assert Path(observed["python"]).parent == checkout / ".venv/Scripts"
+    assert Path(observed["cwd"]) == checkout
+
+
+@pytest.mark.parametrize("input_text", ["0\n", ""])
+def test_menu_starts_without_cuda_or_project_dependencies_and_handles_eof(checkout, input_text):
+    (checkout / "scripts/launcher.py").write_bytes((ROOT / "scripts/launcher.py").read_bytes())
+    result = run_batch(checkout, input_text=input_text, env={"TAFF_PYTHON": ""})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Main menu" in result.stdout
+    assert "Firmware" in result.stdout
+    assert "Software demo" in result.stdout
+    assert "CUDA not available" not in result.stdout
+
+
+def test_direct_help_does_not_require_config_or_cuda(checkout):
+    (checkout / "scripts/launcher.py").write_bytes((ROOT / "scripts/launcher.py").read_bytes())
+    result = run_batch(checkout, "--help", env={"TAFF_PYTHON": ""})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "--serial-port" in result.stdout
+    assert "--dry-run" in result.stdout
+
+
+def test_explicit_broken_python_fails_without_hanging(checkout):
+    result = run_batch(checkout, "check", env={"TAFF_PYTHON": str(checkout / "missing.exe")})
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Python 3.12 64-bit" in result.stdout
+
+
+def test_scrcpy_dry_run_and_help_are_forwarded_to_python(checkout):
+    (checkout / "scripts/launcher.py").write_text(
+        "import json,sys\nfrom pathlib import Path\n"
+        "Path('observed.json').write_text(json.dumps(sys.argv[1:]))\n"
+    )
+    for option in ("--dry-run", "--help"):
+        system32 = str(Path(os.environ["SystemRoot"]) / "System32")
+        result = run_batch(checkout, "scrcpy", option, env={"TAFF_PYTHON": "", "PATH": system32})
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert json.loads((checkout / "observed.json").read_text()) == ["scrcpy", option]
+
+
+def test_direct_preview_reports_missing_scrcpy_without_tracker_dependencies(tmp_path):
+    checkout = tmp_path / "preview only"
+    checkout.mkdir()
+    (checkout / "launch.bat").write_bytes((ROOT / "launch.bat").read_bytes())
+    system32 = Path(os.environ["SystemRoot"]) / "System32"
+    result = run_batch(checkout, "scrcpy", env={"PATH": str(system32)})
     assert result.returncode == 1
     assert "scrcpy was not found" in result.stdout

@@ -44,7 +44,7 @@ class RuntimeMainWindow(QMainWindow):
         self.close()
 
 
-def _run_qt_app(config_path: Path, *, demo: bool = False) -> int:
+def _run_qt_app(config_path: Path, *, demo: bool = False, serial_port: str | None = None) -> int:
     from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer
     from PySide6.QtGui import QColor, QFont, QPalette, QPixmap
     from PySide6.QtWidgets import (
@@ -76,7 +76,7 @@ def _run_qt_app(config_path: Path, *, demo: bool = False) -> int:
     from src.gui.theme import APP_STYLESHEET
 
     config_dir = config_path.parent.resolve()
-    config = load_runtime_config(config_path, for_editing=True)
+    config = load_runtime_config(config_path, for_editing=True, serial_port=serial_port)
     if demo:
         from src.demo import prepare_demo_config
 

@@ -75,7 +75,9 @@ class RuntimeSession(RuntimeGraph):
         return self._runtime_control_version
 
 
-def load_runtime_config(config_path: Path, *, for_editing: bool = False) -> PipelineConfig:
+def load_runtime_config(
+    config_path: Path, *, for_editing: bool = False, serial_port: str | None = None
+) -> PipelineConfig:
     from src.config_loader import build_config_from_yaml, load_yaml_config
 
     data = load_yaml_config(config_path)
@@ -83,5 +85,11 @@ def load_runtime_config(config_path: Path, *, for_editing: bool = False) -> Pipe
     if for_editing and selected.mode == "video" and not selected.comms.enabled:
         # Keep camera/phone settings available if the operator later changes modes.
         editable = build_config_from_yaml(data)
-        return replace(editable, source=selected.source, laser_boresight=selected.laser_boresight)
+        selected = replace(
+            editable, source=selected.source, laser_boresight=selected.laser_boresight
+        )
+    if serial_port is not None:
+        if not serial_port.strip():
+            raise ValueError("Serial port must not be blank")
+        selected = replace(selected, comms=replace(selected.comms, serial_port=serial_port))
     return selected
