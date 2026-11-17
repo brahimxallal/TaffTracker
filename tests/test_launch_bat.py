@@ -102,11 +102,11 @@ def test_scrcpy_dry_run_and_help_are_forwarded_to_python(checkout):
         assert json.loads((checkout / "observed.json").read_text()) == ["scrcpy", option]
 
 
-def test_direct_preview_reports_missing_scrcpy_without_tracker_dependencies(tmp_path):
-    checkout = tmp_path / "preview only"
-    checkout.mkdir()
-    (checkout / "launch.bat").write_bytes((ROOT / "launch.bat").read_bytes())
-    system32 = Path(os.environ["SystemRoot"]) / "System32"
-    result = run_batch(checkout, "scrcpy", env={"PATH": str(system32)})
-    assert result.returncode == 1
-    assert "scrcpy was not found" in result.stdout
+def test_bare_preview_uses_shared_python_configuration(checkout):
+    (checkout / "scripts/launcher.py").write_text(
+        "import json,sys\nfrom pathlib import Path\n"
+        "Path('observed.json').write_text(json.dumps(sys.argv[1:]))\n"
+    )
+    result = run_batch(checkout, "scrcpy", env={"TAFF_PYTHON": ""})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads((checkout / "observed.json").read_text()) == ["scrcpy"]

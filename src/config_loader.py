@@ -281,6 +281,13 @@ def validate_config(config: PipelineConfig) -> None:
     ):
         require(path, 1 <= value_at(path) <= 65535, "1 <= port <= 65535")
     require("scrcpy.port", 0 <= config.scrcpy.port <= 65535, "0 (automatic) or 1..65535")
+    if config.scrcpy.video_source == "camera":
+        require("scrcpy.camera_fps", config.scrcpy.camera_fps >= 60, ">= 60 FPS")
+        require(
+            "scrcpy.max_fps",
+            config.scrcpy.max_fps is None or config.scrcpy.max_fps >= 60,
+            "unset or >= 60 FPS",
+        )
     for section in ("phone_camera", "droidcam"):
         for name in ("width", "height", "fps"):
             path = f"{section}.{name}"

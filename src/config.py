@@ -436,7 +436,8 @@ class ScrcpyConfig:
     camera_facing: ScrcpyCameraFacing = "back"
     camera_size: str | None = "1280x720"
     camera_ar: str | None = None
-    camera_fps: int = 30
+    camera_fps: int = 120  # automatic ceiling; manual rate when camera_auto_fps is false
+    camera_auto_fps: bool = True  # select reported modes >=60 FPS at the configured size
     camera_high_speed: bool = False
     max_fps: float | None = None
     camera_torch: bool = False

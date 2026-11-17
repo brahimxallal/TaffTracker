@@ -23,7 +23,7 @@ camera:
   capture_height: 480  # OpenCV fallback request only
 
 # --- scrcpy 5.x Direct Camera Stream (USB or Wireless ADB) ---
-# Replaces DroidCam using scrcpy-server 5.0.1 Camera2 high-speed capture + PyAV decode.
+# Direct Camera2 stream: scrcpy 5.0.1 + PyAV for tracking, native GPU preview.
 # Works over USB ADB or Android Wireless debugging (`adb connect <ip:port>`).
 scrcpy:
   scrcpy_dir: .codex_tools/scrcpy-win64-v5.0.1
@@ -36,9 +36,10 @@ scrcpy:
   camera_facing: back      # Used only when camera_id is null (back | front | external)
   camera_size: 1280x720
   camera_ar: null
-  camera_fps: 30           # Standard Camera2 hardware 3A + ISP denoise stream (crisp full 8-bit dynamic range)
-  camera_high_speed: false # True unlocks 120 FPS CameraConstrainedHighSpeedCaptureSession (low-ISO/grainy indoors)
-  max_fps: null            # null = unthrottled (or set cap like 60 when camera_high_speed: true)
+  camera_fps: 120          # Auto ceiling: choose highest reported rate from 60..120; raise to 240 if supported
+  camera_auto_fps: true    # Discover modes on this lens/size; never silently fall back to 30 FPS
+  camera_high_speed: false # Auto selects session type; in manual mode set true for high-speed capture
+  max_fps: null            # Optional stream cap, must be >=60 for camera capture
   camera_torch: false
   camera_zoom: null
   capture_orientation: null # null/"0" (upright); host-side flip/rotate when camera_high_speed: true

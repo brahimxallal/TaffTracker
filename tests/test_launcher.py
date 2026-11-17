@@ -30,6 +30,31 @@ def test_detects_only_native_esp32_without_opening_port(launcher):
     assert launcher.choose_serial_port("COM4", [port("COM1"), port("COM14", 0x303A)]) == "COM14"
 
 
+def test_scrcpy_preview_and_benchmark_share_config_without_gpu(app, monkeypatch):
+    commands = []
+    monkeypatch.setattr(app, "run", lambda cmd: commands.append(cmd) or 0)
+    assert app.scrcpy("benchmark", fps=240, size="1280x720") == 0
+    command = commands[0]
+    assert command[command.index("-m") + 1] == "scripts.scrcpy_camera"
+    assert "benchmark" in command
+    assert command[command.index("--config") + 1] == str(app.config_path)
+    assert command[command.index("--fps") + 1] == "240"
+    assert command[command.index("--size") + 1] == "1280x720"
+
+
+def test_scrcpy_sub_60_request_starts_nothing(app, monkeypatch):
+    monkeypatch.setattr(app, "run", lambda *a, **k: pytest.fail("must not launch"))
+    with pytest.raises(ValueError, match="60 FPS"):
+        app.scrcpy(fps=30)
+
+
+def test_cli_direct_tracking_accepts_scrcpy_backend(launcher, monkeypatch):
+    seen = []
+    monkeypatch.setattr(launcher.Launcher, "track", lambda self, options: seen.append(options) or 0)
+    assert launcher.main(["dog", "--source-backend", "scrcpy", "--no-comm"]) == 0
+    assert seen[0].source_backend == "scrcpy" and seen[0].comm == "none"
+
+
 def test_configured_and_explicit_present_ports_take_precedence(launcher):
     ports = [port("COM4", 0x10C4), port("COM14", 0x303A)]
     assert launcher.choose_serial_port("com4", ports) == "COM4"

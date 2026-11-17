@@ -173,8 +173,9 @@ def test_parse_scrcpy_stream_and_frame_headers() -> None:
     cfg_hdr = struct.pack(">QI", 1 << 62, 31)
     assert parse_scrcpy_frame_header(cfg_hdr) == (0, True, False, 31)
 
-    legacy_cfg_hdr = struct.pack(">QI", 1 << 63, 24)
-    assert parse_scrcpy_frame_header(legacy_cfg_hdr) == (0, True, False, 24)
+    session_hdr = struct.pack(">III", 1 << 31, 1280, 720)
+    with pytest.raises(ScrcpyStreamError, match="session changed"):
+        parse_scrcpy_frame_header(session_hdr)
 
     key_hdr = struct.pack(">QI", _FLAG_KEYFRAME_MASK | 12345, 500)
     assert parse_scrcpy_frame_header(key_hdr) == (12345, False, True, 500)

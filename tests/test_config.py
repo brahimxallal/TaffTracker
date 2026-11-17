@@ -271,7 +271,8 @@ def test_pipeline_config_carries_droidcam_config() -> None:
     assert cfg.droidcam.remote_enabled is False
     assert cfg.scrcpy.video_codec == "h264"
     assert cfg.scrcpy.camera_high_speed is False
-    assert cfg.scrcpy.camera_fps == 30
+    assert cfg.scrcpy.camera_fps == 120
+    assert cfg.scrcpy.camera_auto_fps is True
     assert cfg.scrcpy.max_fps is None
     assert cfg.scrcpy.capture_orientation is None
     assert cfg.scrcpy.low_light_boost is False

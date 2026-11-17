@@ -510,29 +510,37 @@ class Launcher:
             [str(Path(os.environ["SystemRoot"]) / "System32/notepad.exe"), str(self.config_path)]
         )
 
-    def scrcpy(self) -> int:
-        local = self.root / ".codex_tools/scrcpy-win64-v5.0.1/scrcpy.exe"
-        executable = str(local) if local.is_file() else shutil.which("scrcpy")
-        if not executable:
-            raise LauncherError("scrcpy was not found. Install scrcpy for Windows and retry.")
-        adb = Path(executable).with_name("adb.exe")
-        return self.run(
-            [
-                executable,
-                "--select-tcpip",
-                "--video-source=camera",
-                "--camera-facing=back",
-                "--camera-size=1280x720",
-                "--camera-fps=30",
-                "--video-codec=h264",
-                "--video-bit-rate=4M",
-                "--video-buffer=0",
-                "--no-audio",
-                "--no-control",
-                "--print-fps",
-                "--window-title=Wireless phone camera",
-            ],
-            env={"ADB": str(adb)} if adb.is_file() else None,
+    def scrcpy(
+        self, operation: str = "preview", *, fps: int | None = None, size: str | None = None
+    ) -> int:
+        command = self.python(
+            "-m", "scripts.scrcpy_camera", operation, "--config", str(self.config_path)
+        )
+        if fps is not None:
+            if fps < 60:
+                raise LauncherError("Wireless camera requires at least 60 FPS.")
+            command.extend(("--fps", str(fps)))
+        if size is not None:
+            command.extend(("--size", size))
+        return self.run(command)
+
+    def scrcpy_menu(self) -> int:
+        choice = self.select(
+            "Wireless camera (60 FPS minimum)",
+            {
+                "1": "Preview (automatic 60..120 FPS from config)",
+                "2": "20-second FPS check (no recording)",
+                "3": "List cameras, sizes, frame rates and encoders",
+                "4": "Preview up to 240 FPS (supported phones)",
+                "0": "Back",
+            },
+            default="1",
+        )
+        if choice == "0":
+            return 0
+        return self.scrcpy(
+            {"1": "preview", "2": "benchmark", "3": "modes", "4": "preview"}[choice],
+            fps=240 if choice == "4" else None,
         )
 
     @staticmethod
@@ -724,7 +732,7 @@ class Launcher:
                     "6": self.diagnostics_menu,
                     "7": self.firmware_menu,
                     "8": self.edit_config,
-                    "9": self.scrcpy,
+                    "9": self.scrcpy_menu,
                     "g": self.gui,
                     "d": lambda: self.gui(demo=True),
                     "c": self.check,
@@ -758,13 +766,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "operation",
         nargs="?",
-        help="firmware: build/upload/monitor/rebuild; export: human/dog/all; calibrate: auto/reset",
+        help="firmware: build/upload/monitor/rebuild; export: human/dog/all; calibrate: auto/reset; scrcpy: preview/modes/benchmark",
     )
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     parser.add_argument(
         "--serial-port", help="Use this connected port instead of automatic ESP32 detection"
     )
     parser.add_argument("--source", help="Override the configured tracking camera source")
+    parser.add_argument(
+        "--source-backend",
+        choices=("opencv", "phone_yuv", "phone_mpeg", "phone_h264", "droidcam", "scrcpy"),
+    )
+    parser.add_argument("--fps", type=int, help="scrcpy only: automatic FPS ceiling (60 minimum)")
+    parser.add_argument("--size", help="scrcpy only: capture size, e.g. 1280x720")
     parser.add_argument("--comm", choices=("serial", "udp", "auto", "none"))
     parser.add_argument("--no-comm", action="store_true")
     parser.add_argument(
@@ -775,15 +789,23 @@ def main(argv: list[str] | None = None) -> int:
         "firmware": ("build", "upload", "monitor", "rebuild"),
         "export": ("human", "dog", "all"),
         "calibrate": (None, "auto", "reset"),
+        "scrcpy": (None, "preview", "modes", "benchmark"),
     }
     if args.action in allowed and args.operation not in allowed[args.action]:
         parser.error(f"{args.action} requires one of: {allowed[args.action]}")
     if args.operation is not None and args.action not in allowed:
         parser.error(f"{args.action} does not take an operation")
     if args.action not in ("human", "dog") and (
-        args.source is not None or args.comm is not None or args.no_comm
+        args.source is not None
+        or args.source_backend is not None
+        or args.comm is not None
+        or args.no_comm
     ):
-        parser.error("--source, --comm and --no-comm apply only to human/dog tracking actions")
+        parser.error(
+            "--source, --source-backend, --comm and --no-comm apply only to human/dog tracking actions"
+        )
+    if args.action != "scrcpy" and (args.fps is not None or args.size is not None):
+        parser.error("--fps and --size apply only to scrcpy")
     if args.dry_run and args.action in ("menu", "check"):
         parser.error("--dry-run needs a direct action such as human, gui or firmware upload")
     app = Launcher(config_path=args.config, serial_port=args.serial_port, dry_run=args.dry_run)
@@ -793,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
                 LaunchOptions(
                     target=args.action,
                     source=args.source,
+                    source_backend=args.source_backend,
                     comm="none" if args.no_comm else args.comm,
                     serial_port=args.serial_port,
                 )
@@ -805,7 +828,9 @@ def main(argv: list[str] | None = None) -> int:
             return app.calibrate(f"--{args.operation}" if args.operation else None)
         if args.action in ("gui", "demo"):
             return app.gui(demo=args.action == "demo")
-        return {"menu": app.menu, "check": app.check, "scrcpy": app.scrcpy}[args.action]()
+        if args.action == "scrcpy":
+            return app.scrcpy(args.operation or "preview", fps=args.fps, size=args.size)
+        return {"menu": app.menu, "check": app.check}[args.action]()
     except EOFError:
         print("\nInput closed. Exiting launcher.")
         return 0 if args.action == "menu" else 1

@@ -6,7 +6,6 @@ if errorlevel 1 (
     echo Cannot open the tracker checkout.
     exit /b 1
 )
-if /i "%~1"=="scrcpy" if "%~2"=="" goto scrcpy_direct
 
 rem Keep the working GPU environment first. No installs or environment changes.
 set "PYTHON="
@@ -56,26 +55,6 @@ set "PYTHONIOENCODING=utf-8"
 "%PYTHON%" -X utf8 -m scripts.launcher %*
 set "LAUNCH_RC=%errorlevel%"
 goto finish
-
-rem Preserve the lightweight preview even on PCs without Python or CUDA.
-:scrcpy_direct
-set "SCRCPY_DIR=%ROOT%.codex_tools\scrcpy-win64-v5.0.1"
-if exist "%SCRCPY_DIR%\scrcpy.exe" (
-    set "PREVIEW_EXE=%SCRCPY_DIR%\scrcpy.exe"
-    set "ADB=%SCRCPY_DIR%\adb.exe"
-) else (
-    where scrcpy.exe >nul 2>&1
-    if errorlevel 1 (
-        echo scrcpy was not found. Install scrcpy for Windows and retry.
-        set "LAUNCH_RC=1"
-        goto finish
-    )
-    set "PREVIEW_EXE=scrcpy.exe"
-)
-"%PREVIEW_EXE%" --select-tcpip --video-source=camera --camera-facing=back ^
-    --camera-size=1280x720 --camera-fps=30 --video-codec=h264 --video-bit-rate=4M ^
-    --video-buffer=0 --no-audio --no-control --print-fps --window-title="Wireless phone camera"
-set "LAUNCH_RC=%errorlevel%"
 
 :finish
 popd

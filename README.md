@@ -66,9 +66,47 @@ Engine checks also validate the target's keypoint layout. Dog tracking needs
 
 On Windows, connect one Android 12+ phone with wireless ADB and run
 `launch.bat scrcpy` from the checkout, or choose **9 – Wireless phone camera**
-in the launcher. This opens a standalone rear-camera preview at 1280×720,
-30 FPS, H.264 at 4 Mbps, with zero added display buffering. Close the preview
-window to return to the menu when launched from option 9.
+in the launcher. Preview and direct tracking share the `scrcpy` section of
+`config.yaml`. The default is 1280×720, H.264 at 16 Mbps, zero added display
+buffering, and automatic selection of the highest reported camera rate from
+60 to 120 FPS at that size. Native preview uses scrcpy 5.0.1 hardware decoding
+when available. It requires Python 3.12 and the project configuration dependencies,
+but does not load CUDA, TensorRT or a tracking model.
+Both paths honor `connection_mode`: `auto` prefers USB if connected, `tcpip`
+requires wireless, and `usb` requires USB. Set `adb_serial` when several phones
+are connected.
+
+```powershell
+.\launch.bat scrcpy modes                         # Cameras, sizes, rates, hardware encoders
+.\launch.bat scrcpy benchmark                     # 20-second FPS check; no video recording
+.\launch.bat scrcpy --fps 240                      # Raise the automatic ceiling to 240 FPS
+.\launch.bat scrcpy --fps 60 --size 1920x1080       # Prefer a reported 1080p60 mode
+.\launch.bat dog --source-backend scrcpy --no-comm  # Direct phone capture without gimbal output
+```
+
+Camera capability declarations are advisory; the phone must sustain the mode
+over the actual link. Preview rejects a five-second decoded-rate average below
+59.5 FPS after three warm-up samples (60 nominal, with integer-counter/59.94 Hz
+tolerance). It never accepts a 30 FPS fallback. The benchmark saves only local
+numeric results to `logs/scrcpy-benchmark.json`, separating decoded, rendered
+and display-skipped FPS. These counters do not prove unique sensor exposures,
+end-to-end latency, tracking throughput, or superiority over DroidCam.
+
+High-speed sessions need adequate lighting and a supported resolution. Use
+`camera_auto_fps: false` only for a known mode missing from the phone's report;
+then set `camera_fps` and `camera_high_speed` explicitly. Codec, bitrate, encoder,
+camera ID, torch, zoom and orientation also come from the same YAML section.
+The `--fps` and `--size` preview overrides do not rewrite it. Tracking consumes
+the YAML settings, keeps source presentation timestamps separate from host
+time, and bounds catch-up work so continuous high-rate input cannot starve
+frame delivery. After warm-up, tracking stops on sustained sub-60 delivery or
+more than 250 ms of newly accumulated stream backlog. The latter compares
+elapsed host/source durations, not absolute exposure-to-host latency.
+Select `camera.source_backend: scrcpy` to use it by default;
+the existing OpenCV/DroidCam default is preserved until a phone benchmark is
+available. Close preview before starting tracking on the same phone camera.
+See the official [camera modes](https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/camera.md)
+and [video settings](https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/video.md).
 
 For offline playback, use Python 3.12, the NVIDIA runtime, local human-model
 weights, and a video file. Run these commands from the checkout with the
