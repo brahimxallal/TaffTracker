@@ -9,28 +9,12 @@ The system is a low-latency vision-guided pan/tilt tracker. A PC runs YOLO + Ten
 ## 1. System View
 
 ```
-┌─────────────────────────── PC ─────────────────────────────┐         ┌───────── ESP32-S3 ─────────┐
-│                                                             │ Serial  │                            │
-│  ┌──────────────┐  ring   ┌────────────────┐  mp.Queue      │ /UDP    │  comm_task (USB+UDP)       │
-│  │ CaptureProc  │ ──buf──▶│ InferenceProc  │ ──results────▶│────────▶│  control_task (200 Hz)     │
-│  │ OpenCV grab  │ 8 slots │ YOLO + tracker │                │ packets │  servo_driver (LEDC PWM)   │
-│  │ + letterbox  │ seqlock │ + Kalman + ORU │                │         │  watchdog + soft-home      │
-│  └──────────────┘         └────────────────┘                │         └────────────────────────────┘
-│         ▲                          │                        │                       │
-│         │                          ▼                        │                       │
-│         │                    ┌──────────────┐               │              ┌────────▼────────┐
-│         │                    │  OutputProc  │               │              │  MG996R x 2     │
-│         │                    │ pkt encoder  │               │              │  (pan + tilt)   │
-│         │                    │ + comms TX   │               │              └─────────────────┘
-│         │                    └──────────────┘               │
-│         │                          │                        │
-│         │                          ▼                        │
-│         │                ┌────────────────────┐             │
-│         │                │ Main process       │             │
-│         │                │ cv2.imshow + keys  │             │
-│         │                └────────────────────┘             │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
+CaptureProcess ── shared frame ring ──▶ InferenceProcess ── result queue ──▶ OutputProcess
+
+OutputProcess ── shared display buffer ──▶ CLI or GUI main process
+OutputProcess ── USB serial or Wi-Fi UDP ──▶ ESP32-S3 comm_task
+
+comm_task ──▶ control_task (200 Hz) ──▶ servo_driver ──▶ pan/tilt servos
 ```
 
 Performance must be measured for the actual source, engine and host. Host frame
@@ -46,12 +30,12 @@ The runtime is **three OS-level processes** plus the main process for display.
 The GUI serializes lifecycle work on one worker; widget/QPixmap work stays on
 the main thread. Failure stops the graph; explicit restart creates fresh resources.
 
-| Process | Owns | Hot-path budget |
-|---|---|---|
-| `CaptureProcess` | OpenCV `VideoCapture`, letterbox, ring-buffer writes | < 2 ms / frame |
-| `InferenceProcess` | TensorRT engine, tracker (BoTSORT), Kalman filter, centroid, pixel→angle | < 10 ms / frame |
-| `OutputProcess` | Protocol encoding, serial / UDP TX, manual-mode joystick blend, fail-safe state | < 1 ms / frame |
-| Main process | Display, hotkeys, graph supervision; GUI lifecycle worker | display refresh is independent of lifecycle joins |
+| Process | Owns |
+|---|---|
+| `CaptureProcess` | Camera or video source, letterbox, ring-buffer writes |
+| `InferenceProcess` | TensorRT engine, BoTSORT association, Kalman filter, centroid, pixel-to-angle conversion |
+| `OutputProcess` | Automatic and manual command handling, packet encoding, transport writer, display frame rendering |
+| Main process | Display, hotkeys, graph supervision and the GUI lifecycle worker |
 
 Inter-process plumbing:
 
@@ -60,7 +44,12 @@ Inter-process plumbing:
   slot is leased; consumers release in `finally`/context exit. Pixels and source
   geometry stay coherent. The inference path adds no full-frame copy. Default
   `runtime.ring_buffer_slots` is eight. Copied reads also synchronize with leases.
-- **Inference → Output**: a standard `multiprocessing.Queue[TrackingMessage]`. Bounded depth; backpressure drops the oldest, never the newest.
+- **Inference → Output** uses a one-slot `multiprocessing.Queue` for tracking results.
+  Inference discards a pending result when it can and enqueues the latest one
+  without blocking. It drops the new result if the queue stays full.
+- **Output → Main** uses a shared display buffer. When display is enabled,
+  output copies a source frame from the ring and renders the overlays before
+  publishing it to the main process.
 - **Any → Main**: an error queue. The graph reports failures and shuts down all
   owned workers. A failed consumer's lease is discarded with the whole graph.
 
@@ -74,11 +63,11 @@ frame ──▶ TensorRT YOLO ──▶ postprocess ──▶ BoTSORT ──▶ 
 
 Notable stages:
 
-- **TensorRT YOLO** (`src/inference/trt_engine.py`): FP16, static 640×640, end-to-end NMS, CUDA graph captured after 5 warmup frames. Graceful fallback if graph capture fails.
+- **TensorRT YOLO** (`src/inference/trt_engine.py`): the default export uses FP16, static 640×640 and end-to-end NMS. The runtime attempts CUDA graph capture after five warm-up inferences and continues without the graph if capture fails.
 - **Postprocess** (`src/inference/postprocess.py`): cascading centroid — head keypoints → body keypoints (dogs only) → smart bbox top-portion fallback. MAD outlier rejection, conf-weighted blending, temporal `KeypointStabilizer`.
-- **Tracker**: BoTSORT for multi-object association; per-track Kalman state (`src/tracking/kalman.py`) with adaptive R/Q, 8σ Mahalanobis innovation gating, OC-SORT observation re-update, prediction capping (30 max).
-- **Lock policy** (`src/inference/process.py`): single-source `_select_primary_track` per frame. Spatial-proximity re-lock when a recent target reappears nearby. Per-track state cache (8 entries, evict oldest) snapshots Kalman + stabilizer + EMA across lock transitions so the gimbal doesn't snap.
-- **Adaptive controller** (`src/tracking/adaptive.py`): rolling 120-frame detection-reliability window and 60-frame speed window auto-tune confidence thresholds and hold-time at runtime, in addition to FPS-driven Q / `max_lost` adaptation.
+- **Tracker**: BoTSORT handles multi-object association. The Kalman filter (`src/tracking/kalman.py`) uses adaptive measurement and process noise, configurable Mahalanobis innovation gating, OC-SORT observation re-update and a configurable prediction limit.
+- **Lock policy** (`src/inference/stages/tracker.py`): `select_primary_track` prefers the current lock and considers proximity when reacquiring. An eight-entry cache saves Kalman, stabilizer and EMA state across lock changes and evicts the oldest snapshot.
+- **Adaptive controller** (`src/tracking/adaptive.py`): configurable rolling detection and speed windows drive runtime tuning. The default windows have 120 detection and 60 speed samples. Tracking also adapts process noise and the lost-frame limit to input FPS.
 - **Detector scheduling**: stride one runs the detector every frame. Higher strides require a fresh accepted detection, bounded angular covariance forecast, consistent lock/geometry/timestamps and trustworthy sparse image motion. Sparse optical flow validates predicted motion; it does not update semantic tracking measurements or refresh their age.
 - **Pinhole geometry** (`src/calibration/camera_model.py`): `pixel_to_angle` via `atan2`, `pixel_velocity_to_angular` for lead. Focal length is derived from `camera.fov` in `config.yaml` (FOV-only — checkerboard intrinsics removed).
 
@@ -90,11 +79,11 @@ The output is a `TrackingMessage` (`src/shared/types.py`) carrying servo angles,
 
 `OutputProcess` (`src/output/process.py`) is intentionally fire-and-forget:
 
-- No retransmission, no blocking ack — keeps the loop deterministic.
-- Auto-mode controller (`src/output/auto_controller.py`) is a pure function over `(message, state, config)`: gain-scheduled PD, predictive lead, slew cap, integral decay, deadband, mechanical-limit clamp.
+- The control path sends without waiting for an acknowledgment or retrying on missing delivery.
+- The auto-mode controller (`src/output/auto_controller.py`) updates explicit controller state from the tracking message and configuration. It applies gain-scheduled PD, predictive lead, slew limits, integral decay, deadband and mechanical limits.
 - Predictive lead defaults to a fixed horizon. The opt-in `measured_host` mode adds measured host-read-to-encode age to residual actuator delay, subject to measurement freshness, pixel uncertainty and horizon limits. Unknown sensor exposure/decode age is excluded.
 - Manual-mode controller (`src/ui/manual_keyboard.py`) uses ZQSD = fine speed, arrows = coarse speed, with deterministic acceleration ramping and a clock injection point for unit tests.
-- Transport selection (`src/output/sender_factory.py`): `serial`, `udp`, or `auto` with health probing. Both transports report health so the main process can flip between them transparently.
+- The sender factory (`src/output/sender_factory.py`) selects `serial`, `udp` or `auto`. In `auto` mode, output maintenance prefers serial and handles UDP fallback and return to serial.
 - Protocol v2 (`src/shared/protocol.py`): 21-byte little-endian frame with sync byte 0xBB, target angles, angular velocity, tracker state flags, quality, latency. CRC checksum over the body.
 - `TransportWriter` owns the sole sequence stream and physical sends. Automatic
   and manual producers publish to one latest-command slot. Mode generations
@@ -115,7 +104,7 @@ The ESP32-S3 firmware (`firmware/esp32s3_gimbal/`) is small and disciplined:
 - `comm_task.c` — receives packets over USB-CDC and WiFi UDP in parallel, parses, validates, and stores into a spinlock-protected `tracking_command_t` shared structure.
 - `control_task.c` — `esp_timer` at 200 Hz, pinned to Core 1. Applies its own EMA chain (stat / slow / mod / fast alphas selected by motion magnitude), velocity + acceleration limits, dead-zone, prediction-decay penalty, and soft-home on watchdog timeout.
 - `servo_driver.c` — LEDC 14-bit PWM at 50 Hz; converts target angle → duty cycle with mechanical limits.
-- `main.c` — init order: servos → USB → WiFi → control loop. WiFi credentials come from `wifi_secrets.env` (gitignored).
+- `main.c` initializes the auxiliary GPIOs, servos and saved NVS trims before starting USB, optional Wi-Fi UDP and the control loop. The build loads Wi-Fi settings from `wifi_secrets.env` when provided.
 
 Pure `protocol.c` and `safety_policy.c` are compiled by host tests. USB framing
 is bounded and resynchronizes malformed input; USB/UDP share modulo sequence
@@ -168,12 +157,12 @@ checkout provides `tools/`. The installed `src/` package runs independently.
 
 | Fault | Detection | Recovery |
 |---|---|---|
-| Camera disconnect | Capture reports failure/exits | Whole graph stops; explicit restart allocates fresh resources |
+| Camera disconnect | Live reads fail or the source stalls | Live capture can reopen its source. If the worker reports failure or exits, the graph stops and explicit restart allocates fresh resources. |
 | GPU / TRT crash | Inference proc reports failure/dies | Whole graph stops, including capture and output |
-| Serial-port unplug | `OSError` on write | Output proc reconnects with exponential backoff (0.5 → 5 s) |
-| WiFi loss | UDP probe (ping) fails | Background monitor flips `is_connected`; sender drops to serial if available |
+| Serial-port unplug | `SerialException` or `OSError` on write | Serial reconnects with 0.5–5 s backoff. `auto` mode can fall back to UDP. |
+| UDP host stops answering ping | Background reachability probe | The monitor updates connection status. UDP sends can continue. `auto` mode probes for serial. |
 | ESP32 packet timeout | Firmware watchdog | Auxiliaries off, servo coast/hold/home; only fresh accepted traffic renews it |
-| Target lost | Kalman `prediction_count` exceeds cap | Hold last commanded angle for `hold_time_s`, then re-acquire |
+| Target lost | Tracking loses its accepted measurement or lock | The inference path can predict briefly and hold before centering. The output controller can run bounded search when enabled. |
 
 Shared memory is a lifecycle contract, not fault isolation by itself. Owned
 workers get bounded graceful stop, terminate and kill escalation. If a worker

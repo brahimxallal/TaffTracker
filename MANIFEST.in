@@ -11,9 +11,11 @@ recursive-include .vscode *.json
 recursive-include firmware/esp32s3_gimbal *.c *.h *.json CMakeLists.txt platformio.ini sdkconfig.defaults sdkconfig.esp32s3 dependencies.lock idf_component.yml load_secrets.py
 recursive-include android/taffcam *.kt *.kts *.xml *.properties *.sha256 gradlew gradlew.bat gradle-wrapper.jar
 prune firmware/esp32s3_gimbal/.pio
+prune firmware/esp32s3_gimbal/build
 prune firmware/esp32s3_gimbal/managed_components
 prune firmware/esp32s3_gimbal/.vscode
 prune android/taffcam/.gradle
+prune android/taffcam/.idea
 prune android/taffcam/.kotlin
 prune android/taffcam/build
 prune android/taffcam/app/build
@@ -21,3 +23,5 @@ prune android/taffcam/protocol-tests/build
 global-exclude __pycache__ *.py[cod] local.properties compile_commands.json
 global-exclude .env .env.* *.env *.private *.key *.pem *.p12 *.pfx agent-token
 global-exclude *.engine *.onnx *.pt *.avi *.mp4 *.apk *.aab
+# Include the tracked template after excluding local environment files.
+include firmware/esp32s3_gimbal/wifi_secrets.env.example

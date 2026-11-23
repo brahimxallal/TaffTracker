@@ -37,42 +37,17 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
-# --- TensorRT engines (large, machine-specific) ---
-engines/*.engine
-engines/*.engine.json
-engines/*.onnx
-
-# --- Models (large, tracked via LFS or downloaded) ---
-models/*.pt
-models/**/*.pt
-models/*.cache
-models/**/*.cache
-
-# --- Calibration data (generated per-camera) ---
-calibration_data/*.npz
-calibration_data/int8_calib.yaml
-calibration_data/int8_calib/
-calibration_data/servo_limits.json
-
-# --- Videos (large test assets) ---
-videos/**
-!videos/.gitkeep
-videos/*.mp4
-videos/*.avi
-
-# --- Firmware secrets ---
-firmware/**/wifi_secrets.env
-videos/*.mov
-videos/*.mkv
-videos/*.webm
-videos/*.m4v
-
-# --- Logs ---
-logs/**
-!logs/.gitkeep
-logs/*.csv
-logs/*.log
-logs/recordings/
+# --- Downloaded models and local runtime data ---
+/models/**
+!/models/.gitkeep
+/engines/**
+!/engines/.gitkeep
+/calibration_data/**
+!/calibration_data/.gitkeep
+/videos/**
+!/videos/.gitkeep
+/logs/**
+!/logs/.gitkeep
 
 # --- Local rig configuration and benchmark output ---
 /config.local.yaml
@@ -92,11 +67,14 @@ firmware/esp32s3_gimbal/compile_commands.json
 !.env.example
 firmware/**/*.env
 !firmware/**/*.env.example
+*.private
+agent-token
 
 # --- Tooling caches ---
 .ruff_cache/
 .mypy_cache/
 .codex_tools/
+/.gsd/CODEBASE.md
 /.gsd/worktrees/
 local.properties
 
@@ -109,7 +87,6 @@ android/**/*.aab
 
 # --- Large/ephemeral artifacts ---
 backup_pre_refactor_*.tar
-calibration_data/*.png
 plans/
 /.codex_runtime_screen*.png
 

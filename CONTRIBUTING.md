@@ -1,21 +1,21 @@
 # Contributing
 
-Thanks for your interest in the Vision Gimbal Tracker. This project targets
+Thanks for your interest in TaffTracker. This project targets
 low-latency real-time operation, so changes must preserve or improve the
 measured performance envelope for the same input, host and engine. Report
 clock domains and processing percentiles; do not infer physical servo latency.
 
 ## Setup
 
-1. Python 3.12 exactly (see `.python-version`).
-2. Create an isolated environment, then `pip install -r requirements-dev.txt`.
-3. `pip install --no-deps -e .` and `python scripts/check.py`.
-4. `pre-commit install` to enable format/lint hooks on every commit.
+1. Set up Python 3.12 and the software profile using the
+   [installation guide](docs/INSTALL.md#2-clone-and-set-up-python).
+2. Put GCC or Clang on PATH for the firmware host tests.
+3. Run `python scripts/check.py` with the software environment active.
+4. To enable commit hooks, run `pre-commit install` from that environment.
 
-Optional for GPU-dependent features (TensorRT inference, real-time run):
-use the separate locked GPU profile described in `docs/INSTALL.md`.
-Keep an existing working GPU environment until its replacement passes playback.
-The software tests and `python -m src.gui.app --demo` need no CUDA.
+Use the [GPU profile](docs/INSTALL.md#4-export-tensorrt-engines-on-the-playback-host)
+for TensorRT work. Keep a working GPU environment until its replacement
+passes playback on the target rig.
 
 ## Running tests
 
@@ -48,10 +48,6 @@ fresh local directory under `runs/` each time. Keep inputs,
 per-rig settings, and run outputs local. Compare runs using the same clip,
 config, duration, and host, then submit a production change separately with
 a regression check. See the [benchmark commands](docs/TUNING.md#offline-playback-and-benchmarks).
-
-```bash
-python scripts/check.py
-```
 
 ## Commit convention
 
@@ -86,12 +82,29 @@ These invariants must not be broken without explicit discussion:
 - Source geometry travels with each frame; transformed images keep physical camera axes.
 - One transport writer owns sequence numbers, sends, and closure. No PID file authorizes killing.
 
-Ruff 0.15.13 is the sole formatter/linter. `scripts/check.py` enforces the
+Ruff is the Python formatter and linter. `scripts/check.py` enforces the
 explicit mypy boundary list in `pyproject.toml`; legacy modules are not claimed
-fully typed. Expand that list as boundaries are repaired. Dependencies belong
-in `pyproject.toml`; regenerate `uv.lock` and exported requirements together.
+fully typed. Expand that list as boundaries are repaired.
 
 See `AGENTS.md` for the full list.
+
+## Maintaining dependencies
+
+Edit `pyproject.toml`, then use the pinned `uv` version from the
+[installation guide](docs/INSTALL.md#2-clone-and-set-up-python) to update
+the lock and regenerate the pip exports. If `uv` on PATH is missing or
+differs from the pin, use the tooling environment's executable.
+
+```bash
+uv lock
+uv export --locked --no-dev --no-hashes --no-emit-project -o requirements.txt
+uv export --locked --no-dev --extra dev --extra gui --no-hashes --no-emit-project -o requirements-dev.txt
+uv export --locked --no-dev --extra gpu --extra gui --no-hashes --no-emit-project --emit-index-url -o requirements-gpu.txt
+uv lock --check
+```
+
+Sync the changed profile and rerun its checks. GPU dependency changes need
+engine export and playback on the target GPU before they are validated for use.
 
 ## Reporting a security issue
 

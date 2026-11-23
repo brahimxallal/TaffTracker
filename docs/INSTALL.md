@@ -1,6 +1,7 @@
 # Installation Guide
 
-End-to-end setup for **Vision Gimbal Tracker**: Python/TensorRT pipeline + ESP32-S3 firmware + camera calibration.
+Set up the TaffTracker desktop demo, TensorRT runtime, cameras, and ESP32-S3
+firmware.
 
 The software demo and tests run without a GPU, camera or ESP32. Real inference
 and hardware validation use separate installation profiles and checks.
@@ -12,13 +13,16 @@ and hardware validation use separate installation profiles and checks.
 ### PC side
 | Component | Version | Notes |
 |---|---|---|
-| OS | Windows 10/11 or Linux x86_64 | Developed on Windows 10 |
+| OS | Windows AMD64 or Linux x86_64 | Locked dependency profiles |
 | GPU | NVIDIA, compute 7.5+ | Tested on GTX 1650 SUPER |
 | CUDA | Match the selected TensorRT and PyTorch builds | Required for real inference/playback, not the demo |
 | TensorRT | 10.x | `python -c "import tensorrt; print(tensorrt.__version__)"` |
 | Python | 3.12 exactly | See `.python-version` |
-| Git | 2.40+ | |
+| Git | | Required to clone the checkout |
 | C compiler | GCC or Clang on PATH | Required by firmware host tests in the software suite |
+
+On Debian or Ubuntu, install `libegl1` and `libopengl0` if Qt reports missing
+OpenGL libraries. The interactive demo also needs a desktop session.
 
 ### Hardware
 - USB camera or phone-as-webcam (1080p60 recommended)
@@ -32,74 +36,42 @@ and hardware validation use separate installation profiles and checks.
 
 ---
 
-## 2. Clone & Python environment
+## 2. Clone and set up Python
 
-```bash
-git clone https://github.com/brahimxallal/TaffTracker.git
-cd TaffTracker
-python -m venv .venv
-# Windows
-.venv\Scripts\activate
-# Linux
-source .venv/bin/activate
-
-pip install -r requirements-dev.txt
-pip install --no-deps -e .
-pre-commit install        # optional: auto-format on commit
-```
-
-Verify the environment:
-```bash
-python scripts/check.py
-python -m src.gui.app --demo
-```
-
-For distribution checks, `python -m build` creates the wheel and source
-distribution. Install the wheel with `requirements.txt` in a separate Python
-3.12 environment. From outside the checkout, run that environment's Python
-with `-I /absolute/path/to/checkout/scripts/verify_package.py` to verify the
-installed package through its actual software demo process graph.
-
-`requirements*.txt` are generated compatibility exports. `pyproject.toml` and
-`uv.lock` are authoritative. To manage locked environments without a global tool
-install, create a separate tooling environment (Python 3.12):
+Follow the [desktop demo quick start](../README.md#try-the-desktop-demo) for
+the pip setup. To sync directly from `uv.lock`, clone the repository and run
+these PowerShell commands from its root. The tooling environment keeps the
+pinned version of `uv` independent of your system tools.
 
 ```powershell
-python -m venv .codex_tools/tooling
-.codex_tools/tooling/Scripts/python -m pip install uv==0.13.9
-.codex_tools/tooling/Scripts/uv sync --locked --extra dev --extra gui
-.codex_tools/tooling/Scripts/uv run --no-sync python scripts/check.py
-```
-
-On Linux substitute `bin/` for `Scripts/`. Core software dependencies do not
-include CUDA, TensorRT, PyTorch or Ultralytics. `gui` adds PySide6. `export` adds
-CPU model/ONNX tooling; TensorRT engine export requires `gpu`. Those accelerator
-profiles are mutually exclusive. Do not enable system site packages.
-
-If `.venv` already contains a working GPU installation, keep it and use a separate
-software environment:
-
-```powershell
+py -3.12 -m venv .codex_tools/tooling
+.\.codex_tools\tooling\Scripts\python.exe -m pip install uv==0.13.9
 $env:UV_PROJECT_ENVIRONMENT = '.venv-software'
-.codex_tools/tooling/Scripts/uv sync --locked --extra dev --extra gui
+.\.codex_tools\tooling\Scripts\uv.exe sync --locked --extra dev --extra gui
 Remove-Item Env:UV_PROJECT_ENVIRONMENT
-.venv-software/Scripts/python scripts/check.py
-.venv-software/Scripts/python -m src.gui.app --demo
+.\.venv-software\Scripts\python.exe -m src.gui.app --demo
 ```
 
-After intentionally changing dependencies, run `uv lock` and regenerate the
-compatibility exports (use the tooling executable above when it is not on PATH):
+On Linux, run the equivalent commands from the checkout.
 
 ```bash
-uv export --locked --no-dev --no-hashes --no-emit-project -o requirements.txt
-uv export --locked --no-dev --extra dev --extra gui --no-hashes --no-emit-project -o requirements-dev.txt
-uv export --locked --no-dev --extra gpu --extra gui --no-hashes --no-emit-project --emit-index-url -o requirements-gpu.txt
+python3.12 -m venv .codex_tools/tooling
+.codex_tools/tooling/bin/python -m pip install uv==0.13.9
+UV_PROJECT_ENVIRONMENT=.venv-software .codex_tools/tooling/bin/uv sync --locked --extra dev --extra gui
+.venv-software/bin/python -m src.gui.app --demo
 ```
 
-The `uv.lock` contains artifact hashes; pip exports pin versions. The locked
-platforms are Windows AMD64 and Linux x86_64 with Python 3.12.
-The legacy `requirements.lock` filename forwards to the GPU export; it is no
-longer a separately maintained package snapshot.
+The software profile runs separately from any existing GPU installation.
+Core dependencies omit CUDA, TensorRT, PyTorch, and Ultralytics. The
+`gui` extra adds Qt, `export` adds CPU model and ONNX tooling, and
+`gpu` enables TensorRT runtime and engine export. Choose one of `export`
+and `gpu` per environment.
+
+`pyproject.toml` declares dependencies, `uv.lock` pins resolved artifacts,
+and `requirements*.txt` are generated pip exports. The legacy
+`requirements.lock` points to the GPU export. See
+[maintaining dependencies](../CONTRIBUTING.md#maintaining-dependencies) for the
+regeneration commands.
 
 ---
 
@@ -114,30 +86,33 @@ models/
     └── best.pt                       # 24-keypoint dog pose (custom-trained)
 ```
 
-Use your own Ultralytics-exported weights. Any `.pt` file with a matching keypoint schema works.
+Use Ultralytics-compatible pose weights for the selected target. Match the
+keypoint layout and ordering as well as the count.
 
 ---
 
 ## 4. Export TensorRT engines on the playback host
 
 Create a separate GPU environment and retain any working installation. The
-initial candidate pins PyTorch 2.12.0/cu132, TensorRT 10.16.1.11/cu13 and
-cuda-python 13.2.0, matching the inspected rig's installed versions. Resolution
-is reproducible; compatibility still requires actual deserialization and playback
-on the target GPU. Check NVIDIA's [support matrix](https://docs.nvidia.com/deeplearning/tensorrt/latest/getting-started/support-matrix.html).
+lock pins the GPU stack. Verify that the selected build can deserialize the
+engine and play a local clip on the target GPU. See NVIDIA's
+[TensorRT support matrix](https://docs.nvidia.com/deeplearning/tensorrt/latest/getting-started/support-matrix.html).
 
 For PowerShell, select a separate environment before syncing:
 
 ```powershell
 $env:UV_PROJECT_ENVIRONMENT = '.codex_tools/gpu-venv'
-.codex_tools/tooling/Scripts/uv sync --locked --extra gpu --extra gui
+.\.codex_tools\tooling\Scripts\uv.exe sync --locked --extra gpu --extra gui
 Remove-Item Env:UV_PROJECT_ENVIRONMENT
-.codex_tools/gpu-venv/Scripts/python -m src.main --help
+. .\.codex_tools\gpu-venv\Scripts\Activate.ps1
 ```
 
-Alternatively, create an isolated venv and install `requirements-gpu.txt`, then
-install this project with `pip install --no-deps -e .`. Check the selected
-interpreter's GPU access before exporting:
+Use the tooling environment from [the Python setup](#2-clone-and-set-up-python).
+On Linux, set `UV_PROJECT_ENVIRONMENT=.codex_tools/gpu-venv` for the tooling
+`uv sync` command, then run `source .codex_tools/gpu-venv/bin/activate`.
+Alternatively, install `requirements-gpu.txt` in a separate Python 3.12
+environment and run `python -m pip install --no-deps -e .` there.
+Check the active interpreter before exporting.
 
 ```bash
 python -c "import torch, tensorrt; print(torch.cuda.is_available(), torch.version.cuda, tensorrt.__version__)"
@@ -161,6 +136,91 @@ Re-export when you change:
 - GPU (engines are not portable across GPUs)
 - TensorRT version
 - Model weights
+
+### Live camera and desktop controls
+
+On Windows, use `launch.bat` for the menu. With the PowerShell GPU
+environment from the previous section, select its interpreter and run one of
+the actions below.
+
+```powershell
+$env:TAFF_PYTHON = (Resolve-Path .\.codex_tools\gpu-venv\Scripts\python.exe).Path
+.\launch.bat check                           # Check the environment and serial ports
+.\launch.bat human --no-comm                 # Preview live human tracking
+.\launch.bat human --comm serial --serial-port COM4  # USB serial only
+.\launch.bat gui                             # Open desktop controls, then press Start
+```
+
+Replace `COM4` with your device's port. With automatic selection, the
+launcher can use a single connected native Espressif USB device when the
+configured port is unavailable. Live tracking actions check GPU imports,
+CUDA availability, and the selected model's engine before starting. Use
+`launch.bat demo` for synthetic input. The launcher checks
+`TAFF_PYTHON` before the checkout's `.venv` and keeps that environment intact.
+Run `Remove-Item Env:TAFF_PYTHON` to clear the override in PowerShell.
+
+On Linux, with the GPU environment active, preview a camera by passing its
+index. Add `--source-backend scrcpy` to use the scrcpy config instead.
+
+```bash
+python -m src.main --mode camera --target human --source 0 --no-comm
+```
+
+Set up your camera, servo power, and USB or Wi-Fi transport before enabling
+gimbal output. Auxiliaries start disarmed. Use `--no-comm` while checking
+the camera and tracking. To keep rig-specific settings local, copy the full
+`config.yaml` to `config.local.yaml`, edit the copy, and pass
+`--config config.local.yaml`.
+
+### Android camera via scrcpy
+
+For Windows preview, download `scrcpy-win64-v5.0.1.zip` from the
+[scrcpy 5.0.1 Windows bundle](https://github.com/Genymobile/scrcpy/releases/tag/v5.0.1)
+and extract its `scrcpy-win64-v5.0.1` directory into `.codex_tools` in the
+checkout. Keep the client, `adb.exe`, and `scrcpy-server` directly in that
+directory. If installed elsewhere, set
+`scrcpy.scrcpy_dir` in your local config. Direct tracking uses ADB and the
+matching server and decodes the stream with PyAV. Native preview needs the
+software Python environment and uses hardware decoding when available.
+
+Use an Android 12+ phone with camera support. For wireless operation, enable
+Wireless debugging and [pair the phone with ADB](https://developer.android.com/tools/adb#connect-to-a-device-over-wi-fi).
+Discovery uses the phone's mDNS service on the local network and waits up to
+`scrcpy.connect_timeout_s` (15 seconds by default). Use
+`scrcpy.tcpip_target` for an explicit IP and port if mDNS is unavailable.
+The default `connection_mode: auto` prefers USB. Use `tcpip` to require
+wireless or `usb` to skip network discovery. Use `adb_serial` to choose
+between connected phones. If the connection drops during tracking, TaffTracker
+tries to reconnect to the same phone.
+
+```powershell
+$env:TAFF_PYTHON = (Resolve-Path .\.venv-software\Scripts\python.exe).Path
+.\launch.bat scrcpy modes
+.\launch.bat scrcpy benchmark
+.\launch.bat scrcpy --fps 60 --size 1920x1080
+
+$env:TAFF_PYTHON = (Resolve-Path .\.codex_tools\gpu-venv\Scripts\python.exe).Path
+.\launch.bat human --source-backend scrcpy --no-comm
+Remove-Item Env:TAFF_PYTHON
+```
+
+Set the interpreter paths to match your environments. If using a local
+config, pass `--config config.local.yaml` to both preview and tracking. The
+`scrcpy` section configures both paths. The shipped profile selects the
+highest reported mode from 60 to 120 FPS at 1280×720 with H.264 at 16 Mbps.
+The `--fps` and `--size` switches apply to preview only. Use
+`camera_auto_fps: false`, `camera_fps`, and `camera_high_speed` for a known
+mode your phone omits from its report. Close the preview before tracking
+with the same phone camera.
+
+The 20-second preview benchmark saves numeric results in
+`logs/scrcpy-benchmark.json`, including decoded, rendered, and display-skipped
+FPS. After warm-up, preview rejects a five-second decoded average below
+59.5 FPS. Direct tracking also stops on sustained sub-60 delivery or more
+than 250 ms of newly accumulated backlog. Use hardware measurements for
+unique sensor exposures or end-to-end latency.
+See the upstream [camera modes](https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/camera.md)
+and [video options](https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/video.md).
 
 ---
 
@@ -220,45 +280,52 @@ about 61.93°. Select and calibrate the lens used during tracking.
 
 ---
 
-## 6. Firmware: flash the ESP32-S3
+## 6. Firmware build and flash
 
-### 6.1 WiFi credentials
-```bash
-cp firmware/esp32s3_gimbal/wifi_secrets.env.example firmware/esp32s3_gimbal/wifi_secrets.env
-# then edit the two lines
-```
-`wifi_secrets.env` is gitignored. Keep it local and review what any build or
-deployment service receives; Git ignore rules alone are not a privacy boundary.
+### Optional Wi-Fi configuration
 
-### 6.2 Build + flash
+For Wi-Fi, copy `wifi_secrets.env.example` to `wifi_secrets.env` in the
+firmware directory and fill in the values locally. The destination is
+gitignored. USB serial works without Wi-Fi configuration.
 
-For a compile-only check from the repository root, run
-`python scripts/build_firmware.py` with PlatformIO 6.2.0 on PATH, or pass
-`--pio /path/to/pio`. This check skips local Wi-Fi loading, never uploads,
-and sets `PLATFORMIO_CORE_DIR=C:\PIO` on Windows. The VS Code firmware tasks
-remain the normal interactive build/upload/monitor entry points.
+### Compile and upload
 
-```bash
-cd firmware/esp32s3_gimbal
-pio run -t upload --upload-port COM4        # Windows
-pio run -t upload --upload-port /dev/ttyACM0  # Linux
-```
-On boot the firmware loads saved NVS offsets when present, otherwise it uses compile-time defaults. Watch the serial console (`pio device monitor`) to confirm USB/WiFi startup and control-loop health.
+Run `python scripts/build_firmware.py` from the repository root with
+PlatformIO 6.2.0 on PATH, or pass `--pio /path/to/pio`. The compile-only check
+skips local Wi-Fi loading and uses `C:\PIO` as PlatformIO's core directory
+on Windows.
+
+On Windows, use the VS Code **Firmware: Build**, **Firmware: Upload**, and
+**Firmware: Monitor** tasks. The launcher uses those same task definitions.
+With the board connected, run `.\launch.bat firmware upload --dry-run` to
+inspect the command and confirm the port before uploading. For a command
+preview without a board, use `.\launch.bat firmware build --dry-run`.
+Keep the checkout path free of spaces for ESP-IDF.
+
+On Linux, run `pio run -t upload --upload-port /dev/ttyACM0` from
+`firmware/esp32s3_gimbal`, replacing the device path with your serial device.
+Use `pio device monitor --port /dev/ttyACM0` to check USB, Wi-Fi, and
+control-loop startup. On boot the firmware loads saved NVS offsets when
+present.
 
 **Troubleshooting:**
 - `Error: Unable to find platform 'espressif32'` → `pio pkg install -g --platform espressif32`
-- Use `PLATFORMIO_CORE_DIR=C:\PIO`, `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` on Windows. ESP-IDF also requires a project path without spaces; changing only the core directory does not repair a spaced project path.
+- For manual PlatformIO commands on Windows, set `PLATFORMIO_CORE_DIR` to
+  `C:\PIO`, `PYTHONUTF8` to `1`, and `PYTHONIOENCODING` to `utf-8`.
 - ESP32 reboots in a loop → check servo power supply is separate from the USB 5 V rail.
 
 ---
 
 ## 7. Local video playback
 
-Use a local clip you can identify again, such as a synthetic video with a
-visible frame counter. Replace the sample filename with its actual path.
+After exporting the engine, use a local clip or generate a synthetic input
+from the checkout. The generator requires a new output path. Use the synthetic
+clip to check playback and timing. Use a clip with the target visible to
+evaluate detection and tracking.
 
 ```bash
-python -m src.main --mode video --target human --source "videos/numbered.avi" --config config.yaml --no-comm
+python -m tools.benchmarks.make_numbered_clip
+python -m src.main --mode video --target human --source "videos/pacing-numbered-30fps.avi" --config config.yaml --no-comm
 ```
 
 This command uses the selected TensorRT engine, opens the local video,

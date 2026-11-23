@@ -91,8 +91,8 @@ neither proves device receipt. Clipping counts cover packet-encoder clamps only.
 ## Bounded detector scheduling
 
 `tracking.inference_schedule.detector_locked_stride: 1` runs the detector on
-every frame. A higher stride permits prediction only while an accepted target
-measurement is fresh, its projected angular uncertainty stays within
+every processed frame. A higher stride permits prediction while an accepted
+target measurement is fresh, its projected angular uncertainty stays within
 `prediction_max_uncertainty_deg`, and a small image region supports the expected
 motion. Lock changes, geometry changes, nonmonotonic timestamps, poor image
 features or large motion residuals force a detector refresh.
@@ -121,13 +121,14 @@ host-read-to-encode time, and caps the total at `predictive_lead_max_s` (0.1 s).
 It suppresses lead when measurement age or uncertainty is missing, nonfinite,
 or exceeds `predictive_lead_max_measurement_age_ms` (120 ms) or
 `predictive_lead_max_std_px` (30 pixels). The measurement-age check includes
-elapsed host processing time. Lead applies only above the existing 30 deg/s
-motion threshold. This mode does not measure sensor exposure, phone decoding
-or physical servo delay; validate it on the rig before enabling it.
+elapsed host processing time. Lead applies only when the angular speed used by
+the controller exceeds 30 deg/s. Validate sensor exposure, phone decoding and
+physical servo delay separately on the rig before enabling this mode.
 
-The fix is `src/output/velocity_smoother.py` — an EMA + deadband filter
-that runs on the velocity *before* the lead multiplication. Disabled by
-default so existing deployments are bit-identical until you opt in.
+The velocity smoother (`src/output/velocity_smoother.py`) applies an EMA,
+deadband and optional slew cap to each angular velocity component before the
+speed threshold and lead calculation. The checked-in `config.yaml` enables it.
+The dataclass default is disabled.
 
 ### Activation procedure
 
@@ -135,10 +136,10 @@ default so existing deployments are bit-identical until you opt in.
    ```bash
    python -m tools.benchmarks.analyze_velocity_smoother
    ```
-   Read the recommended `alpha` and `deadband_dps`. The defaults in
-   `config.yaml` are already set to the analyzer's recommendation; only
-   change them if your scene's typical motion differs from the script's
-   defaults (slow target with HF noise + occasional spikes). Example:
+   The analyzer recommends an `alpha` and `deadband_dps` for a synthetic
+   velocity trace. Compare those candidates with your current settings before
+   tuning on the rig. Use `--alpha-grid` and `--deadband-grid` to include other
+   candidates. The analyzer leaves the slew cap off. Example traces:
    ```bash
    # Mostly fast targets:
    python -m tools.benchmarks.analyze_velocity_smoother --drift-amp 200 --drift-period 1.0
@@ -154,12 +155,13 @@ default so existing deployments are bit-identical until you opt in.
    In `fixed` mode, `predictive_lead_s == 0` disables lead. In `measured_host`
    mode, measured host age can still produce a positive lead horizon.
 
-3. **Enable the smoother**:
+3. **Set the smoother parameters**. The following are the checked-in values:
    ```yaml
    servo_control:
      velocity_smoother_enabled: true
-     velocity_smoother_alpha: 0.5         # from analyzer
-     velocity_smoother_deadband_dps: 5.0  # snap-to-zero floor for static targets
+     velocity_smoother_alpha: 0.45
+     velocity_smoother_deadband_dps: 6.0
+     velocity_smoother_slew_dps_per_s: 1800.0
    ```
 
 4. **Run the live pipeline** and watch for:
@@ -175,9 +177,8 @@ default so existing deployments are bit-identical until you opt in.
 
 ### Reverting
 
-Set `velocity_smoother_enabled: false` and restart. The lead path goes
-back to using the raw velocity and behavior matches the pre-smoother
-build exactly.
+Set `velocity_smoother_enabled: false` and restart to use raw angular velocity
+for the speed threshold and lead calculation.
 
 ---
 
@@ -228,22 +229,12 @@ Set `gpu_preprocess: false` and restart.
 
 ## 3. ESP32 firmware lead compensation (separate from PC lead)
 
-The firmware has its own lead-compensation path in
-`firmware/esp32s3_gimbal/src/control_task.c`. It is currently
-**DISABLED** because earlier live tuning (Phase Q) showed it amplified
-PC-side velocity noise into servo jitter.
-
-The PC-side velocity smoother (Section 1 above) addresses that root
-cause. Re-enabling firmware lead is a future change that requires:
-
-1. PC-side smoother enabled and validated for at least one full test
-   session.
-2. Firmware change to set the lead time non-zero.
-3. Re-flash and re-test, watching for the same jitter symptoms that
-   triggered the original disable.
-
-Keep firmware lead disabled until replay and rig measurements justify another
-lead stage. Host lead and firmware lead must be evaluated together.
+Firmware lead compensation is disabled by `LEAD_COMP_ENABLED` in
+`firmware/esp32s3_gimbal/include/config.h`. The optional stage in
+`control_task.c` filters estimated angular acceleration with `LEAD_COMP_ALPHA`
+and applies `LEAD_COMP_GAIN` as a feedforward gain. Evaluate host smoothing
+and lead on the rig before enabling the firmware stage. Rebuild, flash and
+measure the combined response, including jitter and overshoot.
 
 ---
 
@@ -259,8 +250,9 @@ lead stage. Host lead and firmware lead must be evaluated together.
 | PC-side velocity smoother enable | `servo_control.velocity_smoother_enabled` | true / false |
 | PC-side smoother alpha | `servo_control.velocity_smoother_alpha` | 0.45 / 0.4 |
 | PC-side smoother deadband | `servo_control.velocity_smoother_deadband_dps` | 6.0 / 5.0 dps |
+| PC-side smoother slew cap | `servo_control.velocity_smoother_slew_dps_per_s` | 1800.0 / 0.0 dps/s (0 disables the cap) |
 | GPU letterbox | `runtime.gpu_preprocess` | false |
-| Firmware lead | `LEAD_COMPENSATION_*` in `control_task.c` | disabled |
+| Firmware lead | `LEAD_COMP_ENABLED` in `firmware/esp32s3_gimbal/include/config.h` | disabled |
 
 These values preserve the existing local tuning; they are not universal hardware
 recommendations. Restart after changing configuration. Quality-bit semantics and
