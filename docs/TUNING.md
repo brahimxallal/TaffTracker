@@ -88,6 +88,29 @@ neither proves device receipt. Clipping counts cover packet-encoder clamps only.
 
 ---
 
+## Measure end-to-end latency with a phone
+
+The host reports exclude camera exposure, servo response and the physical
+start of motion. To measure the whole chain once on your rig, film it with
+a phone's slow-motion mode:
+
+1. Place the phone so one frame shows both the person being tracked and the
+   gimbal. Use 240 fps if the phone offers it; each frame is then about
+   4.2 ms.
+2. Run live tracking with the transport you want to measure (USB serial or
+   Wi-Fi UDP) and note the camera, engine, host and `config.yaml` settings.
+3. Have the person make a sudden sideways step from standing still.
+4. In the clip, count frames from the first frame where the person moves to
+   the first frame where the gimbal moves. Multiply by the frame time.
+5. Repeat at least 10 times and report the median and the range. Each
+   reading is uncertain by about one frame.
+
+This number covers camera exposure, capture, inference, transport, firmware
+smoothing and the servo's start of motion together. Quote it with the rig
+details from step 2, and keep it separate from the host processing figures.
+
+---
+
 ## Bounded detector scheduling
 
 `tracking.inference_schedule.detector_locked_stride: 1` runs the detector on

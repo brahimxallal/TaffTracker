@@ -1,5 +1,5 @@
 # ============================================================
-#  Vision Gimbal Tracker — Runtime Configuration
+#  TaffTracker — Runtime Configuration
 # ============================================================
 # Edit this file to configure the tracker without code changes.
 # CLI arguments override values set here.
