@@ -8,7 +8,7 @@ not backported.
 ## Reporting a vulnerability
 
 Please email **brahimxallal@gmail.com** with the subject line
-`[SECURITY] vision-gimbal-tracker`. Do **not** open a public GitHub issue
+`[SECURITY] TaffTracker`. Do **not** open a public GitHub issue
 for vulnerabilities.
 
 Include, if possible:
