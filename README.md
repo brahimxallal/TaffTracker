@@ -66,6 +66,9 @@ serial or Wi-Fi UDP. ESP32-S3 firmware, written in C on ESP-IDF and FreeRTOS,
 turns them into smooth servo motion in a 200 Hz control loop and keeps the
 gimbal safe when commands stop arriving.
 
+**Performance:** about 59 fps on a 1080p60 camera, with under 10 ms of
+PC-side latency from frame to command.
+
 The project is actively developed. A hardware rebuild with upgraded
 components and a new demo video are planned; see the [roadmap](#roadmap).
 
@@ -220,7 +223,7 @@ use the [phone latency test](docs/TUNING.md#measure-end-to-end-latency-with-a-ph
 - [x] Android phone as a camera
 - [ ] Hardware rebuild with upgraded components
 - [ ] New demo video
-- [ ] Publish measured end-to-end latency for the new rig
+- [ ] Publish updated latency figures for the new rig
 - [ ] Occlusion-aware tracking that keeps estimating the target during short visual loss
 
 See the [open issues](https://github.com/brahimxallal/TaffTracker/issues) for proposed features and known issues.
