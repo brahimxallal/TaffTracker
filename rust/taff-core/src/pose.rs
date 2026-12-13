@@ -182,6 +182,7 @@ struct Weighted {
     y: f32,
     n: usize,
     mean_conf: f32,
+    inliers: [bool; MAX_KEYPOINTS],
 }
 
 fn weighted_centroid(
@@ -201,7 +202,7 @@ fn weighted_centroid(
             continue;
         }
         let [x, y, vis] = det.keypoints[k];
-        if vis > min_vis {
+        if vis > min_vis && vis.is_finite() && x.is_finite() && y.is_finite() {
             idx[n] = k;
             xs[n] = x;
             ys[n] = y;
@@ -237,22 +238,21 @@ fn weighted_centroid(
         }
         let mut dd = d;
         let mad = median_in_place(&mut dd[..n]);
-        if mad >= 1e-6 {
-            let thr = cfg.mad_scale * mad;
-            let mut any = false;
-            for i in 0..n {
-                keep[i] = d[i] <= thr;
-                any |= keep[i];
-            }
-            if !any {
-                keep = [true; MAX_KEYPOINTS];
-            }
+        // A majority of coincident landmarks still rejects a distant outlier.
+        let thr = (cfg.mad_scale * mad).max(1e-6);
+        for i in 0..n {
+            keep[i] = d[i] <= thr;
+        }
+        if !keep[..n].contains(&true) {
+            keep = [true; MAX_KEYPOINTS];
         }
     }
 
     let (mut sx, mut sy, mut sw, mut m) = (0f32, 0f32, 0f32, 0usize);
+    let mut inliers = [false; MAX_KEYPOINTS];
     for i in 0..n {
         if keep[i] {
+            inliers[idx[i]] = true;
             sx += xs[i] * cs[i];
             sy += ys[i] * cs[i];
             sw += cs[i];
@@ -262,7 +262,7 @@ fn weighted_centroid(
     if m == 0 || sw < 1e-9 {
         return None;
     }
-    Some(Weighted { x: sx / sw, y: sy / sw, n: m, mean_conf: sw / m as f32 })
+    Some(Weighted { x: sx / sw, y: sy / sw, n: m, mean_conf: sw / m as f32, inliers })
 }
 
 /// Aim point for one detection.
@@ -289,7 +289,7 @@ pub fn aim_point(
     ) {
         let (mut hx, mut hy) = (h.x, h.y);
         if let Some(ni) = schema.nose {
-            if ni < det.num_keypoints {
+            if ni < det.num_keypoints && h.inliers[ni] {
                 let [nx, ny, nv] = det.keypoints[ni];
                 if nv > cfg.nose_priority_threshold {
                     let nb = cfg.nose_priority_blend;
@@ -349,6 +349,40 @@ mod tests {
         let a = aim_point(&d, &PoseSchema::human(), None, &PostprocessConfig::default());
         assert_eq!(a.source, AimSource::BoxFallback);
         assert!((a.x - 150.0).abs() < 1e-5 && (a.y - 145.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rejected_nose_cannot_pull_centroid_or_poison_next_frame() {
+        let cfg = PostprocessConfig::default();
+        for (nose, spread) in [
+            ([400.0, 400.0, 0.2], 5.0),
+            ([400.0, 400.0, 0.95], 5.0),
+            ([400.0, 400.0, 0.95], 0.0),
+            ([f32::NAN, 125.0, 0.95], 5.0),
+            ([400.0, 400.0, f32::INFINITY], 5.0),
+        ] {
+            let mut stab = KeypointStabilizer::new(cfg.conf_ema_alpha);
+            for kp in [nose, [150.0, 125.0, 0.95]] {
+                let d = det_with(&[
+                    (0, kp),
+                    (1, [150.0 - spread, 125.0, 0.9]),
+                    (2, [150.0 + spread, 125.0, 0.9]),
+                ]);
+                let a = aim_point(&d, &PoseSchema::human(), Some(&mut stab), &cfg);
+                assert!((a.x - 150.0).abs() < 1e-4 && (a.y - 125.0).abs() < 1e-4, "{a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inlier_nose_keeps_configured_priority() {
+        let d = det_with(&[(0, [150., 130., 0.9]), (1, [145., 125., 0.9]), (2, [155., 125., 0.9])]);
+        let cfg = PostprocessConfig::default();
+        let plain = PostprocessConfig { nose_priority_blend: 0.0, ..cfg };
+        let schema = PoseSchema::human();
+        let raw = aim_point(&d, &schema, None, &plain);
+        let a = aim_point(&d, &schema, None, &cfg);
+        assert!(a.y > raw.y && (a.y - (0.4 * raw.y + 0.6 * 130.)).abs() < 1e-4);
     }
 
     #[test]

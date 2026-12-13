@@ -226,7 +226,7 @@ impl PrimaryTracker {
         let high = keep.max(self.cfg.track_threshold);
         // Stage 1: confident detections vs predicted box.
         let mut m = self.best_match(dets, &pred, high, f32::INFINITY);
-        let mut recovered = false;
+        let mut reset_velocity = false;
         // Stage 2 (ByteTrack): weak detections, only for an existing lock.
         if m.is_none() && t.locked {
             m = self.best_match(dets, &pred, self.cfg.confidence_threshold.min(high), high);
@@ -234,13 +234,24 @@ impl PrimaryTracker {
                 t.weak += 1;
             }
         }
-        // OCR: compare against the last observation, shifted by ego-motion.
-        if m.is_none() && t.lost > 0 {
+        // Box velocity can lag a sudden start or reversal. With just one
+        // confident candidate, check the motion filter and last observation
+        // before declaring a gap. Keep the same overlap threshold.
+        if m.is_none() && t.locked && (t.lost > 0 || dets.len() == 1) {
             let mut lo = t.last_obs;
             lo[0] += t.obs_shift.0;
             lo[1] += t.obs_shift.1;
-            m = self.best_match(dets, &to_xyxy(&lo), self.cfg.confidence_threshold, f32::INFINITY);
-            recovered = m.is_some();
+            let score =
+                if t.lost == 0 { self.cfg.lock_acquire_confidence } else { self.cfg.confidence_threshold };
+            m = self.best_match(dets, &to_xyxy(&lo), score, f32::INFINITY);
+            if let (None, 0, [candidate], Some((x, y))) = (m, t.lost, dets, expected_center) {
+                let (cx, cy) = candidate.center();
+                if (cx - lo[0]).hypot(cy - lo[1]) <= self.cfg.reacquire_gate_widths * lo[2] {
+                    let expected = to_xyxy(&[x, y, t.s[2], t.s[3]]);
+                    m = self.best_match(dets, &expected, score, f32::INFINITY);
+                }
+            }
+            reset_velocity = m.is_some();
         }
         // Re-acquire by distance (locked tracks only): to the predictor's
         // expected position and to the last observation shifted by the
@@ -264,7 +275,6 @@ impl PrimaryTracker {
                 }
             }
             m = best.map(|(i, _)| (i, 0.0));
-            recovered = m.is_some();
         }
         let Some((i, _)) = m else {
             t.lost += 1;
@@ -302,15 +312,15 @@ impl PrimaryTracker {
         }
         t.last_obs = z;
         t.obs_shift = (0.0, 0.0);
-        if t.lost > 0 {
-            // A gap: the old image velocity is stale.
+        if t.lost > 0 || reset_velocity {
+            // A gap or reversal makes the old image velocity stale.
             t.s = z;
             t.v = [0.0; 4];
         }
         t.hits += 1;
         let was_lost = t.lost > 0;
         t.lost = 0;
-        let mut ev = if recovered || was_lost { AssocEvent::Recovered } else { AssocEvent::Matched };
+        let mut ev = if was_lost { AssocEvent::Recovered } else { AssocEvent::Matched };
         if !t.locked {
             if t.hits >= self.cfg.birth_min_hits && d.score >= self.cfg.lock_acquire_confidence {
                 t.locked = true;
@@ -359,6 +369,36 @@ mod tests {
         tr.step(&[det(100.0, 0.9)], (0.0, 0.0));
         let (_, i) = tr.step(&[det(400.0, 0.99), det(104.0, 0.8)], (0.0, 0.0));
         assert_eq!(i, Some(1));
+    }
+
+    #[test]
+    fn reversal_can_match_the_last_box_without_skipping_a_frame() {
+        let mut tr = PrimaryTracker::new(AssocConfig::default(), 640., 480.);
+        for x in [100., 125., 150., 175., 200.] {
+            tr.step(&[det(x, 0.9)], (0., 0.));
+        }
+        // After a reversal the motion forecast misses, but the last box
+        // still overlaps. A weak or ambiguous detection must not take over.
+        let reverse = det(165., 0.9);
+        assert_eq!(tr.clone().step(&[det(165., 0.5)], (0., 0.)).0, AssocEvent::Missing);
+        assert_eq!(tr.clone().step(&[reverse, det(160., 0.9)], (0., 0.)).0, AssocEvent::Missing);
+        assert_eq!(tr.step(&[reverse], (0., 0.)), (AssocEvent::Matched, Some(0)));
+        assert_eq!(tr.predicted_box(), Some(reverse.bbox));
+    }
+
+    #[test]
+    fn fast_motion_needs_a_nearby_prediction_and_a_strong_match() {
+        let mut tr = PrimaryTracker::new(AssocConfig::default(), 640., 480.);
+        for _ in 0..2 {
+            tr.step(&[det(100., 0.9)], (0., 0.));
+        }
+        let candidate = det(155., 0.9);
+        let hint = Some(candidate.center());
+        assert_eq!(tr.clone().step(&[candidate], (0., 0.)).0, AssocEvent::Missing);
+        assert_eq!(tr.clone().step_expected(&[det(155., 0.5)], (0., 0.), hint).0, AssocEvent::Missing);
+        let far = det(400., 0.95);
+        assert_eq!(tr.clone().step_expected(&[far], (0., 0.), Some(far.center())).0, AssocEvent::Missing);
+        assert_eq!(tr.step_expected(&[candidate], (0., 0.), hint), (AssocEvent::Matched, Some(0)));
     }
 
     #[test]

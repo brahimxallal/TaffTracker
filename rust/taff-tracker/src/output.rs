@@ -59,6 +59,8 @@ impl UdpSink {
     pub fn open(host: &str, port: u16, redundancy: u32) -> Result<Self> {
         let sock = UdpSocket::bind("0.0.0.0:0")?;
         sock.connect((host, port)).with_context(|| format!("udp {host}:{port}"))?;
+        // A congested Wi-Fi link must never stall capture or queue retries.
+        sock.set_nonblocking(true).context("nonblocking UDP")?;
         Ok(Self {
             sock,
             redundancy: redundancy.max(1),
@@ -90,13 +92,14 @@ pub fn open(
         "none" => Ok(Box::new(NullSink)),
         "serial" => Ok(Box::new(SerialSink::open(port, c.baud_rate)?)),
         "udp" => Ok(Box::new(UdpSink::open(&c.udp_host, c.udp_port, c.udp_redundancy)?)),
-        _ => match SerialSink::open(port, c.baud_rate) {
+        "auto" => match SerialSink::open(port, c.baud_rate) {
             Ok(s) => Ok(Box::new(s)),
             Err(e) => {
                 eprintln!("{e:#}; falling back to UDP");
                 Ok(Box::new(UdpSink::open(&c.udp_host, c.udp_port, c.udp_redundancy)?))
             }
         },
+        _ => anyhow::bail!("unknown output {channel:?}, expected none, serial, udp or auto"),
     }
 }
 
@@ -105,11 +108,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_channel_never_falls_through_to_hardware() {
+        assert!(open("udpp", &Default::default(), None).is_err());
+    }
+
+    #[test]
     fn udp_sink_delivers_redundant_copies() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let port = rx.local_addr().unwrap().port();
         let mut s = UdpSink::open("127.0.0.1", port, 2).unwrap();
+        // The peer has sent nothing. A nonblocking socket returns immediately.
+        s.sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        assert_eq!(s.sock.recv(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         let pkt = [0xBBu8; PACKET_V2_SIZE];
         s.send(&pkt).unwrap();
         let mut buf = [0u8; 64];

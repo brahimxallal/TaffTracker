@@ -119,33 +119,48 @@ mod onnx {
                 None => ort::init(),
             };
             let env = builder.with_name("taff").build()?;
+            if !matches!(provider, "auto" | "tensorrt" | "cuda" | "cpu") {
+                bail!("unknown provider {provider:?}, expected auto, tensorrt, cuda or cpu");
+            }
             let mut eps = Vec::new();
             if provider == "tensorrt" || provider == "auto" {
-                std::fs::create_dir_all(engine_dir).ok();
-                eps.push(
-                    ort::ep::TensorRT::default()
-                        .with_fp16(true)
-                        .with_engine_cache(true)
-                        .with_engine_cache_path(engine_dir)
-                        .with_timing_cache(true)
-                        .with_timing_cache_path(engine_dir)
-                        .build(),
-                );
+                std::fs::create_dir_all(engine_dir).context("creating TensorRT cache directory")?;
+                let trt = ort::ep::TensorRT::default()
+                    .with_fp16(true)
+                    .with_engine_cache(true)
+                    .with_engine_cache_path(engine_dir)
+                    .with_timing_cache(true)
+                    .with_timing_cache_path(engine_dir)
+                    .build();
+                eps.push(if provider == "tensorrt" { trt.error_on_failure() } else { trt });
             }
             if provider == "cuda" || provider == "tensorrt" || provider == "auto" {
-                eps.push(ort::ep::CUDA::default().build());
+                let cuda = ort::ep::CUDA::default().build();
+                eps.push(if provider == "cuda" { cuda.error_on_failure() } else { cuda });
             }
             let e = |e: ort::Error<_>| anyhow::anyhow!("onnx runtime: {e}");
-            let session = Session::builder(&env)?
+            let mut builder = Session::builder(&env)?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(e)?
                 .with_intra_threads(1)
                 .map_err(e)?
                 .with_execution_providers(eps)
-                .map_err(e)?
-                .commit_from_file(model)
-                .with_context(|| format!("loading {}", model.display()))?;
-            let input_name = session.inputs()[0].name().to_string();
+                .map_err(e)
+                .with_context(|| {
+                    format!("registering {provider} provider, check CUDA and ONNX Runtime DLLs")
+                })?;
+            if matches!(provider, "cuda" | "tensorrt") {
+                builder = builder.with_disable_cpu_fallback().map_err(e)?;
+            }
+            let session =
+                builder.commit_from_file(model).with_context(|| format!("loading {}", model.display()))?;
+            let input = session.inputs().first().context("model has no input")?;
+            let input_name = input.name().to_string();
+            let dims = input.dtype().tensor_shape().context("model input is not a tensor")?;
+            let expected = [1, 3, size as i64, size as i64];
+            if dims.len() != 4 || dims.iter().zip(expected).any(|(&dim, want)| dim > 0 && dim != want) {
+                bail!("model input {dims:?} does not match {expected:?}, check --imgsz or models.image_size");
+            }
             // Work out the output layout from its shape.
             let shape: Vec<i64> = match session.outputs()[0].dtype().tensor_shape() {
                 Some(s) => s.iter().copied().collect(),
@@ -161,7 +176,7 @@ mod onnx {
                 session,
                 input_name,
                 size: size as usize,
-                decoder: Decoder::new(layout, num_keypoints, conf, 0.7),
+                decoder: Decoder::new(layout, num_keypoints, conf, 0.45),
                 provider: provider.to_string(),
             })
         }
@@ -169,7 +184,7 @@ mod onnx {
 
     impl Detector for OnnxDetector {
         fn name(&self) -> String {
-            format!("onnx ({}, {:?})", self.provider, self.decoder.layout)
+            format!("onnx (provider request {}, {:?})", self.provider, self.decoder.layout)
         }
 
         fn detect(

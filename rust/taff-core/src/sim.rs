@@ -389,3 +389,45 @@ pub fn no_lead(mut cfg: TrackerConfig) -> TrackerConfig {
     cfg.output.lead_max_s = 0.0;
     cfg
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auto_ctl::AutoCtlConfig;
+
+    #[test]
+    fn delayed_camera_and_slow_servo_settle_after_a_dash() {
+        let cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        for seed in [7, 28, 42] {
+            let plant = PlantConfig {
+                pipeline_latency_s: 0.070,
+                servo_tau_s: 0.100,
+                fps: 30.,
+                settle_s: 7.,
+                seed,
+                ..Default::default()
+            };
+            let hold = run(Scenario::Dash, plant, cfg.clone());
+            assert!(hold.p95_deg < 0.5, "seed {seed}: {hold:?}");
+        }
+    }
+
+    #[test]
+    fn host_controller_reduces_framing_error_with_misses_and_occlusion() {
+        let cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        for fps in [30., 60.] {
+            for scenario in Scenario::ALL {
+                let plant = PlantConfig { fps, ..Default::default() };
+                let feedback = run(scenario, plant, no_lead(cfg.clone()));
+                let projected = run(scenario, plant, cfg.clone());
+                assert!(
+                    projected.rms_deg < feedback.rms_deg && projected.p95_deg < feedback.p95_deg,
+                    "{fps} Hz {scenario:?}: {projected:?} vs {feedback:?}"
+                );
+            }
+        }
+        // Final three seconds of Dash are a stationary hold at +30 degrees.
+        let hold = run(Scenario::Dash, PlantConfig { settle_s: 7., ..Default::default() }, cfg);
+        assert!(hold.p95_deg < 0.25, "{hold:?}");
+    }
+}

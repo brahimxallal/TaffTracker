@@ -10,6 +10,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod assoc;
+pub mod auto_ctl;
 pub mod camera;
 pub mod gimbal;
 pub mod imm;

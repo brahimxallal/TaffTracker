@@ -9,6 +9,7 @@
 //! returns home (STATE_CENTER), matching the `search:` section of config.yaml.
 
 use crate::assoc::{AssocConfig, AssocEvent, PrimaryTracker};
+use crate::auto_ctl::{AutoController, AutoCtlConfig, AutoInput, AutoPhase};
 use crate::camera::CameraModel;
 use crate::gimbal::{GimbalEstimator, GyroFusionConfig, ServoModelConfig};
 use crate::imm::{Imm, ImmConfig, UpdateOutcome};
@@ -97,6 +98,9 @@ pub struct TrackerConfig {
     pub gimbal_timing_sigma_s: f64,
     /// The same with fresh gyro samples (gyro sees the real motion).
     pub gimbal_timing_sigma_gyro_s: f64,
+    /// Camera-on-gimbal controller. Uses a bounded IMM reference on fresh,
+    /// reliable poses and incremental feedback otherwise.
+    pub auto_ctl: Option<AutoCtlConfig>,
 }
 
 impl Default for TrackerConfig {
@@ -114,6 +118,7 @@ impl Default for TrackerConfig {
             aim_sigma_px: 1.5,
             gimbal_timing_sigma_s: 0.006,
             gimbal_timing_sigma_gyro_s: 0.0015,
+            auto_ctl: None,
         }
     }
 }
@@ -160,6 +165,8 @@ pub struct TrackerCore {
     search_origin: Option<(i64, f64, f64)>,
     last_cmd: (f64, f64),
     last_confidence: f32,
+    auto: AutoController,
+    last_auto_ns: Option<i64>,
     /// Box centre minus aim point at the last match (px): the predictor tracks
     /// the aim point, association works on boxes.
     aim_to_box: (f32, f32),
@@ -183,6 +190,8 @@ impl TrackerCore {
             search_origin: None,
             last_cmd: (0.0, 0.0),
             last_confidence: 0.0,
+            auto: AutoController::new(),
+            last_auto_ns: None,
             aim_to_box: (0.0, 0.0),
         }
     }
@@ -234,6 +243,40 @@ impl TrackerCore {
         (dx as f32, dy as f32)
     }
 
+    /// Desired position in the base frame and the horizon used for lead.
+    fn projected_input(
+        &self,
+        ac: &AutoCtlConfig,
+        age_s: f64,
+        target: crate::imm::Estimate,
+    ) -> (AutoInput, f64) {
+        let o = self.cfg.output;
+        let tau = self.cfg.servo.tau_s;
+        let mut horizon = (age_s + o.actuation_lead_s).min(o.lead_max_s);
+        // Limit lead to one servo time constant of travel, including on reversals.
+        let speed = target.pan_vel.hypot(target.tilt_vel).to_degrees();
+        let max_offset = ac.slew_limit_dps * tau;
+        if speed * horizon > max_offset {
+            horizon = max_offset / speed;
+        }
+        // Scale back corrections when the observation is older than the
+        // model's response time. Full corrections can amplify servo lag.
+        let gain = if age_s > tau { tau / age_s } else { 1.0 };
+        let approach = |prev: f64, pos: f64, v: f64| {
+            let mut lead = v.to_degrees() * horizon;
+            // Suppress velocity noise during a stationary hold.
+            if lead.abs() < ac.deadband_deg {
+                lead *= lead.abs() / ac.deadband_deg;
+            }
+            prev + gain * (pos.to_degrees() + lead - prev)
+        };
+        let input = AutoInput::Projected {
+            pan_deg: approach(self.last_cmd.0, target.pan, target.pan_vel),
+            tilt_deg: approach(self.last_cmd.1, target.tilt, target.tilt_vel),
+        };
+        (input, horizon)
+    }
+
     /// One frame of detections. `now_ns` is when the packet will be written.
     pub fn step(&mut self, dets: &[Detection], timing: FrameTiming, now_ns: i64) -> StepOutput {
         let t_exp = timing.exposure_mid_ns;
@@ -256,13 +299,21 @@ impl TrackerCore {
         let mut measured = false;
         let mut confidence = 0.0f32;
         let mut aim_quality = 0.0f32;
+        let mut cam_err = None;
+        let mut reliable_pose = false;
+        let mut horizon = 0.0;
+        let mut agility = 0.0;
+        let o = self.cfg.output;
+        let age_s = (now_ns - t_exp) as f64 * 1e-9;
 
         if matches!(event, AssocEvent::Dropped | AssocEvent::Idle) && !self.assoc.is_locked() {
             self.stabilizer.reset();
         }
         if let Some(i) = idx {
             let d = &dets[i];
-            let a = aim_point(d, &self.cfg.schema, Some(&mut self.stabilizer), &self.cfg.postprocess);
+            // Commit the confidence history only if the motion filter accepts this pose.
+            let mut stabilizer = self.stabilizer.clone();
+            let a = aim_point(d, &self.cfg.schema, Some(&mut stabilizer), &self.cfg.postprocess);
             let (pp, pt) = self.cam.pixel_to_angle(a.x as f64, a.y as f64);
             let (gp, gt) = self.gimbal.angle_at(t_exp);
             let (rp, rt) = self.gimbal.rate_at(t_exp);
@@ -275,37 +326,52 @@ impl TrackerCore {
             let outcome = self.imm.update_with_extra_sigma(t_exp, gp + pp, gt + pt, extra);
             imm_outcome = Some(outcome);
             if outcome != UpdateOutcome::Gated {
+                self.stabilizer = stabilizer;
                 measured = true;
                 self.last_seen_ns = Some(t_exp);
                 self.search_origin = None;
+                cam_err = Some((pp.to_degrees(), pt.to_degrees()));
+                reliable_pose = matches!(a.source, AimSource::Head { high_quality: true })
+                    && d.score >= self.cfg.assoc.lock_keep_confidence;
+                aim_px = Some((a.x, a.y));
+                let (bx, by) = d.center();
+                self.aim_to_box = (bx - a.x, by - a.y);
+                confidence = d.score;
+                aim_quality = match a.source {
+                    AimSource::Head { high_quality: true } => 1.0,
+                    AimSource::Head { high_quality: false } => 0.7,
+                    AimSource::Body => 0.6,
+                    AimSource::BoxFallback => 0.4,
+                } * d.score;
+                self.last_confidence = d.score;
             }
-            aim_px = Some((a.x, a.y));
-            let (bx, by) = d.center();
-            self.aim_to_box = (bx - a.x, by - a.y);
-            confidence = d.score;
-            aim_quality = match a.source {
-                AimSource::Head { high_quality: true } => 1.0,
-                AimSource::Head { high_quality: false } => 0.7,
-                AimSource::Body => 0.6,
-                AimSource::BoxFallback => 0.4,
-            } * d.score;
-            self.last_confidence = d.score;
         } else if self.imm.is_initialized() {
             self.imm.coast_to(t_exp);
         }
 
         let unseen_s = self.last_seen_ns.map_or(f64::INFINITY, |t| (t_exp - t) as f64 * 1e-9);
         let locked = self.assoc.is_locked();
-        let o = self.cfg.output;
-        let mut horizon = 0.0;
-        let mut agility = 0.0;
-
-        let (phase, source, pan, tilt, vp, vt) = if self.imm.is_initialized()
+        let (phase, source, pan, tilt, vp, vt) = if let Some(ac) = self.cfg.auto_ctl {
+            let project = reliable_pose && o.actuation_lead_s > 0.0 && (0.0..o.lead_max_s).contains(&age_s);
+            let input = match cam_err {
+                Some(_) if project => {
+                    let target = self.imm.estimate().expect("accepted observation initializes the IMM");
+                    agility = target.agility;
+                    let (reference, lead_s) = self.projected_input(&ac, age_s, target);
+                    horizon = lead_s;
+                    reference
+                }
+                Some((pan_deg, tilt_deg)) => AutoInput::Measured { pan_deg, tilt_deg },
+                None if locked && unseen_s <= self.cfg.hold_time_s => AutoInput::Hold,
+                None => AutoInput::Lost,
+            };
+            self.auto_step(&ac, input, t_exp)
+        } else if self.imm.is_initialized()
             && (measured
                 || (locked && unseen_s <= self.cfg.hold_time_s)
                 || unseen_s <= self.cfg.search.start_after_s)
         {
-            horizon = (((now_ns - t_exp) as f64 * 1e-9) + o.actuation_lead_s).clamp(0.0, o.lead_max_s);
+            horizon = (age_s + o.actuation_lead_s).clamp(0.0, o.lead_max_s);
             let t_target = t_exp + (horizon * 1e9) as i64;
             let e = self.imm.predict_at(t_target).unwrap_or_default();
             agility = e.agility;
@@ -365,7 +431,8 @@ impl TrackerCore {
             target_acquired,
             confidence as f64,
             vp.hypot(vt),
-            matches!(imm_outcome, Some(UpdateOutcome::Recovered)) || event == AssocEvent::Recovered,
+            measured
+                && (matches!(imm_outcome, Some(UpdateOutcome::Recovered)) || event == AssocEvent::Recovered),
         );
         self.seq = self.seq.wrapping_add(1);
         let packet = TrackingPacketV2 {
@@ -395,6 +462,32 @@ impl TrackerCore {
             aim_px,
             agility,
         }
+    }
+
+    /// Return the limited command in the internal sign convention.
+    fn auto_step(
+        &mut self,
+        ac: &AutoCtlConfig,
+        input: AutoInput,
+        t_ns: i64,
+    ) -> (Phase, StateSource, f64, f64, f64, f64) {
+        let ((cp, ct), ap) = self.auto.step(ac, &self.cfg.search, input, t_ns, 1.0 / 30.0);
+        let (pan, tilt) = (cp * ac.pan_sign, ct * ac.tilt_sign);
+        let dt = match self.last_auto_ns {
+            Some(p) if t_ns > p => ((t_ns - p) as f64 * 1e-9).min(0.1),
+            _ => 0.0,
+        };
+        self.last_auto_ns = Some(t_ns);
+        let (vp, vt) =
+            if dt > 0.0 { ((pan - self.last_cmd.0) / dt, (tilt - self.last_cmd.1) / dt) } else { (0.0, 0.0) };
+        let (phase, src) = match ap {
+            AutoPhase::Tracking => (Phase::Tracking, StateSource::Measurement),
+            AutoPhase::Holding => (Phase::Coasting, StateSource::Prediction),
+            AutoPhase::Searching => (Phase::Searching, StateSource::Prediction),
+            AutoPhase::Home => (Phase::Home, StateSource::Center),
+            AutoPhase::Idle => (Phase::Idle, StateSource::Lost),
+        };
+        (phase, src, pan, tilt, vp, vt)
     }
 
     /// Expanding elliptical sweep around the last estimate.
@@ -475,5 +568,86 @@ impl TrackerCore {
             quality: QUALITY_FLAG_MANUAL,
             latency: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::STATE_PREDICTION;
+    use crate::sim::person_at;
+
+    fn frame(core: &mut TrackerCore, det: Detection, i: i64) -> StepOutput {
+        let exposure_mid_ns = i * 16_666_667;
+        let received_ns = exposure_mid_ns + 30_000_000;
+        core.step(&[det], FrameTiming { exposure_mid_ns, received_ns }, received_ns)
+    }
+
+    #[test]
+    fn projection_requires_a_fresh_high_quality_pose_and_positive_lead() {
+        let mut cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        cfg.assoc.birth_min_hits = 1;
+        let cam = CameraModel::from_hfov(1280, 720, 70.);
+        let det = person_at(640., 361.);
+        let check = |cfg: &TrackerConfig, d: Detection, age_ms: i64| {
+            let timing = FrameTiming { exposure_mid_ns: 0, received_ns: age_ms * 1_000_000 };
+            let out = TrackerCore::new(cfg.clone(), cam).step(&[d], timing, timing.received_ns);
+            assert_eq!(out.phase, Phase::Tracking);
+            out.horizon_s
+        };
+        assert!((check(&cfg, det, 30) - 0.078).abs() < 1e-8);
+        assert_eq!(check(&cfg, det, 140), cfg.output.lead_max_s);
+        assert_eq!(check(&cfg, det, 151), 0.);
+        assert_eq!(check(&cfg, Detection::new(det.bbox, 0.9), 30), 0.);
+        cfg.output.actuation_lead_s = 0.;
+        assert_eq!(check(&cfg, det, 30), 0.);
+    }
+
+    #[test]
+    fn motion_lead_is_bounded_on_fast_measurements() {
+        let ac = AutoCtlConfig::default();
+        let cfg = TrackerConfig { auto_ctl: Some(ac), ..Default::default() };
+        let max_offset = cfg.servo.tau_s * ac.slew_limit_dps;
+        let mut core = TrackerCore::new(cfg, CameraModel::from_hfov(1280, 720, 70.));
+        let mut saw_limit = false;
+        for i in 0..10 {
+            let out = frame(&mut core, person_at(640. + 24. * i as f32, 361.), i);
+            if out.phase == Phase::Tracking {
+                let e = core.imm.estimate().unwrap();
+                let distance = e.pan_vel.hypot(e.tilt_vel).to_degrees() * out.horizon_s;
+                assert!(distance <= max_offset + 1e-8);
+                saw_limit |= (distance - max_offset).abs() < 1e-8;
+            }
+        }
+        assert!(saw_limit);
+    }
+
+    #[test]
+    fn gated_pose_holds_command_and_preserves_the_last_accepted_offset() {
+        let cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        let mut core = TrackerCore::new(cfg, CameraModel::from_hfov(1280, 720, 70.));
+        let good = person_at(640., 361.);
+        for i in 0..30 {
+            frame(&mut core, good, i);
+        }
+        let before = frame(&mut core, good, 30);
+        let offset = core.aim_to_box;
+        // The box still matches but all landmarks jump together for one frame.
+        let mut bad = good;
+        bad.score = 0.7;
+        for p in &mut bad.keypoints[..5] {
+            p[0] += 260.;
+        }
+        let held = frame(&mut core, bad, 31);
+        assert_eq!(held.imm, Some(UpdateOutcome::Gated));
+        assert_eq!(held.phase, Phase::Coasting);
+        assert_eq!(held.packet.state & 3, STATE_PREDICTION);
+        assert_eq!(held.packet.confidence, before.packet.confidence);
+        assert_eq!(held.packet.quality, 0);
+        assert_eq!(held.aim_px, None);
+        assert_eq!(core.aim_to_box, offset);
+        assert_eq!((held.pan_deg, held.tilt_deg), (before.pan_deg, before.tilt_deg));
+        assert_eq!((held.pan_vel_dps, held.tilt_vel_dps), (0., 0.));
+        assert_eq!(frame(&mut core, good, 32).phase, Phase::Tracking);
     }
 }
