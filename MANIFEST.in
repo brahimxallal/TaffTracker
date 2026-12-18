@@ -1,6 +1,6 @@
 # The wheel contains the installed runtime. The source archive also contains
 # the authored tools and fixtures required to run repository verification.
-include config.yaml launch.bat requirements*.txt requirements.lock uv.lock
+include config.yaml launch.bat setup.bat setup.ps1 setup.sh requirements*.txt requirements.lock uv.lock
 include AGENTS.md CONTRIBUTING.md SECURITY.md .python-version .pre-commit-config.yaml
 recursive-include docs *.md
 recursive-include tests *.py *.json *.properties

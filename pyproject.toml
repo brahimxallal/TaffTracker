@@ -114,6 +114,7 @@ files = [
     "scripts/check.py",
     "scripts/build_firmware.py",
     "scripts/verify_package.py",
+    "scripts/setup.py",
 ]
 
 [tool.uv]
