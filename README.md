@@ -221,9 +221,9 @@ To report a security problem privately, see [SECURITY.md](SECURITY.md).
 
 ## Contact
 
-Brahim Allal, [@brahimxallal](https://github.com/brahimxallal)
+Brahim Allal, [@brahimxallal](https://github.com/brahimxallal), [brahimxallal@gmail.com](mailto:brahimxallal@gmail.com)
 
-<!-- TODO(Brahim): add your LinkedIn and the email you want recruiters to use. -->
+<!-- TODO(Brahim): add your LinkedIn here. -->
 
 Project link: [github.com/brahimxallal/TaffTracker](https://github.com/brahimxallal/TaffTracker)
 
