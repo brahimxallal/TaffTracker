@@ -19,20 +19,48 @@ function Test-Python([string]$Exe, [string[]]$Prefix) {
     }
 }
 
+$local = Join-Path $env:LOCALAPPDATA 'Programs\Python'
 $tries = @(
     @{ Exe = $env:TAFF_SETUP_PYTHON; Prefix = @() },
     @{ Exe = 'py'; Prefix = @('-3.12') },
     @{ Exe = 'python'; Prefix = @() },
     @{ Exe = 'python3'; Prefix = @() },
-    @{ Exe = (Join-Path $PSScriptRoot '.venv\Scripts\python.exe'); Prefix = @() }
+    @{ Exe = (Join-Path $PSScriptRoot '.venv\Scripts\python.exe'); Prefix = @() },
+    @{ Exe = (Join-Path $local 'Python312\python.exe'); Prefix = @() },
+    @{ Exe = (Join-Path $local 'Launcher\py.exe'); Prefix = @('-3.12') }
 )
-$found = $null
-foreach ($try in $tries) {
-    if (-not $try.Exe) { continue }
-    if (Test-Python $try.Exe $try.Prefix) {
-        $found = $try
-        break
+
+function Find-Python {
+    foreach ($try in $tries) {
+        if (-not $try.Exe) { continue }
+        if (Test-Python $try.Exe $try.Prefix) { return $try }
     }
+    return $null
+}
+
+$installed = $false
+$found = Find-Python
+if (-not $found) {
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    $dry = $args -contains '--dry-run'
+    $yes = ($args -contains '--yes') -or ($args -contains '-y')
+    if ($winget -and -not $dry) {
+        $answer = if ($yes) { 'y' } else { Read-Host 'Python 3.12 (64-bit) was not found. Install it with winget now? [Y/n]' }
+        if ($answer -eq '' -or $answer -match '^[Yy]') {
+            winget install -e --id Python.Python.3.12
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host 'winget could not install Python 3.12 (its message is above). Install it from python.org (64-bit), then run .\setup.ps1 again.'
+                exit 1
+            }
+            $installed = $true
+            $found = Find-Python
+        }
+    }
+}
+
+if (-not $found -and $installed) {
+    Write-Host 'Python 3.12 was installed. Open a new terminal so it is on PATH, then run .\setup.ps1 again.'
+    exit 1
 }
 
 if (-not $found) {

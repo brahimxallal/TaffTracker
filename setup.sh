@@ -15,5 +15,23 @@ for candidate in "${TAFF_SETUP_PYTHON:-}" python3.12 python3 python .venv/bin/py
     fi
 done
 
-echo "Python 3.12 (64-bit) was not found. Install it (for example: sudo apt install python3.12 python3.12-venv), then run ./setup.sh again." >&2
+# No Python 3.12 yet: uv can install one without root, if it is here.
+if command -v uv >/dev/null 2>&1 && ! printf '%s\n' "$@" | grep -qx -- '--dry-run'; then
+    answer=y
+    if ! printf '%s\n' "$@" | grep -qxE -- '--yes|-y'; then
+        printf 'Python 3.12 (64-bit) was not found. Install it with "uv python install 3.12" now? [Y/n] '
+        read -r answer || answer=n
+    fi
+    case "$answer" in
+        ""|[Yy]*)
+            if uv python install 3.12; then
+                found=$(uv python find 3.12 2>/dev/null)
+                if [ -n "$found" ] && is_py312 "$found"; then
+                    exec "$found" -m scripts.setup "$@"
+                fi
+            fi ;;
+    esac
+fi
+
+echo "Python 3.12 (64-bit) was not found. Install it (for example: uv python install 3.12, or sudo apt install python3.12 python3.12-venv), then run ./setup.sh again." >&2
 exit 1
