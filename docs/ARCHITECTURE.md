@@ -1,6 +1,6 @@
 # Architecture
 
-This document is the public-facing architecture overview of **Vision Gimbal Tracker**. For day-to-day contributor guidance and pitfalls, see [`AGENTS.md`](../AGENTS.md).
+This document is the public-facing architecture overview of **TaffTracker**. For day-to-day contributor guidance and pitfalls, see [`AGENTS.md`](../AGENTS.md).
 
 The system is a low-latency vision-guided pan/tilt tracker. A PC runs YOLO + TensorRT pose detection and produces angular setpoints, an ESP32-S3 runs a 200 Hz servo control loop, and a small binary protocol bridges the two.
 
