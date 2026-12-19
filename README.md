@@ -14,6 +14,10 @@
 [![TensorRT][tensorrt-shield]][tensorrt-url]
 [![License: MIT][license-shield]][license-url]
 
+🎯 [How it works](#how-it-works) &nbsp;&middot;&nbsp;
+⚡ [Install](#install) &nbsp;&middot;&nbsp;
+📐 [Architecture](docs/ARCHITECTURE.md)
+
 </div>
 
 TaffTracker points a two-servo gimbal at a person or a dog and keeps it there. A camera streams to a PC, a YOLO26 pose model on TensorRT finds the target, and an ESP32-S3 drives the servos in a 200 Hz loop. On my rig it runs at about **59 FPS** on a 1080p60 source with about **10 ms** of processing latency on the PC side.
@@ -24,7 +28,7 @@ I've been building robots since 2018. I made this one end to end: the vision pip
      tracking window, as docs/media/rig.gif (under 10 MB), and uncomment the line below. -->
 <!-- ![TaffTracker following a person](docs/media/rig.gif) -->
 
-## ⚙️ How it works
+## How it works
 
 ```mermaid
 flowchart LR
@@ -51,7 +55,7 @@ The firmware applies its own smoothing and speed limits. When packets stop arriv
 
 Only a fresh, valid packet moves it back to tracking. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the rest.
 
-## 🔩 Hardware
+## Hardware
 
 | Part | Notes |
 | --- | --- |
@@ -74,7 +78,7 @@ Only a fresh, valid packet moves it back to tracking. [docs/ARCHITECTURE.md](doc
 > [!WARNING]
 > If you fit the laser, keep it away from people's eyes. The firmware turns it off when the link drops, but that does not make it safe to aim at anyone.
 
-## 🚀 Install
+## Install
 
 One command sets up everything on Windows:
 
@@ -96,9 +100,9 @@ Setup finds 64-bit Python 3.12 and offers to install it if it's missing. Then it
 
 For dog tracking, put your dog weights at `models/Enhanceddog/best.pt` before you run setup. To build and flash the firmware you also need [PlatformIO Core](docs/INSTALL.md#6-firmware-build-and-flash). [docs/INSTALL.md](docs/INSTALL.md) covers manual setup, the phone camera and calibration.
 
-## ▶️ Usage
+## Usage
 
-`launch.bat` opens a menu for tracking, calibration, engine export and firmware. The same actions work directly:
+`launch.bat` opens a menu for tracking, calibration, engine export and firmware. You can also run each action on its own:
 
 ```powershell
 .\launch.bat check                       # read-only check of Python, engines and ports
@@ -128,7 +132,7 @@ Settings live in `config.yaml`, and command-line arguments override them. More i
 - [Calibrate the camera FOV and the laser](docs/INSTALL.md#5-camera-calibration)
 - [Measure latency and tune the filters](docs/TUNING.md)
 
-## 🧪 Tests
+## Tests
 
 More than 1,500 tests run without a GPU, a camera or an ESP32. Test doubles stand in for the hardware, and the firmware's protocol and safety code is compiled and tested on the host.
 
@@ -138,7 +142,7 @@ More than 1,500 tests run without a GPU, a camera or an ESP32. Test doubles stan
 
 CI runs the same checks on Ubuntu and Windows, plus the firmware and Android builds. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## 🗺️ Roadmap
+## Roadmap
 
 - [ ] Publish newer latency figures (the current build is faster than the old demo video)
 - [ ] Rebuild the rig with better components
@@ -146,13 +150,13 @@ CI runs the same checks on Ubuntu and Windows, plus the firmware and Android bui
 
 <!-- TODO(Brahim): add what your newest code on the PC does that is not pushed yet. -->
 
-## 📜 License
+## License
 
 MIT, see [LICENSE](LICENSE). Dependencies and model weights keep their own licenses, including the [Ultralytics license](https://www.ultralytics.com/license). To report a security problem privately, see [SECURITY.md](SECURITY.md).
 
 Built on [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), [BoT-SORT](https://github.com/NirAharon/BoT-SORT), the [1 Euro filter](https://gery.casiez.net/1euro/) and [scrcpy](https://github.com/Genymobile/scrcpy).
 
-## 📞 Contact
+## Contact
 
 Brahim Allal · [@brahimxallal](https://github.com/brahimxallal) · [brahimxallal@gmail.com](mailto:brahimxallal@gmail.com)
 
