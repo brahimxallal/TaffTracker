@@ -186,22 +186,6 @@ def test_pending_installs_reads_pip_report():
     assert setup.pending_installs({}) == []
 
 
-def test_missing_qt_libraries_map_to_apt_packages():
-    output = (
-        "\tlibxcb-cursor.so.0 => not found\n"
-        "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n"
-        "\tlibxcb-cursor.so.0 => not found\n"
-        "\tlibEGL.so.1 => not found\n"
-    )
-    missing = setup.missing_libraries(output)
-    assert missing == ["libxcb-cursor.so.0", "libEGL.so.1"]
-    assert setup.apt_install_hint(missing) == "sudo apt install libegl1 libxcb-cursor0"
-
-
-# -- the setup run, with every subprocess faked ------------------------------
-
-
-@pytest.fixture(autouse=True)
 def no_disk_limit(monkeypatch):
     monkeypatch.setattr(setup, "GPU_FREE_GB", 0.0)
     monkeypatch.setattr(setup, "SOFTWARE_FREE_GB", 0.0)
@@ -284,7 +268,7 @@ def test_software_setup_installs_lock_project_and_runs_check(checkout, capsys):
     assert joined[-1].endswith("-m scripts.launcher check")
     assert not any("--dry-run" in line for line in joined)  # a new venv needs no diff
     assert setup.stamp_matches(checkout / ".venv-software", checkout / "requirements-dev.txt")
-    assert "Run the demo" in capsys.readouterr().out
+    assert "Run the tests" in capsys.readouterr().out
 
 
 def test_rerun_skips_finished_package_step(checkout):

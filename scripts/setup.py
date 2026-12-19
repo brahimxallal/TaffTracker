@@ -165,15 +165,17 @@ def choose_plan(
     software = Plan("software", root / ".venv-software", root / "requirements-dev.txt")
     gpu_note = "Live tracking needs an NVIDIA GPU with compute 7.5 or newer."
     if cpu:
-        software.notes.append("Skipping the GPU stack (--cpu). The demo and tests will work.")
+        software.notes.append(
+            "Skipping the GPU stack (--cpu). The tests will work; live tracking will not."
+        )
         return software
     if probe.status == "none":
-        software.notes.append(f"No NVIDIA GPU found. Setting up the demo and tests. {gpu_note}")
+        software.notes.append(f"No NVIDIA GPU found. Setting up the tests only. {gpu_note}")
         return software
     if probe.status == "error":
         raise SetupError(
             f"nvidia-smi failed ({probe.detail.rstrip('.')}). Install or repair the NVIDIA driver, "
-            "or run setup with --cpu for the demo only."
+            "or run setup with --cpu for the tests only."
         )
     index = _visible_index(visible_devices)
     by_index = {gpu.index: gpu for gpu in probe.gpus}
@@ -187,18 +189,18 @@ def choose_plan(
     if major is None or major < MIN_DRIVER:
         raise SetupError(
             f"{gpu.name} uses NVIDIA driver {gpu.driver}; the CUDA 13 packages need driver "
-            f"{MIN_DRIVER} or newer. Update the driver, or run setup with --cpu for the demo only."
+            f"{MIN_DRIVER} or newer. Update the driver, or run setup with --cpu for the tests only."
         )
     if gpu.compute is None:
         raise SetupError(
             f"Could not read the compute capability of {gpu.name}. Update the NVIDIA driver, "
-            "or run setup with --cpu for the demo only."
+            "or run setup with --cpu for the tests only."
         )
     if not _supported(gpu):
         software.gpu = gpu
         software.notes.append(
             f"{gpu.name} has compute {gpu.compute_text}. TensorRT with CUDA 13 needs 7.5 "
-            "or newer, so setup installs the demo and tests only."
+            "or newer, so setup installs the tests only."
         )
         others = [other for other in probe.gpus if other.index != index and _supported(other)]
         if others:
@@ -270,42 +272,6 @@ def stamp_matches(venv: Path, requirements: Path) -> bool:
 def write_stamp(venv: Path, requirements: Path) -> None:
     text = json.dumps(_stamp(requirements), indent=2) + "\n"
     (venv / STAMP_NAME).write_text(text, encoding="utf-8")
-
-
-# Shared libraries the PySide6 xcb (X11) plugin loads, mapped to Debian/Ubuntu packages.
-APT_PACKAGES = {
-    "libxcb-cursor.so.0": "libxcb-cursor0",
-    "libEGL.so.1": "libegl1",
-    "libOpenGL.so.0": "libopengl0",
-    "libGL.so.1": "libgl1",
-    "libxkbcommon.so.0": "libxkbcommon0",
-    "libxkbcommon-x11.so.0": "libxkbcommon-x11-0",
-    "libxcb-icccm.so.4": "libxcb-icccm4",
-    "libxcb-image.so.0": "libxcb-image0",
-    "libxcb-keysyms.so.1": "libxcb-keysyms1",
-    "libxcb-randr.so.0": "libxcb-randr0",
-    "libxcb-render-util.so.0": "libxcb-render-util0",
-    "libxcb-shape.so.0": "libxcb-shape0",
-    "libxcb-xinerama.so.0": "libxcb-xinerama0",
-    "libxcb-xkb.so.1": "libxcb-xkb1",
-    "libfontconfig.so.1": "libfontconfig1",
-    "libdbus-1.so.3": "libdbus-1-3",
-}
-
-
-def missing_libraries(ldd_output: str) -> list[str]:
-    """Library names that ``ldd`` reports as ``not found``, in first-seen order."""
-    missing: list[str] = []
-    for line in ldd_output.splitlines():
-        name, arrow, rest = line.strip().partition("=>")
-        if arrow and rest.strip() == "not found" and name.strip() not in missing:
-            missing.append(name.strip())
-    return missing
-
-
-def apt_install_hint(libraries: Sequence[str]) -> str:
-    packages = sorted({APT_PACKAGES.get(name, name) for name in libraries})
-    return "sudo apt install " + " ".join(packages)
 
 
 def pending_installs(report: dict[str, object]) -> list[str]:
@@ -547,28 +513,6 @@ class Setup:
             url, expected = url.lower(), expected.lower()
         return bool(info["dir_info"].get("editable")) and url == expected
 
-    def check_qt_libraries(self) -> None:
-        """On Linux, name the system packages the Qt window still needs (no sudo here)."""
-        if not sys.platform.startswith("linux") or self.dry_run:
-            return
-        plugins = list(
-            self.plan.venv.glob(
-                "lib/python3.12/site-packages/PySide6/Qt/plugins/platforms/libqxcb.so"
-            )
-        )
-        ldd = shutil.which("ldd")
-        if not plugins or ldd is None:
-            return
-        result = self.call([ldd, plugins[0]], capture=True)
-        missing = missing_libraries(result.stdout)
-        if missing:
-            self.plan.notes.append(
-                "The Qt window needs system libraries that are missing ("
-                + ", ".join(missing)
-                + "). On Debian or Ubuntu run: "
-                + apt_install_hint(missing)
-            )
-
     def check_cuda(self) -> None:
         self.step("CUDA and TensorRT in the environment")
         if self.dry_run:
@@ -688,7 +632,7 @@ class Setup:
                 f"{plan.gpu.memory_mib or '?'} MiB"
             )
         print(
-            f"Profile: {'GPU tracking' if plan.uses_gpu else 'software (demo and tests)'}, "
+            f"Profile: {'GPU tracking' if plan.uses_gpu else 'software (tests only)'}, "
             f"environment {plan.venv.name}, packages {plan.requirements.name}"
         )
         for note in plan.notes:
@@ -700,7 +644,6 @@ class Setup:
         first_new_note = len(plan.notes)
         self.ensure_venv()
         self.install_packages()
-        self.check_qt_libraries()
         if plan.uses_gpu:
             self.check_cuda()
             targets = self.ensure_weights()
@@ -738,16 +681,12 @@ class Setup:
                 )
             print("  INT8 is optional and needs calibration frames: see docs/INSTALL.md section 4.")
         else:
-            demo = ".\\launch.bat demo" if windows else f"{python} -m src.gui.app --demo"
-            print(f"  Run the demo:  {demo}")
             print(f"  Run the tests:  {python} scripts/check.py")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--cpu", action="store_true", help="skip the GPU stack; demo and tests only"
-    )
+    parser.add_argument("--cpu", action="store_true", help="skip the GPU stack; tests only")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
     parser.add_argument("--yes", "-y", action="store_true", help="answer yes to every prompt")
     args = parser.parse_args(argv)
