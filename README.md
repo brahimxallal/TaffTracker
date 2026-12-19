@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/tafftracker-banner-dark.svg">
-  <img src="docs/media/tafftracker-banner-light.svg" alt="TaffTracker drawn as an engineering sheet: a pan-tilt gimbal in side view, its line of sight locked on a pose skeleton" width="100%">
+  <img src="docs/media/tafftracker-banner-light.svg" alt="TaffTracker: a pose skeleton held in a green lock box, its earlier positions fading behind it" width="100%">
 </picture>
 
 <br>
