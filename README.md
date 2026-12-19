@@ -3,26 +3,31 @@
 <div align="center">
 
 <picture>
-  <source media="(max-width: 700px)" srcset="docs/media/tafftracker-header-mobile.svg">
-  <img src="docs/media/tafftracker-header.svg" alt="TaffTracker tracking view: a pose skeleton walks behind a pillar and the reticle keeps following it, green while the model sees it and yellow while the Kalman filter predicts it." width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/tafftracker-logo-dark.svg">
+  <img src="docs/media/tafftracker-logo-light.svg" alt="TaffTracker: real-time pose tracking on a pan-tilt gimbal" width="620">
 </picture>
 
 <br>
-<br>
 
-[![59 FPS at 1080p60][fps-shield]](#about-the-project)
-[![10 ms PC-side latency][latency-shield]](#about-the-project)
+[![tests][tests-shield]][tests-url]
+[![firmware][firmware-shield]][firmware-url]
 [![Python][python-shield]][python-url]
 [![ESP-IDF][espidf-shield]][espidf-url]
 [![TensorRT][tensorrt-shield]][tensorrt-url]
 [![License: MIT][license-shield]][license-url]
 
 A camera finds a person or a dog, and a two-servo gimbal keeps pointing at them.<br>
-YOLO pose on the PC, a 200 Hz control loop on an ESP32-S3.
+**59 FPS** at 1080p60 &middot; **10 ms** PC-side latency &middot; **200 Hz** servo loop on an ESP32-S3
 
-[**Read the architecture**](docs/ARCHITECTURE.md) &middot;
-[**Set it up with one command**](#try-it-without-hardware) &middot;
-[**Full install guide**](docs/INSTALL.md)
+📐 [Architecture](docs/ARCHITECTURE.md) &nbsp;&middot;&nbsp;
+⚡ [One-command setup](#try-it-without-hardware) &nbsp;&middot;&nbsp;
+🔧 [Install guide](docs/INSTALL.md)
+
+<br>
+
+<img src="docs/media/tafftracker-demo.gif" alt="The TaffTracker desktop app running the no-hardware demo at about 59 FPS, with the reticle locked on a synthetic target." width="100%">
+
+<sub>The desktop app running the built-in demo on a CPU-only machine. No camera or gimbal attached.</sub>
 
 </div>
 
@@ -58,7 +63,7 @@ YOLO pose on the PC, a 200 Hz control loop on an ESP32-S3.
      Keep it under 10 MB so GitHub shows it inline. -->
 <!-- ![TaffTracker following a person](docs/media/rig.gif) -->
 
-I built TaffTracker end to end: the vision pipeline on the PC, the firmware on the ESP32-S3, the binary protocol between them, and the rig itself.
+I've been building robots since 2018, and I made TaffTracker end to end: the vision pipeline on the PC, the firmware on the ESP32-S3, the binary protocol between them, and the rig itself.
 
 A camera (a USB webcam or an Android phone) streams to the PC. A YOLO26 pose model running on TensorRT finds the target, a tracker keeps the same person locked across frames, and the PC turns the target's position in the image into pan and tilt angles. Those angles go to the ESP32-S3 over USB serial or Wi-Fi UDP, and the firmware drives two MG996R servos in a 200 Hz loop.
 
@@ -164,11 +169,7 @@ Without a suitable GPU, setup builds `.venv-software` for the demo and the tests
 
 On Linux the command is `.venv-software/bin/python -m src.gui.app --demo`. If Qt reports that it can't load the `xcb` plugin, install it with `sudo apt install libxcb-cursor0`.
 
-The demo runs the same capture, inference and output processes on a synthetic target, with every physical output switched off. This is the demo running on a CPU-only Linux machine:
-
-<div align="center">
-  <img src="docs/media/tafftracker-demo.gif" alt="The TaffTracker desktop app running the no-hardware demo at about 59 FPS, with the reticle locked on a synthetic target." width="90%">
-</div>
+The demo runs the same capture, inference and output processes on a synthetic target, with every physical output switched off. It is the recording at the top of this page.
 
 <details>
   <summary>Prefer to set it up by hand?</summary>
@@ -283,13 +284,15 @@ Project link: [github.com/brahimxallal/TaffTracker](https://github.com/brahimxal
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-[fps-shield]: https://img.shields.io/badge/59_FPS-1080p60-32ff32?style=for-the-badge&labelColor=10141a
-[latency-shield]: https://img.shields.io/badge/10_ms-PC_side-ffff00?style=for-the-badge&labelColor=10141a
-[python-shield]: https://img.shields.io/badge/Python-3.12-1f6feb?style=for-the-badge&logo=python&logoColor=white&labelColor=10141a
+[tests-shield]: https://github.com/brahimxallal/TaffTracker/actions/workflows/tests.yml/badge.svg?branch=main
+[tests-url]: https://github.com/brahimxallal/TaffTracker/actions/workflows/tests.yml
+[firmware-shield]: https://github.com/brahimxallal/TaffTracker/actions/workflows/firmware.yml/badge.svg?branch=main
+[firmware-url]: https://github.com/brahimxallal/TaffTracker/actions/workflows/firmware.yml
+[python-shield]: https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white
 [python-url]: https://www.python.org/
-[espidf-shield]: https://img.shields.io/badge/ESP--IDF-5.5.3-1f6feb?style=for-the-badge&logo=espressif&logoColor=white&labelColor=10141a
+[espidf-shield]: https://img.shields.io/badge/ESP--IDF-5.5.3-E7352C?logo=espressif&logoColor=white
 [espidf-url]: https://github.com/espressif/esp-idf
-[tensorrt-shield]: https://img.shields.io/badge/TensorRT-10-1f6feb?style=for-the-badge&logo=nvidia&logoColor=white&labelColor=10141a
+[tensorrt-shield]: https://img.shields.io/badge/TensorRT-10-76B900?logo=nvidia&logoColor=white
 [tensorrt-url]: https://developer.nvidia.com/tensorrt
-[license-shield]: https://img.shields.io/badge/License-MIT-1f6feb?style=for-the-badge&labelColor=10141a
+[license-shield]: https://img.shields.io/badge/license-MIT-blue
 [license-url]: LICENSE
