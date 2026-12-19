@@ -20,6 +20,11 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 
 
+ESPRESSIF_VID = 0x303A
+# CP210x (Silicon Labs), CH34x (WCH) and FTDI bridges used on ESP32 dev boards.
+USB_UART_VIDS = frozenset({0x10C4, 0x1A86, 0x0403})
+
+
 class LauncherError(ValueError):
     """An actionable launcher error, displayed without an implementation traceback."""
 
@@ -133,26 +138,39 @@ def choose_serial_port(
         )
     if configured.casefold() in devices:
         return devices[configured.casefold()]
-    native = [item.device for item in ports if item.vid == 0x303A]
+    native = [item.device for item in ports if getattr(item, "vid", None) == ESPRESSIF_VID]
     if len(native) == 1:
         return native[0]
     if len(native) > 1:
         raise LauncherError(
             "Multiple ESP32 devices found. Select one with --serial-port or Custom Track."
         )
+    # Many ESP32-S3 boards reach the PC through a USB-to-UART bridge instead.
+    bridges = [item.device for item in ports if getattr(item, "vid", None) in USB_UART_VIDS]
+    if len(bridges) == 1:
+        return bridges[0]
+    if len(bridges) > 1:
+        raise LauncherError(
+            "Several USB serial adapters found. Select the ESP32 with --serial-port or Custom Track."
+        )
     if allow_missing:
         return None
     raise LauncherError(
-        f"Configured port {configured} is absent; no unique native ESP32 found. Select a connected serial port explicitly."
+        f"Configured port {configured} is absent and no single ESP32 or USB serial adapter was found. Connect the gimbal or select its port explicitly."
     )
 
 
-def find_platformio() -> str:
-    local = Path.home() / ".platformio/penv/Scripts/pio.exe"
-    found = str(local) if local.is_file() else shutil.which("pio")
+def find_platformio(root: Path = ROOT) -> str:
+    candidates = (
+        root / ".codex_tools/platformio/Scripts/pio.exe",  # installed by setup
+        root / ".codex_tools/platformio/bin/pio",
+        Path.home() / ".platformio/penv/Scripts/pio.exe",
+    )
+    local = next((path for path in candidates if path.is_file()), None)
+    found = str(local) if local else shutil.which("pio")
     if not found:
         raise LauncherError(
-            "PlatformIO was not found. Install the VS Code PlatformIO extension or add pio to PATH."
+            "PlatformIO was not found. Run setup again to install it, or add pio to PATH."
         )
     return found
 
@@ -231,7 +249,8 @@ class Launcher:
         try:
             import yaml
 
-            from src.config_loader import build_config_from_yaml, load_yaml_config
+            from src.config_loader import build_config_from_yaml
+            from src.rig_profile import load_runtime_yaml
         except ImportError as exc:
             raise LauncherError(
                 f"Configuration needs {exc.name}. Install requirements.txt in the selected Python environment."
@@ -242,7 +261,7 @@ class Launcher:
                     f"Config file not found: {self.config_path}. Use Edit Config to repair it."
                 )
             return build_config_from_yaml(
-                load_yaml_config(self.config_path), overrides, config_path=self.config_path
+                load_runtime_yaml(self.config_path), overrides, config_path=self.config_path
             )
         except yaml.YAMLError as exc:
             raise LauncherError(
@@ -345,6 +364,9 @@ class Launcher:
             self.load_config(options.overrides()), options.target, interactive=interactive
         ):
             return 1
+        if interactive or sys.stdin.isatty():
+            self.offer_calibration(options)
+            command = self.tracking_command(options)
         if remember:
             try:
                 save_options(self.state_path, options)
@@ -382,7 +404,7 @@ class Launcher:
         return self.run(command)
 
     def firmware(self, action: str) -> int:
-        executable = find_platformio()
+        executable = find_platformio(self.root)
         port = None
         if action in ("upload", "monitor"):
             try:
@@ -432,24 +454,64 @@ class Launcher:
         return self.run(command)
 
     def calibrate(self, flag: str | None = None) -> int:
+        """Run the calibration tool. No flag is the automatic rig calibration."""
         config = self.load_config()
         port = choose_serial_port(
             config.comms.serial_port, discover_ports(), explicit=self.serial_port
         )
         command = self.python(
-            "-m", "scripts.calibrate", "--port", port, "--baud", str(config.comms.baud_rate)
+            "-m",
+            "scripts.calibrate",
+            "--port",
+            port,
+            "--baud",
+            str(config.comms.baud_rate),
+            "--config",
+            str(self.config_path),
         )
         if flag != "--reset":
-            print("Calibration uses an OpenCV camera index or URL.")
-            source = (
-                config.source
-                if self.dry_run
-                else input(f"Camera source [{config.source}]: ").strip() or config.source
-            )
-            command += ["--source", source, "--backend", config.camera.backend]
-        if flag:
+            # The tool tries the configured camera first, then finds one that works.
+            command += ["--backend", config.camera.backend]
+        if flag and flag != "--auto":
             command.append(flag)
         return self.run(command)
+
+    def needs_calibration(self) -> bool:
+        from src.rig_profile import profile_path
+
+        return not profile_path(self.config_path).is_file()
+
+    def offer_calibration(self, options: LaunchOptions) -> None:
+        """Before the first gimbal run on this rig, calibrate it (one question, for the laser)."""
+        config = self.load_config(options.overrides())
+        if not config.comms.enabled or config.comms.channel not in ("serial", "auto"):
+            return
+        if not self.needs_calibration():
+            return
+        try:
+            port = choose_serial_port(
+                config.comms.serial_port,
+                discover_ports(),
+                explicit=options.serial_port or self.serial_port,
+                allow_missing=True,
+            )
+        except LauncherError:
+            return
+        if port is None:
+            return
+        print(
+            "This gimbal has not been calibrated on this PC yet. Automatic calibration finds the "
+            "servo directions, centres the laser and measures the camera FOV (about a minute). "
+            "It turns the laser on."
+        )
+        answer = input("Calibrate now? [Y/n]: ").strip().lower()
+        if answer not in ("", "y", "yes"):
+            print(
+                "Skipped. Run launch.bat calibrate any time; config.yaml values are used until then."
+            )
+            return
+        if self.calibrate() != 0:
+            print("Calibration did not finish; tracking uses the values in config.yaml.")
 
     def camera_preview(self, source: str | None = None) -> int:
         import cv2
@@ -560,16 +622,17 @@ class Launcher:
         choice = self.select(
             "Gimbal calibration (USB)",
             {
-                "1": "Interactive calibration",
-                "2": "Automatic calibration",
+                "1": "Automatic calibration (recommended)",
+                "2": "Manual jog, then auto-refine",
                 "3": "Reset offsets",
                 "0": "Back",
             },
+            default="1",
         )
         return (
             0
             if choice == "0"
-            else self.calibrate({"1": None, "2": "--auto", "3": "--reset"}[choice])
+            else self.calibrate({"1": None, "2": "--manual", "3": "--reset"}[choice])
         )
 
     def export_menu(self) -> int:
@@ -766,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "operation",
         nargs="?",
-        help="firmware: build/upload/monitor/rebuild; export: human/dog/all; calibrate: auto/reset; scrcpy: preview/modes/benchmark",
+        help="firmware: build/upload/monitor/rebuild; export: human/dog/all; calibrate: auto (default)/manual/reset; scrcpy: preview/modes/benchmark",
     )
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     parser.add_argument(
@@ -788,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
     allowed = {
         "firmware": ("build", "upload", "monitor", "rebuild"),
         "export": ("human", "dog", "all"),
-        "calibrate": (None, "auto", "reset"),
+        "calibrate": (None, "auto", "manual", "reset"),
         "scrcpy": (None, "preview", "modes", "benchmark"),
     }
     if args.action in allowed and args.operation not in allowed[args.action]:

@@ -78,9 +78,11 @@ class RuntimeSession(RuntimeGraph):
 def load_runtime_config(
     config_path: Path, *, for_editing: bool = False, serial_port: str | None = None
 ) -> PipelineConfig:
-    from src.config_loader import build_config_from_yaml, load_yaml_config
+    from src.config_loader import build_config_from_yaml
+    from src.rig_profile import load_runtime_yaml
 
-    data = load_yaml_config(config_path)
+    # The GUI never writes YAML, so its runs use this rig's measured profile too.
+    data = load_runtime_yaml(config_path)
     selected = build_config_from_yaml(data, config_path=config_path)
     if for_editing and selected.mode == "video" and not selected.comms.enabled:
         # Keep camera/phone settings available if the operator later changes modes.

@@ -98,7 +98,20 @@ Setup finds 64-bit Python 3.12 and offers to install it if it's missing. Then it
 | `--cpu` | Skips the GPU packages and sets up the tests only |
 | `--yes` | Answers yes to every question |
 
-For dog tracking, put your dog weights at `models/Enhanceddog/best.pt` before you run setup. To build and flash the firmware you also need [PlatformIO Core](docs/INSTALL.md#6-firmware-build-and-flash). [docs/INSTALL.md](docs/INSTALL.md) covers manual setup, the phone camera and calibration.
+On a GPU machine, setup also installs PlatformIO 6.2.0 into `.codex_tools` so the launcher can flash the ESP32-S3. On Windows it downloads scrcpy 5.0.1 for phone cameras and checks it against the SHA-256 that scrcpy publishes.
+
+For dog tracking, put your dog weights at `models/Enhanceddog/best.pt` before you run setup. [docs/INSTALL.md](docs/INSTALL.md) covers manual setup and the phone camera.
+
+### Calibration
+
+The first time you track with the gimbal plugged in, the launcher offers to calibrate it. Press Enter and it does the rest by itself, in about a minute:
+
+- finds the ESP32 (native USB, or a CP210x, CH34x or FTDI adapter when there is only one) and the camera
+- moves each servo a little and watches the laser dot to learn which way each axis turns
+- centres the dot and saves that trim to the ESP32
+- sweeps pan and tilt to measure the camera's field of view, including any servo scale error
+
+The results go to `calibration_data/rig_profile.json`, which the tracker reads on top of `config.yaml`. Your `config.yaml` is never edited, and deleting the file brings its values back. Calibration needs the laser, because the camera has to see where the gimbal points. Run it again any time with `.\launch.bat calibrate`.
 
 ## Usage
 
@@ -109,6 +122,7 @@ For dog tracking, put your dog weights at `models/Enhanceddog/best.pt` before yo
 .\launch.bat human --no-comm             # track a person, gimbal not connected
 .\launch.bat firmware upload --dry-run   # show which port it would flash
 .\launch.bat firmware upload             # flash the ESP32-S3
+.\launch.bat calibrate                   # automatic calibration (manual and reset also work)
 .\launch.bat human                       # track a person with the gimbal
 .\launch.bat dog                         # track a dog
 ```

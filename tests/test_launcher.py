@@ -152,7 +152,7 @@ def test_rebuild_stops_if_clean_fails(app, launcher, monkeypatch):
     tasks = app.root / ".vscode/tasks.json"
     tasks.parent.mkdir()
     tasks.write_bytes(Path(".vscode/tasks.json").read_bytes())
-    monkeypatch.setattr(launcher, "find_platformio", lambda: "pio.exe")
+    monkeypatch.setattr(launcher, "find_platformio", lambda *_: "pio.exe")
     calls = []
 
     def run(command, **kwargs):
@@ -165,7 +165,7 @@ def test_rebuild_stops_if_clean_fails(app, launcher, monkeypatch):
     assert calls[0][-2:] == ["-t", "clean"]
 
 
-@pytest.mark.parametrize(("choice", "flag"), [("1", None), ("2", "--auto"), ("3", "--reset")])
+@pytest.mark.parametrize(("choice", "flag"), [("1", None), ("2", "--manual"), ("3", "--reset")])
 def test_calibration_menu_dispatches_selected_action(app, launcher, monkeypatch, choice, flag):
     answers = iter([choice])
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
@@ -349,3 +349,47 @@ def test_launched_tools_disable_model_telemetry_and_dependency_auto_install(
         "YOLO_AUTOINSTALL": "false",
         "PLATFORMIO_CORE_DIR": r"C:\PIO",
     }
+
+
+def test_calibrate_runs_automatic_mode_without_asking_for_a_camera(app, launcher, monkeypatch):
+    monkeypatch.setattr(launcher, "discover_ports", lambda: [port("COM9", 0x303A)])
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("must not prompt"))
+    commands = []
+    monkeypatch.setattr(app, "run", lambda command, **_: commands.append(command) or 0)
+    assert app.calibrate() == 0 and app.calibrate("--manual") == 0
+    automatic, manual = commands
+    assert automatic[automatic.index("--port") + 1] == "COM9"
+    assert automatic[automatic.index("--config") + 1] == str(app.config_path)
+    assert "--manual" not in automatic and "--source" not in automatic
+    assert manual[-1] == "--manual"
+
+
+def test_first_gimbal_run_offers_calibration_once(app, launcher, monkeypatch):
+    monkeypatch.setattr(launcher, "discover_ports", lambda: [port("COM9", 0x303A)])
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    calls = []
+    monkeypatch.setattr(app, "calibrate", lambda flag=None: calls.append(flag) or 0)
+    options = launcher.LaunchOptions()
+    app.offer_calibration(options)
+    assert calls == [None]
+    from src.rig_profile import profile_path, save_rig_profile
+
+    save_rig_profile(profile_path(app.config_path), {"serial_port": "COM9"})
+    app.offer_calibration(options)
+    assert calls == [None]
+
+
+def test_no_calibration_offer_without_a_gimbal_or_with_no_comm(app, launcher, monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("must not prompt"))
+    monkeypatch.setattr(launcher, "discover_ports", lambda: [])
+    app.offer_calibration(launcher.LaunchOptions())
+    monkeypatch.setattr(launcher, "discover_ports", lambda: [port("COM9", 0x303A)])
+    app.offer_calibration(launcher.LaunchOptions(comm="none"))
+
+
+def test_declined_calibration_keeps_config_values(app, launcher, monkeypatch, capsys):
+    monkeypatch.setattr(launcher, "discover_ports", lambda: [port("COM9", 0x303A)])
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+    monkeypatch.setattr(app, "calibrate", lambda flag=None: pytest.fail("declined"))
+    app.offer_calibration(launcher.LaunchOptions())
+    assert "Skipped" in capsys.readouterr().out

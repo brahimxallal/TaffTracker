@@ -173,7 +173,7 @@ def test_network_run_directory_is_rejected_before_config_io(playback, monkeypatc
     def unexpected_read(*args, **kwargs):
         pytest.fail("checked configuration before rejecting the remote run directory")
 
-    monkeypatch.setattr(cli, "load_yaml_config", unexpected_read)
+    monkeypatch.setattr(cli, "load_runtime_yaml", unexpected_read)
     with pytest.raises(ValueError, match="local"):
         cli_config(
             monkeypatch,
