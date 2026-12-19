@@ -2,7 +2,10 @@
 
 <div align="center">
 
-<img src="docs/media/tafftracker-header.svg" alt="TaffTracker tracking view: a pose skeleton walks behind a pillar and the reticle keeps following it, green while the model sees it and yellow while the Kalman filter predicts it." width="100%">
+<picture>
+  <source media="(max-width: 700px)" srcset="docs/media/tafftracker-header-mobile.svg">
+  <img src="docs/media/tafftracker-header.svg" alt="TaffTracker tracking view: a pose skeleton walks behind a pillar and the reticle keeps following it, green while the model sees it and yellow while the Kalman filter predicts it." width="100%">
+</picture>
 
 <br>
 <br>
