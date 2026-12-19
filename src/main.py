@@ -250,7 +250,7 @@ def _run(
                         _draw_help_overlay(frame)
                     if laser_calibrator.active:
                         _draw_laser_cal_hud(frame, laser_calibrator.hud_line())
-                    cv2.imshow("Vision Gimbal Tracker", frame)
+                    cv2.imshow("TaffTracker", frame)
 
                 key = cv2.waitKeyEx(1)
                 key_low = key & 0xFF  # ASCII portion for letter keys
