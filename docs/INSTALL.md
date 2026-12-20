@@ -69,9 +69,16 @@ and `gpu` per environment.
 
 `pyproject.toml` declares dependencies, `uv.lock` pins resolved artifacts,
 and `requirements*.txt` are generated pip exports. The legacy
-`requirements.lock` points to the GPU export. See
-[maintaining dependencies](../CONTRIBUTING.md#maintaining-dependencies) for the
-regeneration commands.
+`requirements.lock` points to the GPU export. After editing `pyproject.toml`,
+regenerate them with the pinned `uv`:
+
+```bash
+uv lock
+uv export --locked --no-dev --no-hashes --no-emit-project -o requirements.txt
+uv export --locked --no-dev --extra dev --extra gui --no-hashes --no-emit-project -o requirements-dev.txt
+uv export --locked --no-dev --extra gpu --extra gui --no-hashes --no-emit-project --emit-index-url -o requirements-gpu.txt
+uv lock --check
+```
 
 ---
 
@@ -396,4 +403,4 @@ still require separate device measurements.
 - **Add a new target class:** define a `PoseSchema` in `src/shared/pose_schema.py`, add weights + engine, extend `default_tracking_config()`.
 - **Swap transport:** set `comms.channel: auto` / `serial` / `udp` in `config.yaml`.
 
-For architecture details see [AGENTS.md](../AGENTS.md). For contribution guidelines see [CONTRIBUTING.md](../CONTRIBUTING.md).
+For architecture details see [ARCHITECTURE.md](ARCHITECTURE.md).
