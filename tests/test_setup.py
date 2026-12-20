@@ -242,12 +242,7 @@ class FakeRunner:
 def make(checkout, runner, *, profile="software", **options):
     probe_value = setup.GpuProbe("none") if profile == "software" else probe(gpu())
     plan = setup.choose_plan(probe_value, cpu=False, root=checkout)
-    options.setdefault("fetch", offline_fetch)
     return setup.Setup(plan, root=checkout, run=runner, interactive=False, **options)
-
-
-def offline_fetch(url, destination):
-    raise OSError("no network in tests")
 
 
 def test_dry_run_prints_plan_and_changes_nothing(checkout, capsys):
@@ -375,53 +370,39 @@ def test_low_disk_space_stops_before_creating_env(checkout, monkeypatch):
     assert runner.commands == []
 
 
-def _scrcpy_zip(path, names):
-    import zipfile
-
-    with zipfile.ZipFile(path, "w") as bundle:
-        for name in names:
-            bundle.writestr(name, b"x")
-    import hashlib
-
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def test_scrcpy_bundle_is_checked_and_unpacked(checkout, monkeypatch):
-    source = checkout / "bundle.zip"
-    names = [f"{setup.SCRCPY_NAME}/scrcpy-server", f"{setup.SCRCPY_NAME}/adb.exe"]
-    monkeypatch.setattr(setup, "SCRCPY_SHA256", _scrcpy_zip(source, names))
-
-    def fetch(url, destination):
-        assert url == setup.SCRCPY_URL
-        destination.write_bytes(source.read_bytes())
-
+def test_droidcam_client_found_in_program_files_needs_nothing(checkout, monkeypatch):
+    (checkout / "pf" / "DroidCam").mkdir(parents=True)
+    monkeypatch.setenv("ProgramFiles", str(checkout / "pf"))
     runner = FakeRunner()
-    app = make(checkout, runner, fetch=fetch)
-    app.ensure_scrcpy()
-    target = checkout / setup.TOOLS_DIR / setup.SCRCPY_NAME
-    assert (target / "adb.exe").is_file() and (target / "scrcpy-server").is_file()
-    assert not list((checkout / setup.TOOLS_DIR).glob("*.part"))
-    app.ensure_scrcpy()  # already there: nothing to do
-    assert runner.commands == []
+    app = make(checkout, runner, profile="gpu")
+    app.ensure_droidcam()
+    assert runner.commands == [] and app.plan.notes == []
 
 
-def test_scrcpy_bundle_with_wrong_hash_or_paths_is_refused(checkout, monkeypatch):
-    archive = checkout / "bad.zip"
-    _scrcpy_zip(archive, [f"{setup.SCRCPY_NAME}/adb.exe"])
-    with pytest.raises(ValueError, match="SHA-256"):
-        setup.install_scrcpy_archive(archive, checkout / "tools")
-    digest = _scrcpy_zip(archive, [f"{setup.SCRCPY_NAME}/../evil.txt"])
-    monkeypatch.setattr(setup, "SCRCPY_SHA256", digest)
-    with pytest.raises(ValueError, match="unexpected path"):
-        setup.install_scrcpy_archive(archive, checkout / "tools")
-    assert not (checkout / "evil.txt").exists()
+def test_missing_droidcam_client_is_installed_with_winget(checkout, monkeypatch):
+    monkeypatch.setenv("ProgramFiles", str(checkout / "none"))
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.setattr(setup.shutil, "which", lambda name: "winget.exe")
+
+    class NotListed(FakeRunner):
+        def __call__(self, command, **kwargs):
+            self.commands.append(command)
+            return done(returncode=1 if command[:2] == ["winget", "list"] else 0)
+
+    runner = NotListed()
+    app = make(checkout, runner, profile="gpu", yes=True)
+    app.ensure_droidcam()
+    assert ["winget", "install", "-e", "--id", setup.DROIDCAM_WINGET_IDS[0]] in runner.commands
+    assert not any("--accept-package-agreements" in c for c in runner.commands)
 
 
-def test_failed_scrcpy_download_leaves_a_note_and_no_partial_file(checkout):
-    app = make(checkout, FakeRunner())
-    app.ensure_scrcpy()
-    assert any("scrcpy" in note for note in app.plan.notes)
-    assert not list((checkout / setup.TOOLS_DIR).glob("*.part"))
+def test_without_winget_setup_says_where_to_get_droidcam(checkout, monkeypatch):
+    monkeypatch.setenv("ProgramFiles", str(checkout / "none"))
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    app = make(checkout, FakeRunner(), profile="gpu")
+    app.ensure_droidcam()
+    assert any("droidcam.app" in note for note in app.plan.notes)
 
 
 def test_platformio_is_installed_into_the_tools_folder_when_missing(checkout, monkeypatch):

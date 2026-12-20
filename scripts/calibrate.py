@@ -9,16 +9,9 @@ so the firmware applies them immediately.
 Calibration requires USB serial. Firmware calibration packets are not handled
 on the UDP path.
 
-With no options it calibrates the whole rig by itself: it finds the ESP32 and
-the camera, works out which way each servo moves the laser, centres the dot,
-sweeps pan and tilt to measure the effective camera FOV, and saves the result
-to the firmware and to calibration_data/rig_profile.json, which the tracker
-reads on top of config.yaml.
-
 Usage:
-    python scripts/calibrate.py                 # automatic rig calibration
-    python scripts/calibrate.py --port COM4 --source 1
-    python scripts/calibrate.py --manual        # jog by hand, then auto-refine
+    python scripts/calibrate.py [--port COM4] [--baud 921600] [--source 0]
+    python scripts/calibrate.py --auto          # skip manual jog, auto-converge
     python scripts/calibrate.py --reset         # zero all offsets
 
 Controls (manual jog):
@@ -45,13 +38,10 @@ import numpy as np
 import serial
 
 sys.path.insert(0, ".")
-from src.calibration.auto_rig import AutoCalibrationError, RigCalibration, calibrate_rig
 from src.calibration.record import update_record
-from src.capture.camera_probe import find_camera, opencv_opener
 from src.config import LaserConfig
-from src.config_loader import _parse_bool
+from src.config_loader import _parse_bool, load_yaml_config
 from src.laser.detector import LaserDetector
-from src.rig_profile import load_runtime_yaml, profile_path, save_rig_profile
 from src.shared.protocol import (
     CAL_CMD_GET_OFFSETS,
     CAL_CMD_SET_OFFSETS,
@@ -272,11 +262,10 @@ def parse_jog_key(raw_key: int) -> tuple[float, float]:
     return (0.0, 0.0)
 
 
-def save_limits_json(limits: dict, fov: float | None = None) -> None:
+def save_limits_json(limits: dict) -> None:
     """Write servo_limits.json (backward compat)."""
     limits["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    if fov is None:
-        fov, _, _ = load_config_values()
+    fov, _, _ = load_config_values()
     update_record(
         LIMITS_PATH,
         limits,
@@ -286,12 +275,12 @@ def save_limits_json(limits: dict, fov: float | None = None) -> None:
 
 
 def load_config_values() -> tuple[float, bool, bool]:
-    """Read camera.fov and the servo directions from config.yaml plus the rig profile."""
+    """Read camera.fov, gimbal.invert_pan, gimbal.invert_tilt from config.yaml."""
     fov = 90.0
     invert_pan = False
     invert_tilt = False
     if CONFIG_PATH.exists():
-        data = load_runtime_yaml(CONFIG_PATH)
+        data = load_yaml_config(CONFIG_PATH)
         cam = data.get("camera", {})
         if cam.get("fov") is not None:
             raw_fov = cam["fov"]
@@ -780,7 +769,7 @@ def _auto_refine(
     return pan, tilt, seq
 
 
-def _save_offsets(ser: Transport, pan: float, tilt: float, fov: float | None = None) -> dict | None:
+def _save_offsets(ser: Transport, pan: float, tilt: float) -> dict | None:
     """Save calibrated offsets to servo_limits.json and firmware NVS."""
     if not write_offsets_and_confirm(ser, pan, tilt):
         print("  ERROR: firmware did not acknowledge the new offsets; nothing was saved.")
@@ -793,7 +782,7 @@ def _save_offsets(ser: Transport, pan: float, tilt: float, fov: float | None = N
         existing = {}
     existing["center_pan_offset_deg"] = round(pan, 3)
     existing["center_tilt_offset_deg"] = round(tilt, 3)
-    save_limits_json(existing, fov)
+    save_limits_json(existing)
 
     print(f"\n  Offsets applied: pan={pan:+.3f} deg  tilt={tilt:+.3f} deg")
     print("    -> calibration_data/servo_limits.json updated")
@@ -826,36 +815,8 @@ def reset_offsets(ser: Transport) -> bool:
 # ═══════════════════════════════════════════════════════════════════════
 
 
-def resolve_port(requested: str, configured: str) -> str:
-    """Use the requested port, or find the ESP32 the same way the launcher does."""
-    if requested.strip().lower() != "auto":
-        return requested
-    from scripts.launcher import LauncherError, choose_serial_port, discover_ports
-
-    try:
-        port = choose_serial_port(configured, discover_ports())
-    except LauncherError as exc:
-        print(f"  ERROR: {exc}")
-        sys.exit(1)
-    assert port is not None
-    print(f"  ESP32 serial port: {port}")
-    return port
-
-
 def open_transport(args: argparse.Namespace) -> Transport:
     return SerialTransport(args.port, args.baud)
-
-
-def resolve_source(requested: str, configured: str, backend: str) -> str:
-    """Use the requested camera, or the configured one if it works, else the first that does."""
-    if requested.strip().lower() != "auto":
-        return requested
-    found = find_camera(opencv_opener(backend), preferred=configured)
-    if found is None:
-        print("  ERROR: no camera delivered frames. Connect one and close other camera apps.")
-        sys.exit(1)
-    print(f"  Camera source: {found}")
-    return found
 
 
 def open_camera(source: str, backend: str) -> cv2.VideoCapture:
@@ -877,146 +838,6 @@ def open_camera(source: str, backend: str) -> cv2.VideoCapture:
     return cap
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  Automatic rig calibration
-# ═══════════════════════════════════════════════════════════════════════
-
-MEASURE_SETTLE_MS = 350
-MEASURE_FRAMES = 4
-
-
-def make_measure(
-    ser: Transport,
-    cap: cv2.VideoCapture,
-    detector: LaserDetector,
-    *,
-    pan_limit: float,
-    tilt_limit: float,
-    win: str,
-):
-    """Return measure(pan, tilt): move there, let it settle, and find the dot."""
-
-    def measure(pan: float, tilt: float) -> tuple[float, float] | None:
-        if abs(pan) > pan_limit or abs(tilt) > tilt_limit:
-            raise AutoCalibrationError(
-                "The calibration needed to move past the configured servo limits. "
-                "Point the gimbal roughly at the middle of the camera view and try again."
-            )
-        start = time.perf_counter()
-        while (time.perf_counter() - start) * 1000 < MEASURE_SETTLE_MS:
-            send_angles(ser, pan, tilt, laser_on=True)
-            cap.grab()
-            time.sleep(SEND_INTERVAL_MS / 1000)
-        points: list[tuple[float, float]] = []
-        frame = None
-        for _ in range(MEASURE_FRAMES):
-            send_angles(ser, pan, tilt, laser_on=True)
-            ok, image = cap.read()
-            if not ok:
-                continue
-            frame = image
-            found = detector.detect(image, roi_center=None)
-            if found is not None:
-                points.append(found.center)
-        dot: tuple[float, float] | None = None
-        if len(points) >= 2:
-            dot = (
-                float(np.median([p[0] for p in points])),
-                float(np.median([p[1] for p in points])),
-            )
-        else:
-            dot, _ = detect_laser_differential(ser, cap, pan, tilt, ser.next_sequence)
-        if frame is not None:
-            error = None
-            if dot is not None:
-                error = (dot[0] - frame.shape[1] / 2.0, dot[1] - frame.shape[0] / 2.0)
-            cv2.imshow(win, draw_center_ui(frame, pan, tilt, dot, error, "AUTO"))
-            cv2.waitKey(1)
-        return dot
-
-    return measure
-
-
-def rig_settings_apply(camera_cfg: dict) -> str | None:
-    """Why measured FOV and directions can't be used for tracking, or None if they can."""
-    backend = str(camera_cfg.get("source_backend", "opencv"))
-    orientation = str(camera_cfg.get("orientation", "landscape_native"))
-    if backend != "opencv":
-        return f"tracking uses the {backend} camera path, not the OpenCV camera calibrated here"
-    if orientation != "landscape_native":
-        return f"camera.orientation is {orientation}"
-    return None
-
-
-def auto_calibrate(
-    ser: Transport, cap: cv2.VideoCapture, *, source: str, port: str
-) -> RigCalibration | None:
-    data = load_runtime_yaml(CONFIG_PATH) if CONFIG_PATH.exists() else {}
-    gimbal = data.get("gimbal", {})
-    current = read_current_offsets(ser)
-    if current is None:
-        print("  ERROR: failed to read current firmware offsets over serial.")
-        return None
-    base_pan, base_tilt = current
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    win = "Calibration"
-    cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
-    print("\n  AUTOMATIC RIG CALIBRATION")
-    print("  The laser is on. Keep it away from people's eyes.")
-    print(f"  Current firmware trim: pan={base_pan:+.3f} deg  tilt={base_tilt:+.3f} deg")
-    measure = make_measure(
-        ser,
-        cap,
-        make_laser_detector(),
-        pan_limit=float(gimbal.get("pan_limit_deg", 90.0)),
-        tilt_limit=float(gimbal.get("tilt_limit_deg", 60.0)),
-        win=win,
-    )
-    try:
-        result = calibrate_rig(measure, width, height)
-    except AutoCalibrationError as exc:
-        print(f"  ERROR: {exc}")
-        return None
-    finally:
-        cv2.destroyWindow(win)
-
-    reason = rig_settings_apply(data.get("camera", {}))
-    fov = None if reason else result.hfov_deg
-    if (
-        _save_offsets(
-            ser, base_pan + result.center_pan_deg, base_tilt + result.center_tilt_deg, fov
-        )
-        is None
-    ):
-        return None
-    profile: dict = {"serial_port": port, "frame_width": width, "frame_height": height}
-    if source.isdigit():
-        profile["source"] = source
-    if reason:
-        print(f"  Kept FOV and servo directions from config.yaml: {reason}.")
-    else:
-        profile.update(
-            camera_fov_deg=round(result.hfov_deg, 2),
-            invert_pan=result.invert_pan,
-            invert_tilt=result.invert_tilt,
-        )
-    if result.notes:
-        profile["notes"] = " ".join(result.notes)
-    path = profile_path(CONFIG_PATH)
-    save_rig_profile(path, profile)
-    print(
-        f"  Pan {'inverted' if result.invert_pan else 'normal'}, "
-        f"tilt {'inverted' if result.invert_tilt else 'normal'}, "
-        f"effective FOV {result.hfov_deg:.1f} deg "
-        f"(pan fit R2 {result.pan_fit.r2:.4f}, {result.pan_fit.points} points)"
-    )
-    for note in result.notes:
-        print(f"  Note: {note}")
-    print(f"    -> {path} updated")
-    return result
-
-
 def _kill_previous_instance():
     """Compatibility name: own hardware without trusting or signalling saved PIDs."""
     from src.runtime.instance_lock import InstanceLock, shared_lock_path
@@ -1025,36 +846,24 @@ def _kill_previous_instance():
 
 
 def main() -> None:
-    global CONFIG_PATH
-    parser = argparse.ArgumentParser(description="Gimbal and camera calibration tool")
-    parser.add_argument("--port", default="auto", help="Serial port, or auto (default)")
+    parser = argparse.ArgumentParser(description="Gimbal center calibration tool")
+    parser.add_argument("--port", default="COM4", help="Serial port")
     parser.add_argument("--baud", type=int, default=921600, help="Baud rate")
-    parser.add_argument("--source", default="auto", help="Camera source, or auto (default)")
+    parser.add_argument("--source", default="0", help="Camera source")
     parser.add_argument("--backend", default="auto", choices=("dshow", "msmf", "ffmpeg", "auto"))
-    parser.add_argument("--config", type=Path, default=CONFIG_PATH, help="Config file")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--manual", action="store_true", help="Jog by hand, then auto-refine the centre"
+    parser.add_argument(
+        "--auto", action="store_true", help="Skip manual jog, auto-converge immediately"
     )
-    mode.add_argument(
-        "--auto",
-        action="store_true",
-        help="Automatic rig calibration (the default; kept for older scripts)",
-    )
-    mode.add_argument("--reset", action="store_true", help="Reset all offsets to zero and exit")
+    parser.add_argument("--reset", action="store_true", help="Reset all offsets to zero and exit")
     args = parser.parse_args()
-    CONFIG_PATH = args.config
 
     print()
     print("  " + "=" * 52)
-    print("    GIMBAL CALIBRATION")
+    print("    GIMBAL CENTER CALIBRATION")
     print("  " + "=" * 52)
 
     gpu = _check_gpu()
     print(f"  GPU acceleration: {'ENABLED' if gpu else 'CPU fallback'}")
-
-    data = load_runtime_yaml(CONFIG_PATH) if CONFIG_PATH.exists() else {}
-    args.port = resolve_port(args.port, str(data.get("comms", {}).get("serial_port", "")))
 
     with _kill_previous_instance():
         ser = open_transport(args)
@@ -1064,16 +873,12 @@ def main() -> None:
                 if not reset_offsets(ser):
                     sys.exit(1)
             else:
-                source = resolve_source(args.source, str(data.get("source", "0")), args.backend)
-                cap = open_camera(source, args.backend)
+                cap = open_camera(args.source, args.backend)
                 try:
-                    if args.manual:
-                        result = calibrate(ser, cap)
-                    else:
-                        result = auto_calibrate(ser, cap, source=source, port=args.port)
+                    result = calibrate(ser, cap, auto=args.auto)
                     if result is None:
                         sys.exit(1)
-                    print("\n  Calibration finished.\n")
+                    print("\n  Center calibration stage finished.\n")
 
                     print("  Holding gimbal at centered reference ...")
                     hold_position(ser, 0.0, 0.0, duration_ms=3000)

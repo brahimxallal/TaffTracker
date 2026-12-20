@@ -17,8 +17,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import urllib.request
-import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,12 +36,10 @@ PUBLIC_WEIGHTS = "yolo26n-pose.pt"  # Ultralytics YOLO26n pose, COCO, 17 keypoin
 DOG_WEIGHTS = Path("models/Enhanceddog/best.pt")
 STAMP_NAME = "taff-setup.json"
 TOOLS_DIR = Path(".codex_tools")
-# The scrcpy bundle config.yaml points at (scrcpy.scrcpy_dir). The SHA-256 is the
-# one scrcpy publishes in doc/windows.md for this release.
-SCRCPY_NAME = "scrcpy-win64-v5.0.1"
-SCRCPY_URL = f"https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/{SCRCPY_NAME}.zip"
-SCRCPY_SHA256 = "b12a2c4ee8be317422451fc7dcf8ee20a71b5ea7ef9ad73ddd825a25316227a5"
-SCRCPY_MAX_BYTES = 64 * 1024 * 1024
+# The DroidCam desktop client gives the phone a Windows virtual camera, the
+# lowest-latency source tested on the reference rig. Either client counts.
+DROIDCAM_WINGET_IDS = ("dev47apps.DroidCamOBSClient", "dev47apps.DroidCam")
+DROIDCAM_DIRS = ("DroidCam",)
 PLATFORMIO_SPEC = "platformio==6.2.0"  # the version CI builds the firmware with
 PLATFORMIO_VENV = TOOLS_DIR / "platformio"
 
@@ -297,36 +293,6 @@ def pending_installs(report: dict[str, object]) -> list[str]:
     return names
 
 
-def _download(url: str, destination: Path) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": "TaffTracker-setup"})
-    with urllib.request.urlopen(request, timeout=60) as response, destination.open("wb") as out:
-        total = 0
-        while chunk := response.read(1 << 16):
-            total += len(chunk)
-            if total > SCRCPY_MAX_BYTES:
-                raise ValueError("the download is larger than expected")
-            out.write(chunk)
-
-
-def install_scrcpy_archive(archive: Path, tools_dir: Path) -> Path:
-    """Check the archive against the pinned SHA-256 and unpack only the expected folder."""
-    digest = hashlib.sha256()
-    with archive.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 16), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != SCRCPY_SHA256:
-        raise ValueError("the scrcpy download did not match the published SHA-256")
-    prefix = SCRCPY_NAME + "/"
-    with zipfile.ZipFile(archive) as bundle:
-        names = bundle.namelist()
-        for name in names:
-            parts = Path(name).parts
-            if not name.startswith(prefix) or ".." in parts or Path(name).is_absolute():
-                raise ValueError(f"unexpected path in the scrcpy archive: {name}")
-        bundle.extractall(tools_dir)
-    return tools_dir / SCRCPY_NAME
-
-
 class Setup:
     def __init__(
         self,
@@ -338,10 +304,8 @@ class Setup:
         run: Runner = subprocess.run,
         ask: Callable[[str], str] = input,
         interactive: bool | None = None,
-        fetch: Callable[[str, Path], object] | None = None,
     ) -> None:
         self.plan = plan
-        self._fetch = fetch or _download
         self.root = root
         self.yes = yes
         self.dry_run = dry_run
@@ -655,36 +619,41 @@ class Setup:
                     "fix it, then run setup again."
                 )
 
-    def ensure_scrcpy(self) -> None:
-        """Windows: download and unpack the pinned scrcpy bundle for phone cameras."""
-        target = self.root / TOOLS_DIR / SCRCPY_NAME
-        if (target / "scrcpy-server").is_file() and (target / "adb.exe").is_file():
-            return
-        self.step("Phone camera tool (scrcpy 5.0.1)")
+    def droidcam_installed(self) -> bool:
+        for variable in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(variable)
+            if base and any((Path(base) / name).is_dir() for name in DROIDCAM_DIRS):
+                return True
+        if not shutil.which("winget"):
+            return False
+        return any(
+            self.call(["winget", "list", "-e", "--id", package], capture=True).returncode == 0
+            for package in DROIDCAM_WINGET_IDS
+        )
+
+    def ensure_droidcam(self) -> None:
+        """Windows: the DroidCam desktop client provides the phone camera."""
+        self.step("Phone camera (DroidCam desktop client)")
         if self.dry_run:
-            print(
-                f"  Would download {SCRCPY_NAME}.zip, check its SHA-256 and unpack it to {target}."
-            )
+            print("  Would check for the DroidCam client and offer to install it with winget.")
             return
-        if not self.confirm(
-            "Download scrcpy (about 11 MB) so an Android phone can be the camera?", default=True
-        ):
-            self.plan.notes.append("Phone cameras need scrcpy; run setup again to download it.")
+        if self.droidcam_installed():
+            print("  DroidCam client found.")
             return
-        archive = self.root / TOOLS_DIR / f"{SCRCPY_NAME}.zip.part"
-        archive.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self._fetch(SCRCPY_URL, archive)
-            install_scrcpy_archive(archive, self.root / TOOLS_DIR)
-        except (OSError, ValueError, zipfile.BadZipFile) as exc:
-            self.plan.notes.append(
-                f"Could not set up scrcpy ({exc}). USB webcams still work; run setup again "
-                "for phone cameras."
-            )
-            return
-        finally:
-            archive.unlink(missing_ok=True)
-        print(f"  Unpacked scrcpy to {target}.")
+        install = shutil.which("winget") is not None and self.confirm(
+            "The DroidCam client is not installed. Install it with winget?", default=True
+        )
+        if install:
+            # winget shows its own license prompt; setup never accepts it for you.
+            result = self.call(["winget", "install", "-e", "--id", DROIDCAM_WINGET_IDS[0]])
+            if result.returncode == 0:
+                print("  DroidCam client installed.")
+                return
+        self.plan.notes.append(
+            "Install the DroidCam client from https://droidcam.app (or with winget install -e "
+            f"--id {DROIDCAM_WINGET_IDS[0]}) and the DroidCam app on your phone. A USB webcam "
+            "works without it."
+        )
 
     def ensure_platformio(self) -> None:
         """Make PlatformIO available for launch.bat firmware upload."""
@@ -763,7 +732,7 @@ class Setup:
             self.export_engines(targets)
         if plan.uses_gpu:
             if os.name == "nt":
-                self.ensure_scrcpy()
+                self.ensure_droidcam()
             self.ensure_platformio()
         if self.dry_run and not self.python.exists():
             self.step("Readiness check (scripts.launcher check, as launch.bat check)")
@@ -782,6 +751,10 @@ class Setup:
         print("Next steps:")
         if self.plan.uses_gpu:
             if windows:
+                print(
+                    "  Start the phone camera: open DroidCam on the phone and the DroidCam "
+                    "desktop client, connect, and start the video."
+                )
                 print("  Track a person without the gimbal:  .\\launch.bat human --no-comm")
                 print(
                     "  Flash the ESP32-S3 (check the port first):  .\\launch.bat firmware upload --dry-run"

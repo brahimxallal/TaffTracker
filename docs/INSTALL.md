@@ -226,25 +226,11 @@ and [video options](https://github.com/Genymobile/scrcpy/blob/v5.0.1/doc/video.m
 
 ## 5. Camera calibration
 
-### 5.0 Automatic calibration
-`launch.bat calibrate` (or `python scripts/calibrate.py` on Linux) needs the
-laser and USB serial. It finds the ESP32 port and a working camera, learns the
-servo directions from small moves, centres the laser, saves the centre trim to
-the ESP32, and sweeps pan and tilt to fit an effective FOV. It writes
-`camera_fov_deg`, `invert_pan`, `invert_tilt`, `source` and `serial_port` to
-`calibration_data/rig_profile.json`. The launcher, the CLI and the GUI apply
-that file on top of `config.yaml`; command-line options still win. It keeps
-the FOV and directions from `config.yaml` when tracking uses a phone path or a
-rotated orientation, because it calibrates through the OpenCV camera. It
-refuses to save when the dot is lost or the sweep is too noisy. Delete the file
-to go back to `config.yaml`. The sections below are the manual way.
-
 ### 5.1 Camera FOV
 The aiming math uses a pinhole model derived from a single horizontal
-field-of-view value. Automatic calibration measures it for you. To set it by
-hand, measure your camera's HFOV once (a ruler at a known distance is fine,
-see ["Measuring camera HFOV"](#measuring-camera-hfov)) and set it in
-`config.yaml`:
+field-of-view value. Measure your camera's HFOV once (a ruler at a
+known distance is fine — see ["Measuring camera HFOV"](#measuring-camera-hfov))
+and set it in `config.yaml`:
 ```yaml
 camera:
   fov: 66.2           # phone camera example; set to your camera's value
@@ -269,7 +255,7 @@ correction is distinct from the firmware center trim below.
 ### 5.3 Gimbal center calibration
 Align the laser with the optical center and persist servo offsets to ESP32 NVS:
 ```bash
-python scripts/calibrate.py --manual --port COM4
+python scripts/calibrate.py --port COM4
 ```
 Saves `calibration_data/servo_limits.json` and pushes the offsets to
 firmware so the next boot uses them automatically.

@@ -12,9 +12,8 @@ import logging
 from pathlib import Path
 
 from src.config import PipelineConfig
-from src.config_loader import build_config_from_yaml
+from src.config_loader import build_config_from_yaml, load_yaml_config
 from src.inference.engine_validation import validate_tensorrt_engine_compatibility
-from src.rig_profile import load_runtime_yaml
 from src.shared.pose_schema import get_pose_schema
 
 LOGGER = logging.getLogger("main")
@@ -90,7 +89,7 @@ def build_config(args: argparse.Namespace) -> PipelineConfig:
         str(path).startswith(("//", "\\\\")) for path in (run_dir, config_path)
     ):
         raise ValueError("--run-dir requires local config and output paths")
-    yaml_data = load_runtime_yaml(config_path)
+    yaml_data = load_yaml_config(config_path)
     cli_overrides = {k: v for k, v in vars(args).items() if v is not None and k != "config"}
     config = build_config_from_yaml(yaml_data, cli_overrides, config_path=config_path)
     LOGGER.info(

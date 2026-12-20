@@ -10,7 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -249,8 +249,7 @@ class Launcher:
         try:
             import yaml
 
-            from src.config_loader import build_config_from_yaml
-            from src.rig_profile import load_runtime_yaml
+            from src.config_loader import build_config_from_yaml, load_yaml_config
         except ImportError as exc:
             raise LauncherError(
                 f"Configuration needs {exc.name}. Install requirements.txt in the selected Python environment."
@@ -261,7 +260,7 @@ class Launcher:
                     f"Config file not found: {self.config_path}. Use Edit Config to repair it."
                 )
             return build_config_from_yaml(
-                load_runtime_yaml(self.config_path), overrides, config_path=self.config_path
+                load_yaml_config(self.config_path), overrides, config_path=self.config_path
             )
         except yaml.YAMLError as exc:
             raise LauncherError(
@@ -312,6 +311,29 @@ class Launcher:
                 command.append(str(value))
         return command
 
+    def working_camera(self, config: PipelineConfig) -> str | None:
+        """Keep the configured OpenCV camera when it gives frames, else use the first that does.
+
+        The DroidCam desktop client's virtual camera is the configured source on the
+        reference rig. When another webcam took that index, or it moved, this finds
+        a camera that works instead of failing at startup.
+        """
+        if config.mode != "camera" or config.camera.source_backend != "opencv":
+            return None
+        if not config.source.strip().isdigit():
+            return None
+        from src.capture.camera_probe import find_camera, opencv_opener
+
+        found = find_camera(opencv_opener(config.camera.backend), preferred=config.source)
+        if found is None:
+            raise LauncherError(
+                "No camera gave a picture. Start the video in the DroidCam desktop client "
+                "(or connect a webcam), close other camera apps, then try again."
+            )
+        if found != config.source:
+            print(f"Camera {config.source} gave no picture; using camera {found} instead.")
+        return found
+
     def gpu_check(self) -> int:
         code = (
             "import sys\n"
@@ -360,13 +382,15 @@ class Launcher:
         command = self.tracking_command(options)
         if self.dry_run:
             return self.run(command)
-        if not self.ensure_engine(
-            self.load_config(options.overrides()), options.target, interactive=interactive
-        ):
+        config = self.load_config(options.overrides())
+        if not self.ensure_engine(config, options.target, interactive=interactive):
             return 1
-        if interactive or sys.stdin.isatty():
-            self.offer_calibration(options)
-            command = self.tracking_command(options)
+        run_options = options
+        if options.source is None:
+            found = self.working_camera(config)
+            if found is not None and found != config.source:
+                run_options = replace(options, source=found)
+                command = self.tracking_command(run_options)
         if remember:
             try:
                 save_options(self.state_path, options)
@@ -384,7 +408,7 @@ class Launcher:
             )
             if not interactive or input("R = relaunch, Enter = menu: ").strip().lower() != "r":
                 return result
-            command = self.tracking_command(options)
+            command = self.tracking_command(run_options)
 
     def gui(self, *, demo: bool = False) -> int:
         command = self.python("-m", "src.gui.app", "--config", str(self.config_path))
@@ -454,64 +478,24 @@ class Launcher:
         return self.run(command)
 
     def calibrate(self, flag: str | None = None) -> int:
-        """Run the calibration tool. No flag is the automatic rig calibration."""
         config = self.load_config()
         port = choose_serial_port(
             config.comms.serial_port, discover_ports(), explicit=self.serial_port
         )
         command = self.python(
-            "-m",
-            "scripts.calibrate",
-            "--port",
-            port,
-            "--baud",
-            str(config.comms.baud_rate),
-            "--config",
-            str(self.config_path),
+            "-m", "scripts.calibrate", "--port", port, "--baud", str(config.comms.baud_rate)
         )
         if flag != "--reset":
-            # The tool tries the configured camera first, then finds one that works.
-            command += ["--backend", config.camera.backend]
-        if flag and flag != "--auto":
+            print("Calibration uses an OpenCV camera index or URL.")
+            source = (
+                config.source
+                if self.dry_run
+                else input(f"Camera source [{config.source}]: ").strip() or config.source
+            )
+            command += ["--source", source, "--backend", config.camera.backend]
+        if flag:
             command.append(flag)
         return self.run(command)
-
-    def needs_calibration(self) -> bool:
-        from src.rig_profile import profile_path
-
-        return not profile_path(self.config_path).is_file()
-
-    def offer_calibration(self, options: LaunchOptions) -> None:
-        """Before the first gimbal run on this rig, calibrate it (one question, for the laser)."""
-        config = self.load_config(options.overrides())
-        if not config.comms.enabled or config.comms.channel not in ("serial", "auto"):
-            return
-        if not self.needs_calibration():
-            return
-        try:
-            port = choose_serial_port(
-                config.comms.serial_port,
-                discover_ports(),
-                explicit=options.serial_port or self.serial_port,
-                allow_missing=True,
-            )
-        except LauncherError:
-            return
-        if port is None:
-            return
-        print(
-            "This gimbal has not been calibrated on this PC yet. Automatic calibration finds the "
-            "servo directions, centres the laser and measures the camera FOV (about a minute). "
-            "It turns the laser on."
-        )
-        answer = input("Calibrate now? [Y/n]: ").strip().lower()
-        if answer not in ("", "y", "yes"):
-            print(
-                "Skipped. Run launch.bat calibrate any time; config.yaml values are used until then."
-            )
-            return
-        if self.calibrate() != 0:
-            print("Calibration did not finish; tracking uses the values in config.yaml.")
 
     def camera_preview(self, source: str | None = None) -> int:
         import cv2
@@ -622,17 +606,16 @@ class Launcher:
         choice = self.select(
             "Gimbal calibration (USB)",
             {
-                "1": "Automatic calibration (recommended)",
-                "2": "Manual jog, then auto-refine",
+                "1": "Interactive calibration",
+                "2": "Automatic calibration",
                 "3": "Reset offsets",
                 "0": "Back",
             },
-            default="1",
         )
         return (
             0
             if choice == "0"
-            else self.calibrate({"1": None, "2": "--manual", "3": "--reset"}[choice])
+            else self.calibrate({"1": None, "2": "--auto", "3": "--reset"}[choice])
         )
 
     def export_menu(self) -> int:
@@ -829,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "operation",
         nargs="?",
-        help="firmware: build/upload/monitor/rebuild; export: human/dog/all; calibrate: auto (default)/manual/reset; scrcpy: preview/modes/benchmark",
+        help="firmware: build/upload/monitor/rebuild; export: human/dog/all; calibrate: auto/reset; scrcpy: preview/modes/benchmark",
     )
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     parser.add_argument(
@@ -851,7 +834,7 @@ def main(argv: list[str] | None = None) -> int:
     allowed = {
         "firmware": ("build", "upload", "monitor", "rebuild"),
         "export": ("human", "dog", "all"),
-        "calibrate": (None, "auto", "manual", "reset"),
+        "calibrate": (None, "auto", "reset"),
         "scrcpy": (None, "preview", "modes", "benchmark"),
     }
     if args.action in allowed and args.operation not in allowed[args.action]:
