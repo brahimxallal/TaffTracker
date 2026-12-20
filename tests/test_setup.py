@@ -368,3 +368,48 @@ def test_low_disk_space_stops_before_creating_env(checkout, monkeypatch):
     with pytest.raises(setup.SetupError, match="Free some space"):
         make(checkout, runner, yes=True).run()
     assert runner.commands == []
+
+
+def test_droidcam_client_found_in_program_files_needs_nothing(checkout, monkeypatch):
+    (checkout / "pf" / "DroidCam").mkdir(parents=True)
+    monkeypatch.setenv("ProgramFiles", str(checkout / "pf"))
+    runner = FakeRunner()
+    app = make(checkout, runner, profile="gpu")
+    app.ensure_droidcam()
+    assert runner.commands == [] and app.plan.notes == []
+
+
+def test_missing_droidcam_client_is_installed_with_winget(checkout, monkeypatch):
+    monkeypatch.setenv("ProgramFiles", str(checkout / "none"))
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.setattr(setup.shutil, "which", lambda name: "winget.exe")
+
+    class NotListed(FakeRunner):
+        def __call__(self, command, **kwargs):
+            self.commands.append(command)
+            return done(returncode=1 if command[:2] == ["winget", "list"] else 0)
+
+    runner = NotListed()
+    app = make(checkout, runner, profile="gpu", yes=True)
+    app.ensure_droidcam()
+    assert ["winget", "install", "-e", "--id", setup.DROIDCAM_WINGET_IDS[0]] in runner.commands
+    assert not any("--accept-package-agreements" in c for c in runner.commands)
+
+
+def test_without_winget_setup_says_where_to_get_droidcam(checkout, monkeypatch):
+    monkeypatch.setenv("ProgramFiles", str(checkout / "none"))
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    app = make(checkout, FakeRunner(), profile="gpu")
+    app.ensure_droidcam()
+    assert any("droidcam.app" in note for note in app.plan.notes)
+
+
+def test_platformio_is_installed_into_the_tools_folder_when_missing(checkout, monkeypatch):
+    import scripts.launcher as launcher
+
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: None)
+    monkeypatch.setattr(launcher.Path, "home", lambda: checkout / "home")
+    runner = FakeRunner()
+    make(checkout, runner, profile="gpu").ensure_platformio()
+    assert any(setup.PLATFORMIO_SPEC in command for command in runner.commands)

@@ -152,7 +152,7 @@ def test_rebuild_stops_if_clean_fails(app, launcher, monkeypatch):
     tasks = app.root / ".vscode/tasks.json"
     tasks.parent.mkdir()
     tasks.write_bytes(Path(".vscode/tasks.json").read_bytes())
-    monkeypatch.setattr(launcher, "find_platformio", lambda: "pio.exe")
+    monkeypatch.setattr(launcher, "find_platformio", lambda *_: "pio.exe")
     calls = []
 
     def run(command, **kwargs):

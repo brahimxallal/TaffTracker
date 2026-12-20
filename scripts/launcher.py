@@ -10,7 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,11 @@ if TYPE_CHECKING:
     from src.config import PipelineConfig
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+ESPRESSIF_VID = 0x303A
+# CP210x (Silicon Labs), CH34x (WCH) and FTDI bridges used on ESP32 dev boards.
+USB_UART_VIDS = frozenset({0x10C4, 0x1A86, 0x0403})
 
 
 class LauncherError(ValueError):
@@ -133,26 +138,39 @@ def choose_serial_port(
         )
     if configured.casefold() in devices:
         return devices[configured.casefold()]
-    native = [item.device for item in ports if item.vid == 0x303A]
+    native = [item.device for item in ports if getattr(item, "vid", None) == ESPRESSIF_VID]
     if len(native) == 1:
         return native[0]
     if len(native) > 1:
         raise LauncherError(
             "Multiple ESP32 devices found. Select one with --serial-port or Custom Track."
         )
+    # Many ESP32-S3 boards reach the PC through a USB-to-UART bridge instead.
+    bridges = [item.device for item in ports if getattr(item, "vid", None) in USB_UART_VIDS]
+    if len(bridges) == 1:
+        return bridges[0]
+    if len(bridges) > 1:
+        raise LauncherError(
+            "Several USB serial adapters found. Select the ESP32 with --serial-port or Custom Track."
+        )
     if allow_missing:
         return None
     raise LauncherError(
-        f"Configured port {configured} is absent; no unique native ESP32 found. Select a connected serial port explicitly."
+        f"Configured port {configured} is absent and no single ESP32 or USB serial adapter was found. Connect the gimbal or select its port explicitly."
     )
 
 
-def find_platformio() -> str:
-    local = Path.home() / ".platformio/penv/Scripts/pio.exe"
-    found = str(local) if local.is_file() else shutil.which("pio")
+def find_platformio(root: Path = ROOT) -> str:
+    candidates = (
+        root / ".codex_tools/platformio/Scripts/pio.exe",  # installed by setup
+        root / ".codex_tools/platformio/bin/pio",
+        Path.home() / ".platformio/penv/Scripts/pio.exe",
+    )
+    local = next((path for path in candidates if path.is_file()), None)
+    found = str(local) if local else shutil.which("pio")
     if not found:
         raise LauncherError(
-            "PlatformIO was not found. Install the VS Code PlatformIO extension or add pio to PATH."
+            "PlatformIO was not found. Run setup again to install it, or add pio to PATH."
         )
     return found
 
@@ -293,6 +311,29 @@ class Launcher:
                 command.append(str(value))
         return command
 
+    def working_camera(self, config: PipelineConfig) -> str | None:
+        """Keep the configured OpenCV camera when it gives frames, else use the first that does.
+
+        The DroidCam desktop client's virtual camera is the configured source on the
+        reference rig. When another webcam took that index, or it moved, this finds
+        a camera that works instead of failing at startup.
+        """
+        if config.mode != "camera" or config.camera.source_backend != "opencv":
+            return None
+        if not config.source.strip().isdigit():
+            return None
+        from src.capture.camera_probe import find_camera, opencv_opener
+
+        found = find_camera(opencv_opener(config.camera.backend), preferred=config.source)
+        if found is None:
+            raise LauncherError(
+                "No camera gave a picture. Start the video in the DroidCam desktop client "
+                "(or connect a webcam), close other camera apps, then try again."
+            )
+        if found != config.source:
+            print(f"Camera {config.source} gave no picture; using camera {found} instead.")
+        return found
+
     def gpu_check(self) -> int:
         code = (
             "import sys\n"
@@ -341,10 +382,15 @@ class Launcher:
         command = self.tracking_command(options)
         if self.dry_run:
             return self.run(command)
-        if not self.ensure_engine(
-            self.load_config(options.overrides()), options.target, interactive=interactive
-        ):
+        config = self.load_config(options.overrides())
+        if not self.ensure_engine(config, options.target, interactive=interactive):
             return 1
+        run_options = options
+        if options.source is None:
+            found = self.working_camera(config)
+            if found is not None and found != config.source:
+                run_options = replace(options, source=found)
+                command = self.tracking_command(run_options)
         if remember:
             try:
                 save_options(self.state_path, options)
@@ -362,7 +408,7 @@ class Launcher:
             )
             if not interactive or input("R = relaunch, Enter = menu: ").strip().lower() != "r":
                 return result
-            command = self.tracking_command(options)
+            command = self.tracking_command(run_options)
 
     def gui(self, *, demo: bool = False) -> int:
         command = self.python("-m", "src.gui.app", "--config", str(self.config_path))
@@ -382,7 +428,7 @@ class Launcher:
         return self.run(command)
 
     def firmware(self, action: str) -> int:
-        executable = find_platformio()
+        executable = find_platformio(self.root)
         port = None
         if action in ("upload", "monitor"):
             try:

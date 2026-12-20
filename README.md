@@ -61,7 +61,7 @@ Only a fresh, valid packet moves it back to tracking. [docs/ARCHITECTURE.md](doc
 | --- | --- |
 | ESP32-S3 | Tested on ESP32-S3-N16R8 |
 | 2 × MG996R servos | Pan and tilt, on their own 5 to 6 V supply |
-| Camera | USB webcam or an Android phone (DroidCam, scrcpy or the TaffCam app) |
+| Camera | A phone running DroidCam (Android or iPhone), or a USB webcam |
 | NVIDIA GPU | Compute 7.5 or newer, tested on a GTX 1650 SUPER |
 | Laser diode (optional) | Used for boresight calibration |
 
@@ -98,7 +98,15 @@ Setup finds 64-bit Python 3.12 and offers to install it if it's missing. Then it
 | `--cpu` | Skips the GPU packages and sets up the tests only |
 | `--yes` | Answers yes to every question |
 
-For dog tracking, put your dog weights at `models/Enhanceddog/best.pt` before you run setup. To build and flash the firmware you also need [PlatformIO Core](docs/INSTALL.md#6-firmware-build-and-flash). [docs/INSTALL.md](docs/INSTALL.md) covers manual setup, the phone camera and calibration.
+On a GPU machine, setup also installs PlatformIO 6.2.0 into `.codex_tools` so the launcher can flash the ESP32-S3. On Windows it checks for the DroidCam desktop client and offers to install it with winget.
+
+For dog tracking, put your dog weights at `models/Enhanceddog/best.pt` before you run setup. [docs/INSTALL.md](docs/INSTALL.md) covers manual setup.
+
+### Camera
+
+The camera is a phone running DroidCam. Of everything I tested it has the lowest latency, and it tracks correctly on Android and iPhone at any resolution with no calibration. One step is still manual: open DroidCam on the phone, then connect to it in the DroidCam desktop client and start the video. The tracker reads the client's virtual camera.
+
+The launcher uses the camera index in `config.yaml` (`0`). If that camera gives no picture, it picks the first one that does and tells you which. The ESP32 port is found the same way: the one in `config.yaml`, else a single native ESP32, else a single CP210x, CH34x or FTDI adapter.
 
 ## Usage
 
@@ -113,7 +121,7 @@ For dog tracking, put your dog weights at `models/Enhanceddog/best.pt` before yo
 .\launch.bat dog                         # track a dog
 ```
 
-Tracking opens a window with the camera feed and the overlay. ESC stops it and H shows the controls. On Linux, run the tracker straight from the environment:
+Start the video in the DroidCam desktop client first. Tracking opens a window with the camera feed and the overlay. ESC stops it and H shows the controls. On Linux, run the tracker straight from the environment:
 
 ```bash
 .venv/bin/python -m src.main --mode camera --target human --source 0 --no-comm
@@ -129,7 +137,6 @@ python -m src.main --mode video --source videos/your_clip.mp4 --config config.ya
 Settings live in `config.yaml`, and command-line arguments override them. More in the docs:
 
 - [Use an Android phone as the camera](docs/INSTALL.md#android-camera-via-scrcpy)
-- [Calibrate the camera FOV and the laser](docs/INSTALL.md#5-camera-calibration)
 - [Measure latency and tune the filters](docs/TUNING.md)
 
 ## Tests

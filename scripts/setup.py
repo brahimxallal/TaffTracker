@@ -35,6 +35,13 @@ HUMAN_WEIGHTS = Path("models/yolo26n-person-17pose.pt")
 PUBLIC_WEIGHTS = "yolo26n-pose.pt"  # Ultralytics YOLO26n pose, COCO, 17 keypoints
 DOG_WEIGHTS = Path("models/Enhanceddog/best.pt")
 STAMP_NAME = "taff-setup.json"
+TOOLS_DIR = Path(".codex_tools")
+# The DroidCam desktop client gives the phone a Windows virtual camera, the
+# lowest-latency source tested on the reference rig. Either client counts.
+DROIDCAM_WINGET_IDS = ("dev47apps.DroidCamOBSClient", "dev47apps.DroidCam")
+DROIDCAM_DIRS = ("DroidCam",)
+PLATFORMIO_SPEC = "platformio==6.2.0"  # the version CI builds the firmware with
+PLATFORMIO_VENV = TOOLS_DIR / "platformio"
 
 QUERY = "name,driver_version,compute_cap,memory.total"
 QUERY_FALLBACK = "name,driver_version,memory.total"
@@ -612,6 +619,81 @@ class Setup:
                     "fix it, then run setup again."
                 )
 
+    def droidcam_installed(self) -> bool:
+        for variable in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(variable)
+            if base and any((Path(base) / name).is_dir() for name in DROIDCAM_DIRS):
+                return True
+        if not shutil.which("winget"):
+            return False
+        return any(
+            self.call(["winget", "list", "-e", "--id", package], capture=True).returncode == 0
+            for package in DROIDCAM_WINGET_IDS
+        )
+
+    def ensure_droidcam(self) -> None:
+        """Windows: the DroidCam desktop client provides the phone camera."""
+        self.step("Phone camera (DroidCam desktop client)")
+        if self.dry_run:
+            print("  Would check for the DroidCam client and offer to install it with winget.")
+            return
+        if self.droidcam_installed():
+            print("  DroidCam client found.")
+            return
+        install = shutil.which("winget") is not None and self.confirm(
+            "The DroidCam client is not installed. Install it with winget?", default=True
+        )
+        if install:
+            # winget shows its own license prompt; setup never accepts it for you.
+            result = self.call(["winget", "install", "-e", "--id", DROIDCAM_WINGET_IDS[0]])
+            if result.returncode == 0:
+                print("  DroidCam client installed.")
+                return
+        self.plan.notes.append(
+            "Install the DroidCam client from https://droidcam.app (or with winget install -e "
+            f"--id {DROIDCAM_WINGET_IDS[0]}) and the DroidCam app on your phone. A USB webcam "
+            "works without it."
+        )
+
+    def ensure_platformio(self) -> None:
+        """Make PlatformIO available for launch.bat firmware upload."""
+        from scripts.launcher import LauncherError, find_platformio
+
+        try:
+            find_platformio(self.root)
+            return
+        except LauncherError:
+            pass
+        self.step(f"Firmware toolchain ({PLATFORMIO_SPEC})")
+        venv = self.root / PLATFORMIO_VENV
+        if self.dry_run:
+            print(f"  Would install {PLATFORMIO_SPEC} into {venv}.")
+            return
+        if not self.confirm(
+            "Install PlatformIO so the launcher can flash the ESP32-S3?", default=True
+        ):
+            self.plan.notes.append(
+                "Flashing the ESP32-S3 needs PlatformIO; run setup again to add it."
+            )
+            return
+        python = venv_python(venv)
+        if not python.exists():
+            result = self.call([sys.executable, "-m", "venv", venv])
+            if result.returncode != 0 or not python.exists():
+                self.plan.notes.append(
+                    "Could not create the PlatformIO environment; run setup again."
+                )
+                return
+        result = self.call(
+            [python, "-m", "pip", "install", "--disable-pip-version-check", PLATFORMIO_SPEC]
+        )
+        if result.returncode != 0:
+            self.plan.notes.append(
+                "PlatformIO did not install. Check the connection and run setup again."
+            )
+            return
+        print(f"  PlatformIO is ready in {venv}.")
+
     def readiness_check(self) -> None:
         self.step("Readiness check (scripts.launcher check, as launch.bat check)")
         if self.dry_run:
@@ -648,6 +730,10 @@ class Setup:
             self.check_cuda()
             targets = self.ensure_weights()
             self.export_engines(targets)
+        if plan.uses_gpu:
+            if os.name == "nt":
+                self.ensure_droidcam()
+            self.ensure_platformio()
         if self.dry_run and not self.python.exists():
             self.step("Readiness check (scripts.launcher check, as launch.bat check)")
             print("  Would run the readiness check once the environment exists.")
@@ -665,6 +751,10 @@ class Setup:
         print("Next steps:")
         if self.plan.uses_gpu:
             if windows:
+                print(
+                    "  Start the phone camera: open DroidCam on the phone and the DroidCam "
+                    "desktop client, connect, and start the video."
+                )
                 print("  Track a person without the gimbal:  .\\launch.bat human --no-comm")
                 print(
                     "  Flash the ESP32-S3 (check the port first):  .\\launch.bat firmware upload --dry-run"
