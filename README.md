@@ -7,7 +7,6 @@
 
 <br>
 
-[![tests][tests-shield]][tests-url]
 [![firmware][firmware-shield]][firmware-url]
 [![Python][python-shield]][python-url]
 [![ESP-IDF][espidf-shield]][espidf-url]
@@ -95,7 +94,7 @@ Setup finds 64-bit Python 3.12 and offers to install it if it's missing. Then it
 | Option | What it does |
 | --- | --- |
 | `--dry-run` | Shows the plan and changes nothing |
-| `--cpu` | Skips the GPU packages and sets up the tests only |
+| `--cpu` | Skips the GPU packages and sets up the software profile only |
 | `--yes` | Answers yes to every question |
 
 On a GPU machine, setup also installs PlatformIO 6.2.0 into `.codex_tools` so the launcher can flash the ESP32-S3. On Windows it checks for the DroidCam desktop client and offers to install it with winget.
@@ -139,16 +138,6 @@ Settings live in `config.yaml`, and command-line arguments override them. More i
 - [Use an Android phone as the camera](docs/INSTALL.md#android-camera-via-scrcpy)
 - [Measure latency and tune the filters](docs/TUNING.md)
 
-## Tests
-
-More than 1,500 tests run without a GPU, a camera or an ESP32. Test doubles stand in for the hardware, and the firmware's protocol and safety code is compiled and tested on the host.
-
-```powershell
-.\.venv-software\Scripts\python.exe scripts/check.py
-```
-
-CI runs the same checks on Ubuntu and Windows, plus the firmware and Android builds.
-
 ## Roadmap
 
 - [ ] Publish newer latency figures (the current build is faster than the old demo video)
@@ -169,8 +158,6 @@ Brahim Allal · [@brahimxallal](https://github.com/brahimxallal) · [brahimxalla
 
 <!-- TODO(Brahim): add your LinkedIn here. -->
 
-[tests-shield]: https://github.com/brahimxallal/TaffTracker/actions/workflows/tests.yml/badge.svg?branch=main
-[tests-url]: https://github.com/brahimxallal/TaffTracker/actions/workflows/tests.yml
 [firmware-shield]: https://github.com/brahimxallal/TaffTracker/actions/workflows/firmware.yml/badge.svg?branch=main
 [firmware-url]: https://github.com/brahimxallal/TaffTracker/actions/workflows/firmware.yml
 [python-shield]: https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white

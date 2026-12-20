@@ -19,7 +19,6 @@ prune android/taffcam/.idea
 prune android/taffcam/.kotlin
 prune android/taffcam/build
 prune android/taffcam/app/build
-prune android/taffcam/protocol-tests/build
 global-exclude __pycache__ *.py[cod] local.properties compile_commands.json
 global-exclude .env .env.* *.env *.private *.key *.pem *.p12 *.pfx agent-token
 global-exclude *.engine *.onnx *.pt *.avi *.mp4 *.apk *.aab

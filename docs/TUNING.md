@@ -48,8 +48,7 @@ The `scripts/benchmark_pipeline.py`, `scripts/benchmark_preprocess.py`, and
 `scripts/analyze_velocity_smoother.py` commands also launch these modules.
 Supported operator
 commands in `scripts/` include `export_engines.py`, `calibrate.py`,
-`nudge_offset.py`, `laser_capture.py`, and `laser_debug.py`. The CI helper
-is `scripts/ci.sh`.
+`nudge_offset.py`, `laser_capture.py`, and `laser_debug.py`.
 
 ## Deterministic tracking evaluation and local reports
 

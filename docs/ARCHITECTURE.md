@@ -171,21 +171,7 @@ command writer against the same rig.
 
 ---
 
-## 8. Testing Strategy
-
-- **Unit** (`pytest -m unit`) — pure functions, dataclasses, controllers, filters.
-- **Integration** (`pytest -m integration`) — multi-process boundaries with stubbed hardware.
-- **Performance** (`pytest -m perf`) — microbenchmarks excluded from the Windows and Linux software CI jobs.
-
-`tests/conftest.py` stubs TensorRT and CUDA Python bindings at collection time.
-File playback with a real engine is a separate NVIDIA-host check.
-`python scripts/check.py` is the shared local/CI entry point. The real software
-demo runs the production process graph with synthetic factories and forced-off
-transports/auxiliaries; GUI heartbeat/shutdown checks exercise that graph.
-
----
-
-## 9. Where to Start Reading
+## 8. Where to Start Reading
 
 If you want to follow the data end-to-end, read in this order:
 
