@@ -1,6 +1,6 @@
 # Architecture
 
-This document is the public-facing architecture overview of **Vision Gimbal Tracker**. For day-to-day contributor guidance and pitfalls, see [`AGENTS.md`](../AGENTS.md).
+How TaffTracker is put together, from the camera to the servos.
 
 The system is a low-latency vision-guided pan/tilt tracker. A PC runs YOLO + TensorRT pose detection and produces angular setpoints, an ESP32-S3 runs a 200 Hz servo control loop, and a small binary protocol bridges the two.
 
@@ -196,4 +196,3 @@ If you want to follow the data end-to-end, read in this order:
 5. `src/output/process.py` → `src/output/auto_controller.py` → `src/shared/protocol.py` — angles to wire.
 6. `firmware/esp32s3_gimbal/src/control_task.c` — wire to servo PWM.
 
-The contributor-focused [`AGENTS.md`](../AGENTS.md) lists every key file and the current pitfalls you should know about before editing.

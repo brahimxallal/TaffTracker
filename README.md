@@ -147,7 +147,7 @@ More than 1,500 tests run without a GPU, a camera or an ESP32. Test doubles stan
 .\.venv-software\Scripts\python.exe scripts/check.py
 ```
 
-CI runs the same checks on Ubuntu and Windows, plus the firmware and Android builds. See [CONTRIBUTING.md](CONTRIBUTING.md).
+CI runs the same checks on Ubuntu and Windows, plus the firmware and Android builds.
 
 ## Roadmap
 
@@ -159,7 +159,7 @@ CI runs the same checks on Ubuntu and Windows, plus the firmware and Android bui
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Dependencies and model weights keep their own licenses, including the [Ultralytics license](https://www.ultralytics.com/license). To report a security problem privately, see [SECURITY.md](SECURITY.md).
+MIT, see [LICENSE](LICENSE). Dependencies and model weights keep their own licenses, including the [Ultralytics license](https://www.ultralytics.com/license). To report a security problem privately, email [brahimxallal@gmail.com](mailto:brahimxallal@gmail.com).
 
 Built on [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), [BoT-SORT](https://github.com/NirAharon/BoT-SORT), the [1 Euro filter](https://gery.casiez.net/1euro/) and [scrcpy](https://github.com/Genymobile/scrcpy).
 
