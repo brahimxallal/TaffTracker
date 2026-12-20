@@ -177,12 +177,12 @@ def choose_plan(
         )
         return software
     if probe.status == "none":
-        software.notes.append(f"No NVIDIA GPU found. Setting up the tests only. {gpu_note}")
+        software.notes.append(f"No NVIDIA GPU found. Setting up the software profile only. {gpu_note}")
         return software
     if probe.status == "error":
         raise SetupError(
             f"nvidia-smi failed ({probe.detail.rstrip('.')}). Install or repair the NVIDIA driver, "
-            "or run setup with --cpu for the tests only."
+            "or run setup with --cpu for the software profile only."
         )
     index = _visible_index(visible_devices)
     by_index = {gpu.index: gpu for gpu in probe.gpus}
@@ -196,18 +196,18 @@ def choose_plan(
     if major is None or major < MIN_DRIVER:
         raise SetupError(
             f"{gpu.name} uses NVIDIA driver {gpu.driver}; the CUDA 13 packages need driver "
-            f"{MIN_DRIVER} or newer. Update the driver, or run setup with --cpu for the tests only."
+            f"{MIN_DRIVER} or newer. Update the driver, or run setup with --cpu for the software profile only."
         )
     if gpu.compute is None:
         raise SetupError(
             f"Could not read the compute capability of {gpu.name}. Update the NVIDIA driver, "
-            "or run setup with --cpu for the tests only."
+            "or run setup with --cpu for the software profile only."
         )
     if not _supported(gpu):
         software.gpu = gpu
         software.notes.append(
             f"{gpu.name} has compute {gpu.compute_text}. TensorRT with CUDA 13 needs 7.5 "
-            "or newer, so setup installs the tests only."
+            "or newer, so setup installs the software profile only."
         )
         others = [other for other in probe.gpus if other.index != index and _supported(other)]
         if others:
@@ -714,7 +714,7 @@ class Setup:
                 f"{plan.gpu.memory_mib or '?'} MiB"
             )
         print(
-            f"Profile: {'GPU tracking' if plan.uses_gpu else 'software (tests only)'}, "
+            f"Profile: {'GPU tracking' if plan.uses_gpu else 'software only'}, "
             f"environment {plan.venv.name}, packages {plan.requirements.name}"
         )
         for note in plan.notes:
@@ -771,12 +771,12 @@ class Setup:
                 )
             print("  INT8 is optional and needs calibration frames: see docs/INSTALL.md section 4.")
         else:
-            print(f"  Run the tests:  {python} scripts/check.py")
+            print(f"  Run the checks: {python} scripts/check.py")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--cpu", action="store_true", help="skip the GPU stack; tests only")
+    parser.add_argument("--cpu", action="store_true", help="skip the GPU stack; software profile only")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
     parser.add_argument("--yes", "-y", action="store_true", help="answer yes to every prompt")
     args = parser.parse_args(argv)

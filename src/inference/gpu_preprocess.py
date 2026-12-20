@@ -126,8 +126,7 @@ def gpu_letterbox(
 
     The implementation uses ``torch.nn.functional.interpolate`` with
     bilinear interpolation, which matches ``cv2.INTER_LINEAR`` to within a
-    few quantization steps. Tests assert parity within a small tolerance
-    (see ``tests/test_gpu_preprocess.py``).
+    few quantization steps.
     """
     try:
         import torch

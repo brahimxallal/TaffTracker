@@ -370,15 +370,6 @@ Useful flags:
 
 ---
 
-## 8. Verify tests pass
-
-```bash
-python -m pytest tests -m "not perf"
-```
-
-`tests/conftest.py` supplies test doubles for CUDA and TensorRT. Actual engine
-compatibility requires playback on the target NVIDIA host.
-
 ### Android capture build
 
 Use JDK 17, Android SDK platform 35 and build-tools 34.0.0. Set `JAVA_HOME` and
@@ -387,17 +378,16 @@ verifies its distribution checksum; `gradle/wrapper/gradle-wrapper.jar.sha256`
 records the wrapper JAR checksum. From `android/taffcam` run:
 
 ```powershell
-.\gradlew.bat --no-daemon --console=plain :protocol-tests:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+.\gradlew.bat --no-daemon --console=plain :app:assembleDebug
 ```
 
-On Linux use `bash ./gradlew` with the same tasks. The pure JVM tests and Python
-tests share fixed wire vectors. These checks build an APK without connecting a
-phone. Camera2/vendor controls, device lifecycle and camera/IMU clock alignment
+On Linux use `bash ./gradlew` with the same task. It builds the APK without
+connecting a phone. Camera2/vendor controls, device lifecycle and camera/IMU clock alignment
 still require separate device measurements.
 
 ---
 
-## 9. Common next steps
+## 8. Common next steps
 
 - **Tune for your scene:** edit `config.yaml` — thresholds, Kalman R/Q, smoothing alphas, gimbal limits.
 - **Add a new target class:** define a `PoseSchema` in `src/shared/pose_schema.py`, add weights + engine, extend `default_tracking_config()`.
