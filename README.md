@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/tafftracker-banner-dark.svg">
-  <img src="docs/media/tafftracker-banner-light.svg" alt="TaffTracker: a pose skeleton held in a green lock box, its earlier positions fading behind it" width="100%">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/tafftracker-banner-light.png">
+  <img src="docs/media/tafftracker-banner-dark.png" alt="TaffTracker: a pose skeleton held in a green lock box, its earlier positions fading behind it" width="100%">
 </picture>
 
 <br>
