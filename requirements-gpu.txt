@@ -33,7 +33,7 @@ cuda-toolkit==13.2.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch
 cycler==0.12.1 ; (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')
     # via matplotlib
-filelock==4.2.11 ; (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')
+filelock==4.3.0 ; (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')
     # via torch
 flatbuffers==25.12.19 ; (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')
     # via onnxruntime-gpu

@@ -16,7 +16,7 @@ coverage==7.17.3 ; (platform_machine == 'x86_64' and sys_platform == 'linux') or
     #   vision-gimbal-tracker
 distlib==0.4.4 ; (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')
     # via virtualenv
-filelock==4.2.11 ; (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')
+filelock==4.3.0 ; (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')
     # via
     #   python-discovery
     #   virtualenv
