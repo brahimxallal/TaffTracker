@@ -10,6 +10,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod assoc;
+pub mod auto_ctl;
 pub mod camera;
 pub mod gimbal;
 pub mod imm;
@@ -18,6 +19,7 @@ pub mod pipeline;
 pub mod pose;
 pub mod protocol;
 pub mod sim;
+pub mod smoothing;
 pub mod types;
 pub mod yolo;
 

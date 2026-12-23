@@ -1,6 +1,7 @@
 //! `cargo run --release -p taff-core --example sim`
-//! Closed-loop aim error from the simulator (see `taff_core::sim`): no lead vs
-//! IMM lead vs IMM lead with the phone gyro, across exposure-to-send latencies.
+//! Closed-loop camera error across exposure-to-send latencies. The host rows
+//! include its controller, command slew limits and hold-on-loss behavior.
+use taff_core::auto_ctl::AutoCtlConfig;
 use taff_core::pipeline::TrackerConfig;
 use taff_core::sim::{no_lead, run, GyroSim, PlantConfig, Scenario};
 
@@ -10,7 +11,10 @@ fn main() {
     for lat_ms in [5.0, 30.0, 60.0] {
         for sc in Scenario::ALL {
             let plant = PlantConfig { pipeline_latency_s: lat_ms * 1e-3, ..Default::default() };
+            let host = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
             let rows = [
+                ("host feedback", plant, no_lead(host.clone())),
+                ("host projected", plant, host),
                 ("no lead", plant, no_lead(TrackerConfig::default())),
                 ("IMM lead", plant, TrackerConfig::default()),
                 (

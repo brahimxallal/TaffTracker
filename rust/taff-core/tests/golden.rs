@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 use taff_core::one_euro::OneEuro2;
-use taff_core::pose::{aim_point, KeypointStabilizer, PoseSchema, PostprocessConfig};
+use taff_core::pose::{aim_point, AimSource, KeypointStabilizer, PoseSchema, PostprocessConfig};
 use taff_core::protocol::{build_state_flags, StateSource, TrackingPacketV2};
 use taff_core::types::Detection;
 
@@ -60,8 +60,34 @@ fn state_flags_match_python() {
     }
 }
 
+// The Python vectors apply priority even to rejected landmarks. Check the
+// inliers independently in f64 so we can undo exactly that blend on those
+// cases and keep the original fixtures and tolerance for every other case.
+fn nose_rejected(det: &Detection, schema: &PoseSchema, cfg: &PostprocessConfig) -> bool {
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(f64::total_cmp);
+        (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.
+    }
+    let nose = det.keypoints[schema.nose.unwrap()];
+    if nose[2] <= schema.min_keypoint_visibility {
+        return true;
+    }
+    let head: Vec<_> = schema.head[..schema.head_len]
+        .iter()
+        .map(|&(k, _)| det.keypoints[k])
+        .filter(|p| p[2] > schema.min_keypoint_visibility)
+        .collect();
+    if head.len() < cfg.mad_min_points {
+        return false;
+    }
+    let mx = median(head.iter().map(|p| p[0] as f64).collect());
+    let my = median(head.iter().map(|p| p[1] as f64).collect());
+    let distance = |p: &[f32; 3]| (p[0] as f64 - mx).hypot(p[1] as f64 - my);
+    distance(&nose) > (cfg.mad_scale as f64 * median(head.iter().map(distance).collect())).max(1e-6)
+}
+
 #[test]
-fn aim_point_matches_python_postprocess() {
+fn aim_point_matches_python_except_for_rejected_nose_priority() {
     let g = golden();
     let cfg = PostprocessConfig::default();
     let human = PoseSchema::human();
@@ -85,16 +111,29 @@ fn aim_point_matches_python_postprocess() {
         };
         let use_stab = case["stab"].as_bool().unwrap();
         let ap = aim_point(&det, schema, if use_stab { Some(stab) } else { None }, &cfg);
-        let err = (ap.x as f64 - f(&case["x"])).abs().max((ap.y as f64 - f(&case["y"])).abs());
+        let mut expected = [f(&case["x"]), f(&case["y"])];
+        if let AimSource::Head { high_quality } = ap.source {
+            let nose = det.keypoints[schema.nose.unwrap()];
+            if nose[2] > cfg.nose_priority_threshold && nose_rejected(&det, schema, &cfg) {
+                let alpha = schema.head_blend_alpha
+                    - if high_quality { 0. } else { cfg.medium_quality_alpha_reduction };
+                let [x1, y1, x2, y2] = det.bbox;
+                let reference = [0.5 * (x1 + x2), y1 + (y2 - y1) * schema.bbox_fallback_y_ratio];
+                let blend = cfg.nose_priority_blend as f64;
+                for axis in 0..2 {
+                    let anchor = alpha * nose[axis] + (1. - alpha) * reference[axis];
+                    expected[axis] = (expected[axis] - blend * anchor as f64) / (1. - blend);
+                }
+            }
+        }
+        let err = (ap.x as f64 - expected[0]).abs().max((ap.y as f64 - expected[1]).abs());
         worst = worst.max(err);
         assert!(
             err < 1e-2,
-            "kind {} stab {use_stab}: rust ({}, {}) python ({}, {})",
+            "kind {} stab {use_stab}: rust ({}, {}) expected {expected:?}",
             case["kind"],
             ap.x,
-            ap.y,
-            case["x"],
-            case["y"]
+            ap.y
         );
     }
     eprintln!("aim point worst abs error vs python: {worst:.2e} px");

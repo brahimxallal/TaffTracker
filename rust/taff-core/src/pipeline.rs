@@ -9,16 +9,21 @@
 //! returns home (STATE_CENTER), matching the `search:` section of config.yaml.
 
 use crate::assoc::{AssocConfig, AssocEvent, PrimaryTracker};
+use crate::auto_ctl::{AutoController, AutoCtlConfig, AutoInput, AutoPhase};
 use crate::camera::CameraModel;
 use crate::gimbal::{GimbalEstimator, GyroFusionConfig, ServoModelConfig};
 use crate::imm::{Imm, ImmConfig, UpdateOutcome};
 use crate::one_euro::OneEuro2;
-use crate::pose::{aim_point, AimSource, KeypointStabilizer, PoseSchema, PostprocessConfig};
+use crate::pose::{aim_point, AimSource, KeypointStabilizer, PoseSchema, PostprocessConfig, TargetKind};
 use crate::protocol::{
-    build_state_flags, clamp_i16, clamp_u8, StateSource, TrackingPacketV2, QUALITY_FLAG_MANUAL,
-    QUALITY_VALUE_MASK,
+    build_state_flags, clamp_i16, clamp_u8, StateSource, TrackingPacketV2, FLAG_LASER_ON,
+    QUALITY_FLAG_MANUAL, QUALITY_VALUE_MASK,
 };
-use crate::types::{Detection, FrameTiming};
+use crate::smoothing::{
+    BacklashCompensator, BacklashConfig, MicroRelock, MicroRelockConfig, VelocitySmoother2,
+    VelocitySmootherConfig,
+};
+use crate::types::{Detection, Detections, FrameTiming};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SearchConfig {
@@ -51,6 +56,19 @@ impl Default for SearchConfig {
     }
 }
 
+/// Explicit opt-in laser emitter policy (`FLAG_LASER_ON`, ESP32 GPIO 14).
+/// Defaults to `Off`; the relay bit (`FLAG_RELAY_ON`) is never emitted by Rust.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LaserMode {
+    /// Never set `FLAG_LASER_ON` (default).
+    #[default]
+    Off,
+    /// Set `FLAG_LASER_ON` while a target lock is actively acquired.
+    OnLock,
+    /// Set `FLAG_LASER_ON` on every fresh packet (for boresight alignment).
+    Always,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutputConfig {
     pub invert_pan: bool,
@@ -61,8 +79,39 @@ pub struct OutputConfig {
     pub actuation_lead_s: f64,
     /// Cap on the whole prediction horizon from exposure (s).
     pub lead_max_s: f64,
+    /// Maximum exposure age (s) allowed to stay in Projected IMM mode without
+    /// flipping into incremental Measured feedback.
+    pub max_project_age_s: f64,
+    /// Keep Projected mode across brief single-frame head-quality dips once entered.
+    pub project_hysteresis: bool,
     /// One Euro on the outgoing angle (deg domain). None = off.
     pub one_euro: Option<(f64, f64, f64)>,
+    /// EMA + deadband + slew smoother applied to lead velocity and outgoing wire velocity.
+    pub velocity_smoother: VelocitySmootherConfig,
+    /// Short reversal pulse to absorb MG996R gear slack.
+    pub backlash: BacklashConfig,
+    /// Brief-loss reacquisition gain ramp (targets 30-120 ms micro-loss jitter).
+    pub micro_relock: MicroRelockConfig,
+    /// Static laser/tube boresight command offset at `parallax_ref_omega_rad` (deg,
+    /// internal camera sign). Added to desired gimbal angle so the laser/tube axis hits
+    /// the target; equivalently, if the laser dot appears at camera angle
+    /// `(cam_pan, cam_tilt)`, set `boresight = (-cam_pan, -cam_tilt)`.
+    pub boresight_pan_deg: f64,
+    pub boresight_tilt_deg: f64,
+    /// Optional monocular parallax slope (deg per radian of apparent human ear-to-ear
+    /// angular width). Compensates camera-to-laser baseline separation across depth:
+    /// `effective = boresight + parallax * (omega_head_rad - parallax_ref_omega_rad)`.
+    /// Leave `0.0` (default) for pure static boresight.
+    pub parallax_pan_deg_per_rad: f64,
+    pub parallax_tilt_deg_per_rad: f64,
+    /// Reference ear-to-ear angular width (rad) where `boresight_*_deg` applies (~1 m = 0.15 rad).
+    pub parallax_ref_omega_rad: f64,
+    /// When true, an external paced output thread records the actual sent gimbal
+    /// commands via `TrackerCore::record_actual_command`, so `step` does not
+    /// double-record the raw unpaced command into `GimbalEstimator`.
+    pub external_command_feed: bool,
+    /// Explicit opt-in laser emitter policy (`Off` by default).
+    pub laser: LaserMode,
 }
 
 impl Default for OutputConfig {
@@ -74,7 +123,19 @@ impl Default for OutputConfig {
             tilt_limit_deg: 73.0,
             actuation_lead_s: 0.048,
             lead_max_s: 0.15,
+            max_project_age_s: 0.15,
+            project_hysteresis: false,
             one_euro: None,
+            velocity_smoother: VelocitySmootherConfig::default(),
+            backlash: BacklashConfig::default(),
+            micro_relock: MicroRelockConfig::default(),
+            boresight_pan_deg: 0.0,
+            boresight_tilt_deg: 0.0,
+            parallax_pan_deg_per_rad: 0.0,
+            parallax_tilt_deg_per_rad: 0.0,
+            parallax_ref_omega_rad: 0.15,
+            external_command_feed: false,
+            laser: LaserMode::Off,
         }
     }
 }
@@ -97,6 +158,9 @@ pub struct TrackerConfig {
     pub gimbal_timing_sigma_s: f64,
     /// The same with fresh gyro samples (gyro sees the real motion).
     pub gimbal_timing_sigma_gyro_s: f64,
+    /// Camera-on-gimbal controller. Uses a bounded IMM reference on fresh,
+    /// reliable poses and incremental feedback otherwise.
+    pub auto_ctl: Option<AutoCtlConfig>,
 }
 
 impl Default for TrackerConfig {
@@ -114,6 +178,7 @@ impl Default for TrackerConfig {
             aim_sigma_px: 1.5,
             gimbal_timing_sigma_s: 0.006,
             gimbal_timing_sigma_gyro_s: 0.0015,
+            auto_ctl: None,
         }
     }
 }
@@ -160,9 +225,21 @@ pub struct TrackerCore {
     search_origin: Option<(i64, f64, f64)>,
     last_cmd: (f64, f64),
     last_confidence: f32,
+    auto: AutoController,
+    last_auto_ns: Option<i64>,
+    last_step_ns: Option<i64>,
+    was_projected: bool,
+    lead_vel_smoother: VelocitySmoother2,
+    cmd_vel_smoother: VelocitySmoother2,
+    backlash: BacklashCompensator,
+    micro_relock: MicroRelock,
     /// Box centre minus aim point at the last match (px): the predictor tracks
     /// the aim point, association works on boxes.
     aim_to_box: (f32, f32),
+    /// EMA-smoothed apparent ear-to-ear angular width (rad) for dynamic parallax boresight.
+    head_omega_rad: Option<f64>,
+    /// Reusable stack buffer for filtered detections (zero per-frame heap alloc).
+    filtered_dets: Detections,
 }
 
 impl TrackerCore {
@@ -183,7 +260,17 @@ impl TrackerCore {
             search_origin: None,
             last_cmd: (0.0, 0.0),
             last_confidence: 0.0,
+            auto: AutoController::new(),
+            last_auto_ns: None,
+            last_step_ns: None,
+            was_projected: false,
+            lead_vel_smoother: VelocitySmoother2::default(),
+            cmd_vel_smoother: VelocitySmoother2::default(),
+            backlash: BacklashCompensator::default(),
+            micro_relock: MicroRelock::default(),
             aim_to_box: (0.0, 0.0),
+            head_omega_rad: None,
+            filtered_dets: Detections::default(),
         }
     }
 
@@ -202,6 +289,68 @@ impl TrackerCore {
         self.assoc = PrimaryTracker::new(self.cfg.assoc, cam.width as f32, cam.height as f32);
     }
 
+    /// Active laser/tube boresight offset (deg, internal sign), incorporating
+    /// monocular depth parallax when `parallax_*_deg_per_rad` is configured.
+    pub fn active_boresight_deg(&self) -> (f64, f64) {
+        let o = self.cfg.output;
+        if o.parallax_pan_deg_per_rad == 0.0 && o.parallax_tilt_deg_per_rad == 0.0 {
+            return (o.boresight_pan_deg, o.boresight_tilt_deg);
+        }
+        let omega = self.head_omega_rad.unwrap_or(o.parallax_ref_omega_rad).clamp(0.03, 0.35);
+        let d_om = omega - o.parallax_ref_omega_rad;
+        (
+            (o.boresight_pan_deg + o.parallax_pan_deg_per_rad * d_om).clamp(-20.0, 20.0),
+            (o.boresight_tilt_deg + o.parallax_tilt_deg_per_rad * d_om).clamp(-20.0, 20.0),
+        )
+    }
+
+    fn update_head_omega(&mut self, d: &Detection) {
+        if self.cfg.schema.kind != TargetKind::Human || d.num_keypoints < 7 {
+            return;
+        }
+        let min_vis = self.cfg.schema.min_keypoint_visibility;
+        let pair = |a: usize, b: usize| -> Option<f64> {
+            let ka = d.keypoints[a];
+            let kb = d.keypoints[b];
+            if ka[2] > min_vis
+                && kb[2] > min_vis
+                && ka[0].is_finite()
+                && ka[1].is_finite()
+                && kb[0].is_finite()
+                && kb[1].is_finite()
+            {
+                let px = ((ka[0] - kb[0]) as f64).hypot((ka[1] - kb[1]) as f64);
+                let rad = self.cam.pixel_sigma_to_rad(px);
+                (rad.is_finite() && rad > 1e-4).then_some(rad)
+            } else {
+                None
+            }
+        };
+        let (mut sum, mut wsum) = (0.0, 0.0);
+        // Ears (3-4), eyes (1-2, anthropometry ~2.46x smaller than ear span),
+        // shoulders (5-6, ~2.25x wider than ear span).
+        if let Some(r) = pair(3, 4) {
+            sum += r * 3.0;
+            wsum += 3.0;
+        }
+        if let Some(r) = pair(1, 2) {
+            sum += (r * 2.46) * 2.0;
+            wsum += 2.0;
+        }
+        if let Some(r) = pair(5, 6) {
+            sum += (r / 2.25) * 1.0;
+            wsum += 1.0;
+        }
+        if wsum <= 0.0 {
+            return;
+        }
+        let raw = (sum / wsum).clamp(0.03, 0.35);
+        self.head_omega_rad = Some(match self.head_omega_rad {
+            Some(prev) => 0.85 * prev + 0.15 * raw,
+            None => raw,
+        });
+    }
+
     /// Feed a phone gyro sample already mapped to (pan, tilt) rad/s.
     /// Estimated gimbal angle (deg, internal sign) at a past instant.
     pub fn gimbal_angle_deg_at(&self, t_ns: i64) -> (f64, f64) {
@@ -216,6 +365,25 @@ impl TrackerCore {
 
     pub fn on_gyro(&mut self, t_ns: i64, pan_rate: f64, tilt_rate: f64) {
         self.gimbal.record_gyro(t_ns, pan_rate, tilt_rate);
+    }
+
+    /// Record an actual gimbal command sent by an external paced output thread
+    /// (internal sign convention, degrees) so `GimbalEstimator` stays exact.
+    pub fn record_actual_command(
+        &mut self,
+        t_ns: i64,
+        pan_deg: f64,
+        tilt_deg: f64,
+        pan_vel_dps: f64,
+        tilt_vel_dps: f64,
+    ) {
+        self.gimbal.record_command(
+            t_ns,
+            pan_deg.to_radians(),
+            tilt_deg.to_radians(),
+            pan_vel_dps.to_radians(),
+            tilt_vel_dps.to_radians(),
+        );
     }
 
     /// Image shift (px) caused by gimbal rotation from `t0` to `t1`.
@@ -234,6 +402,72 @@ impl TrackerCore {
         (dx as f32, dy as f32)
     }
 
+    /// Desired position in the base frame and the horizon used for lead.
+    fn projected_input(
+        &mut self,
+        ac: &AutoCtlConfig,
+        age_s: f64,
+        dt_s: f64,
+        target: crate::imm::Estimate,
+    ) -> (AutoInput, f64) {
+        let o = self.cfg.output;
+        let tau = self.cfg.servo.tau_s;
+        let mut horizon = (age_s + o.actuation_lead_s).min(o.lead_max_s);
+        let (vp_dps, vt_dps) = self.lead_vel_smoother.smooth(
+            target.pan_vel.to_degrees(),
+            target.tilt_vel.to_degrees(),
+            dt_s,
+            &o.velocity_smoother,
+        );
+        // Limit lead to one servo time constant of travel, including on reversals.
+        let speed = vp_dps.hypot(vt_dps);
+        let max_offset = ac.slew_limit_dps * tau;
+        if speed * horizon > max_offset {
+            horizon = max_offset / speed;
+        }
+        // Scale back corrections when the observation is older than the
+        // model's response time. Full corrections can amplify servo lag.
+        let gain = if age_s > tau { tau / age_s } else { 1.0 };
+        let (bp, bt) = self.active_boresight_deg();
+        let approach = |prev: f64, pos: f64, boresight_deg: f64, v_dps: f64| {
+            let mut lead = v_dps * horizon;
+            // Suppress velocity noise during a stationary hold.
+            if lead.abs() < ac.deadband_deg {
+                lead *= lead.abs() / ac.deadband_deg;
+            }
+            prev + gain * (pos.to_degrees() + boresight_deg + lead - prev)
+        };
+        let input = AutoInput::Projected {
+            pan_deg: approach(self.last_cmd.0, target.pan, bp, vp_dps),
+            tilt_deg: approach(self.last_cmd.1, target.tilt, bt, vt_dps),
+        };
+        (input, horizon)
+    }
+
+    /// Reject low-confidence headless/shoulderless pose ghosts (e.g. a dark
+    /// barrel/hopper mount) while keeping box-only detections (`num_keypoints == 0`),
+    /// confident detections, and any real subject with visible head/upper-body points.
+    fn pose_detection_plausible(&self, d: &Detection) -> bool {
+        if d.num_keypoints == 0 || d.score >= self.cfg.assoc.lock_acquire_confidence {
+            return true;
+        }
+        let min_vis = self.cfg.schema.min_keypoint_visibility;
+        let visible = |k: usize| {
+            k < d.num_keypoints
+                && d.keypoints[k][2] > min_vis
+                && d.keypoints[k][2].is_finite()
+                && d.keypoints[k][0].is_finite()
+                && d.keypoints[k][1].is_finite()
+        };
+        if self.cfg.schema.head[..self.cfg.schema.head_len].iter().any(|&(k, _)| visible(k)) {
+            return true;
+        }
+        if self.cfg.schema.body[..self.cfg.schema.body_len].iter().any(|&(k, _)| visible(k)) {
+            return true;
+        }
+        self.cfg.schema.kind == TargetKind::Human && (visible(5) || visible(6))
+    }
+
     /// One frame of detections. `now_ns` is when the packet will be written.
     pub fn step(&mut self, dets: &[Detection], timing: FrameTiming, now_ns: i64) -> StepOutput {
         let t_exp = timing.exposure_mid_ns;
@@ -250,19 +484,44 @@ impl TrackerCore {
             let (u, v) = self.cam.angle_to_pixel(e.pan - gp, e.tilt - gt);
             (u as f32 + self.aim_to_box.0, v as f32 + self.aim_to_box.1)
         });
-        let (event, idx) = self.assoc.step_expected(dets, ego, expected);
+        self.filtered_dets.clear();
+        for d in dets {
+            if self.pose_detection_plausible(d) {
+                self.filtered_dets.push(*d);
+            }
+        }
+        let (event, idx) = self.assoc.step_expected(self.filtered_dets.as_slice(), ego, expected);
         let mut imm_outcome = None;
         let mut aim_px = None;
         let mut measured = false;
         let mut confidence = 0.0f32;
         let mut aim_quality = 0.0f32;
+        let mut cam_err = None;
+        let mut reliable_pose = false;
+        let mut head_pose = false;
+        let mut horizon = 0.0;
+        let mut agility = 0.0;
+        let o = self.cfg.output;
+        let age_s = (now_ns - t_exp) as f64 * 1e-9;
+        let step_dt_s = match self.last_step_ns {
+            Some(prev) if now_ns > prev => ((now_ns - prev) as f64 * 1e-9).min(0.1),
+            _ => 1.0 / 30.0,
+        };
+        self.last_step_ns = Some(now_ns);
 
         if matches!(event, AssocEvent::Dropped | AssocEvent::Idle) && !self.assoc.is_locked() {
             self.stabilizer.reset();
+            self.was_projected = false;
+            self.head_omega_rad = None;
+            self.lead_vel_smoother.reset();
+            self.cmd_vel_smoother.reset();
+            self.backlash.reset();
         }
         if let Some(i) = idx {
-            let d = &dets[i];
-            let a = aim_point(d, &self.cfg.schema, Some(&mut self.stabilizer), &self.cfg.postprocess);
+            let d = self.filtered_dets.as_slice()[i];
+            // Commit the confidence history only if the motion filter accepts this pose.
+            let mut stabilizer = self.stabilizer.clone();
+            let a = aim_point(&d, &self.cfg.schema, Some(&mut stabilizer), &self.cfg.postprocess);
             let (pp, pt) = self.cam.pixel_to_angle(a.x as f64, a.y as f64);
             let (gp, gt) = self.gimbal.angle_at(t_exp);
             let (rp, rt) = self.gimbal.rate_at(t_exp);
@@ -275,47 +534,76 @@ impl TrackerCore {
             let outcome = self.imm.update_with_extra_sigma(t_exp, gp + pp, gt + pt, extra);
             imm_outcome = Some(outcome);
             if outcome != UpdateOutcome::Gated {
+                self.stabilizer = stabilizer;
+                self.update_head_omega(&d);
+                let (bp, bt) = self.active_boresight_deg();
                 measured = true;
                 self.last_seen_ns = Some(t_exp);
                 self.search_origin = None;
+                cam_err = Some((pp.to_degrees() + bp, pt.to_degrees() + bt));
+                head_pose = matches!(a.source, AimSource::Head { .. });
+                reliable_pose = matches!(a.source, AimSource::Head { high_quality: true })
+                    && d.score >= self.cfg.assoc.lock_keep_confidence;
+                aim_px = Some((a.x, a.y));
+                let (bx, by) = d.center();
+                self.aim_to_box = (bx - a.x, by - a.y);
+                confidence = d.score;
+                aim_quality = match a.source {
+                    AimSource::Head { high_quality: true } => 1.0,
+                    AimSource::Head { high_quality: false } => 0.7,
+                    AimSource::Body => 0.6,
+                    AimSource::BoxFallback => 0.4,
+                } * d.score;
+                self.last_confidence = d.score;
             }
-            aim_px = Some((a.x, a.y));
-            let (bx, by) = d.center();
-            self.aim_to_box = (bx - a.x, by - a.y);
-            confidence = d.score;
-            aim_quality = match a.source {
-                AimSource::Head { high_quality: true } => 1.0,
-                AimSource::Head { high_quality: false } => 0.7,
-                AimSource::Body => 0.6,
-                AimSource::BoxFallback => 0.4,
-            } * d.score;
-            self.last_confidence = d.score;
         } else if self.imm.is_initialized() {
             self.imm.coast_to(t_exp);
         }
 
         let unseen_s = self.last_seen_ns.map_or(f64::INFINITY, |t| (t_exp - t) as f64 * 1e-9);
         let locked = self.assoc.is_locked();
-        let o = self.cfg.output;
-        let mut horizon = 0.0;
-        let mut agility = 0.0;
-
-        let (phase, source, pan, tilt, vp, vt) = if self.imm.is_initialized()
+        let (phase, source, pan, tilt, vp, vt) = if let Some(ac) = self.cfg.auto_ctl {
+            let age_ok = (0.0..o.max_project_age_s).contains(&age_s);
+            let pose_ok =
+                reliable_pose || (o.project_hysteresis && self.was_projected && head_pose && locked);
+            let project = pose_ok && o.actuation_lead_s > 0.0 && age_ok;
+            let input = match cam_err {
+                Some(_) if project => {
+                    self.was_projected = true;
+                    let target = self.imm.estimate().expect("accepted observation initializes the IMM");
+                    agility = target.agility;
+                    let (reference, lead_s) = self.projected_input(&ac, age_s, step_dt_s, target);
+                    horizon = lead_s;
+                    reference
+                }
+                Some((pan_deg, tilt_deg)) => {
+                    self.was_projected = false;
+                    AutoInput::Measured { pan_deg, tilt_deg }
+                }
+                None if locked && unseen_s <= self.cfg.hold_time_s => AutoInput::Hold,
+                None => {
+                    self.was_projected = false;
+                    AutoInput::Lost
+                }
+            };
+            self.auto_step(&ac, input, t_exp)
+        } else if self.imm.is_initialized()
             && (measured
                 || (locked && unseen_s <= self.cfg.hold_time_s)
                 || unseen_s <= self.cfg.search.start_after_s)
         {
-            horizon = (((now_ns - t_exp) as f64 * 1e-9) + o.actuation_lead_s).clamp(0.0, o.lead_max_s);
+            horizon = (age_s + o.actuation_lead_s).clamp(0.0, o.lead_max_s);
             let t_target = t_exp + (horizon * 1e9) as i64;
             let e = self.imm.predict_at(t_target).unwrap_or_default();
             agility = e.agility;
             let phase = if measured { Phase::Tracking } else { Phase::Coasting };
             let src = if measured { StateSource::Measurement } else { StateSource::Prediction };
+            let (bp, bt) = self.active_boresight_deg();
             (
                 phase,
                 src,
-                e.pan.to_degrees(),
-                e.tilt.to_degrees(),
+                e.pan.to_degrees() + bp,
+                e.tilt.to_degrees() + bt,
                 e.pan_vel.to_degrees(),
                 e.tilt_vel.to_degrees(),
             )
@@ -333,9 +621,22 @@ impl TrackerCore {
             self.imm.reset();
             self.last_seen_ns = None;
             self.search_origin = None;
+            self.was_projected = false;
+            self.head_omega_rad = None;
+            self.lead_vel_smoother.reset();
+            self.cmd_vel_smoother.reset();
+            self.backlash.reset();
+            self.micro_relock.reset();
         }
 
-        let (mut pan, mut tilt) = (pan, tilt);
+        let relock_gain =
+            self.micro_relock.step(measured && phase == Phase::Tracking, now_ns, &o.micro_relock);
+        let prev_cmd = self.last_cmd;
+        let (mut pan, mut tilt) = if relock_gain < 1.0 && phase == Phase::Tracking {
+            (prev_cmd.0 + (pan - prev_cmd.0) * relock_gain, prev_cmd.1 + (tilt - prev_cmd.1) * relock_gain)
+        } else {
+            (pan, tilt)
+        };
         if let Some(f) = &mut self.euro {
             if phase == Phase::Tracking || phase == Phase::Coasting {
                 (pan, tilt) = f.filter(pan, tilt, now_ns);
@@ -343,16 +644,44 @@ impl TrackerCore {
                 f.reset();
             }
         }
+        if phase == Phase::Tracking {
+            (pan, tilt) = self.backlash.compensate(pan, tilt, step_dt_s, &o.backlash);
+        } else if phase == Phase::Idle {
+            self.backlash.reset();
+        }
         pan = pan.clamp(-o.pan_limit_deg, o.pan_limit_deg);
         tilt = tilt.clamp(-o.tilt_limit_deg, o.tilt_limit_deg);
+        let (raw_vp, raw_vt) = if self.cfg.auto_ctl.is_some()
+            && (o.one_euro.is_some() || o.backlash.enabled || relock_gain < 1.0)
+        {
+            if step_dt_s > 0.0 && phase == Phase::Tracking {
+                ((pan - prev_cmd.0) / step_dt_s, (tilt - prev_cmd.1) / step_dt_s)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (vp, vt)
+        };
+        let (vp, vt) = if phase == Phase::Tracking {
+            self.cmd_vel_smoother.smooth(raw_vp, raw_vt, step_dt_s, &o.velocity_smoother)
+        } else {
+            self.cmd_vel_smoother.reset();
+            if phase == Phase::Coasting {
+                (0.0, 0.0)
+            } else {
+                (raw_vp, raw_vt)
+            }
+        };
         self.last_cmd = (pan, tilt);
-        self.gimbal.record_command(
-            now_ns,
-            pan.to_radians(),
-            tilt.to_radians(),
-            vp.to_radians(),
-            vt.to_radians(),
-        );
+        if !o.external_command_feed {
+            self.gimbal.record_command(
+                now_ns,
+                pan.to_radians(),
+                tilt.to_radians(),
+                vp.to_radians(),
+                vt.to_radians(),
+            );
+        }
 
         let ps = if o.invert_pan { -1.0 } else { 1.0 };
         let ts = if o.invert_tilt { -1.0 } else { 1.0 };
@@ -360,13 +689,22 @@ impl TrackerCore {
         if !measured && target_acquired {
             confidence = self.last_confidence;
         }
-        let state = build_state_flags(
+        let mut state = build_state_flags(
             source,
             target_acquired,
             confidence as f64,
             vp.hypot(vt),
-            matches!(imm_outcome, Some(UpdateOutcome::Recovered)) || event == AssocEvent::Recovered,
+            measured
+                && (matches!(imm_outcome, Some(UpdateOutcome::Recovered)) || event == AssocEvent::Recovered),
         );
+        let laser_on = match o.laser {
+            LaserMode::Off => false,
+            LaserMode::OnLock => target_acquired,
+            LaserMode::Always => true,
+        };
+        if laser_on {
+            state |= FLAG_LASER_ON;
+        }
         self.seq = self.seq.wrapping_add(1);
         let packet = TrackingPacketV2 {
             sequence: self.seq,
@@ -397,16 +735,43 @@ impl TrackerCore {
         }
     }
 
+    /// Return the limited command in the internal sign convention.
+    fn auto_step(
+        &mut self,
+        ac: &AutoCtlConfig,
+        input: AutoInput,
+        t_ns: i64,
+    ) -> (Phase, StateSource, f64, f64, f64, f64) {
+        let ((cp, ct), ap) = self.auto.step(ac, &self.cfg.search, input, t_ns, 1.0 / 30.0);
+        let (pan, tilt) = (cp * ac.pan_sign, ct * ac.tilt_sign);
+        let dt = match self.last_auto_ns {
+            Some(p) if t_ns > p => ((t_ns - p) as f64 * 1e-9).min(0.1),
+            _ => 0.0,
+        };
+        self.last_auto_ns = Some(t_ns);
+        let (vp, vt) =
+            if dt > 0.0 { ((pan - self.last_cmd.0) / dt, (tilt - self.last_cmd.1) / dt) } else { (0.0, 0.0) };
+        let (phase, src) = match ap {
+            AutoPhase::Tracking => (Phase::Tracking, StateSource::Measurement),
+            AutoPhase::Holding => (Phase::Coasting, StateSource::Prediction),
+            AutoPhase::Searching => (Phase::Searching, StateSource::Prediction),
+            AutoPhase::Home => (Phase::Home, StateSource::Center),
+            AutoPhase::Idle => (Phase::Idle, StateSource::Lost),
+        };
+        (phase, src, pan, tilt, vp, vt)
+    }
+
     /// Expanding elliptical sweep around the last estimate.
     fn search(&mut self, t_ns: i64, unseen_s: f64) -> (Phase, StateSource, f64, f64, f64, f64) {
         let s = self.cfg.search;
         if unseen_s > s.timeout_s {
             return (Phase::Home, StateSource::Center, 0.0, 0.0, 0.0, 0.0);
         }
+        let (bp, bt) = self.active_boresight_deg();
         let (t0, cp, ct) = *self.search_origin.get_or_insert_with(|| {
             let e = self.imm.estimate().unwrap_or_default();
             let h = s.prediction_horizon_s.min(0.5);
-            (t_ns, (e.pan + e.pan_vel * h).to_degrees(), (e.tilt + e.tilt_vel * h).to_degrees())
+            (t_ns, (e.pan + e.pan_vel * h).to_degrees() + bp, (e.tilt + e.tilt_vel * h).to_degrees() + bt)
         });
         let dt = (t_ns - t0) as f64 * 1e-9;
         let r = (s.initial_radius_deg + s.expansion_rate_dps * dt).min(s.max_radius_deg);
@@ -457,6 +822,11 @@ impl TrackerCore {
         let ps = if o.invert_pan { -1.0 } else { 1.0 };
         let ts = if o.invert_tilt { -1.0 } else { 1.0 };
         self.seq = self.seq.wrapping_add(1);
+        let mut state =
+            build_state_flags(StateSource::Measurement, false, 0.0, pan_vel_dps.hypot(tilt_vel_dps), false);
+        if o.laser == LaserMode::Always {
+            state |= FLAG_LASER_ON;
+        }
         TrackingPacketV2 {
             sequence: self.seq,
             timestamp_ms: (now_ns.div_euclid(1_000_000) & 0xFFFF_FFFF) as u32,
@@ -465,15 +835,256 @@ impl TrackerCore {
             pan_vel: clamp_i16(pan_vel_dps * ps * 100.0),
             tilt_vel: clamp_i16(tilt_vel_dps * ts * 100.0),
             confidence: 0,
-            state: build_state_flags(
-                StateSource::Measurement,
-                false,
-                0.0,
-                pan_vel_dps.hypot(tilt_vel_dps),
-                false,
-            ),
+            state,
             quality: QUALITY_FLAG_MANUAL,
             latency: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::STATE_PREDICTION;
+    use crate::sim::person_at;
+
+    fn frame(core: &mut TrackerCore, det: Detection, i: i64) -> StepOutput {
+        let exposure_mid_ns = i * 16_666_667;
+        let received_ns = exposure_mid_ns + 30_000_000;
+        core.step(&[det], FrameTiming { exposure_mid_ns, received_ns }, received_ns)
+    }
+
+    #[test]
+    fn projection_requires_a_fresh_high_quality_pose_and_positive_lead() {
+        let mut cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        cfg.assoc.birth_min_hits = 1;
+        let cam = CameraModel::from_hfov(1280, 720, 70.);
+        let det = person_at(640., 361.);
+        let check = |cfg: &TrackerConfig, d: Detection, age_ms: i64| {
+            let timing = FrameTiming { exposure_mid_ns: 0, received_ns: age_ms * 1_000_000 };
+            let out = TrackerCore::new(cfg.clone(), cam).step(&[d], timing, timing.received_ns);
+            assert_eq!(out.phase, Phase::Tracking);
+            out.horizon_s
+        };
+        assert!((check(&cfg, det, 30) - 0.078).abs() < 1e-8);
+        assert_eq!(check(&cfg, det, 140), cfg.output.lead_max_s);
+        assert_eq!(check(&cfg, det, 151), 0.);
+        assert_eq!(check(&cfg, Detection::new(det.bbox, 0.9), 30), 0.);
+        cfg.output.actuation_lead_s = 0.;
+        assert_eq!(check(&cfg, det, 30), 0.);
+    }
+
+    #[test]
+    fn motion_lead_is_bounded_on_fast_measurements() {
+        let ac = AutoCtlConfig::default();
+        let cfg = TrackerConfig { auto_ctl: Some(ac), ..Default::default() };
+        let max_offset = cfg.servo.tau_s * ac.slew_limit_dps;
+        let mut core = TrackerCore::new(cfg, CameraModel::from_hfov(1280, 720, 70.));
+        let mut saw_limit = false;
+        for i in 0..10 {
+            let out = frame(&mut core, person_at(640. + 24. * i as f32, 361.), i);
+            if out.phase == Phase::Tracking {
+                let e = core.imm.estimate().unwrap();
+                let distance = e.pan_vel.hypot(e.tilt_vel).to_degrees() * out.horizon_s;
+                assert!(distance <= max_offset + 1e-8);
+                saw_limit |= (distance - max_offset).abs() < 1e-8;
+            }
+        }
+        assert!(saw_limit);
+    }
+
+    #[test]
+    fn gated_pose_holds_command_and_preserves_the_last_accepted_offset() {
+        let cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        let mut core = TrackerCore::new(cfg, CameraModel::from_hfov(1280, 720, 70.));
+        let good = person_at(640., 361.);
+        for i in 0..30 {
+            frame(&mut core, good, i);
+        }
+        let before = frame(&mut core, good, 30);
+        let offset = core.aim_to_box;
+        // The box still matches but all landmarks jump together for one frame.
+        let mut bad = good;
+        bad.score = 0.7;
+        for p in &mut bad.keypoints[..5] {
+            p[0] += 260.;
+        }
+        let held = frame(&mut core, bad, 31);
+        assert_eq!(held.imm, Some(UpdateOutcome::Gated));
+        assert_eq!(held.phase, Phase::Coasting);
+        assert_eq!(held.packet.state & 3, STATE_PREDICTION);
+        assert_eq!(held.packet.confidence, before.packet.confidence);
+        assert_eq!(held.packet.quality, 0);
+        assert_eq!(held.aim_px, None);
+        assert_eq!(core.aim_to_box, offset);
+        assert_eq!((held.pan_deg, held.tilt_deg), (before.pan_deg, before.tilt_deg));
+        assert_eq!((held.pan_vel_dps, held.tilt_vel_dps), (0., 0.));
+        assert_eq!(frame(&mut core, good, 32).phase, Phase::Tracking);
+    }
+
+    #[test]
+    fn velocity_smoother_and_hysteresis_suppress_chatter_and_mode_flips() {
+        let mut cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        cfg.assoc.birth_min_hits = 1;
+        cfg.assoc.confidence_threshold = 0.35;
+        cfg.output.max_project_age_s = 0.25;
+        cfg.output.project_hysteresis = true;
+        cfg.output.velocity_smoother =
+            VelocitySmootherConfig { enabled: true, alpha: 0.45, deadband_dps: 6.0, slew_dps_per_s: 1800.0 };
+        let cam = CameraModel::from_hfov(1280, 720, 70.);
+        let mut core = TrackerCore::new(cfg, cam);
+        let base = person_at(640., 360.);
+        // Establish lock in Projected mode.
+        let mut out = frame(&mut core, base, 0);
+        assert!(out.horizon_s > 0.0);
+        // Age jumps to 170 ms (> 150 ms lead_max_s, < 250 ms max_project_age_s) with tiny 1 px jitter:
+        // stays Projected (horizon clamped to 150 ms) and wire velocity stays inside deadband (0 dps).
+        let mut jittered = base;
+        for kp in &mut jittered.keypoints[..5] {
+            kp[0] += 1.0;
+        }
+        jittered.score = 0.40; // briefly dips below lock_keep_confidence (0.45)
+        let t_exp = 33_333_333i64;
+        let t_now = t_exp + 170_000_000;
+        out = core.step(&[jittered], FrameTiming { exposure_mid_ns: t_exp, received_ns: t_now }, t_now);
+        assert_eq!(out.phase, Phase::Tracking);
+        assert!((out.horizon_s - 0.15).abs() < 1e-8, "should stay Projected, got horizon={}", out.horizon_s);
+        assert_eq!((out.pan_vel_dps, out.tilt_vel_dps), (0.0, 0.0));
+        assert_eq!(out.packet.state & crate::protocol::FLAG_FAST_MOTION, 0);
+    }
+
+    #[test]
+    fn laser_mode_controls_flag_and_never_sets_relay() {
+        use crate::protocol::{FLAG_LASER_ON, FLAG_RELAY_ON};
+        let cam = CameraModel::from_hfov(1280, 720, 70.);
+        let det = person_at(640., 360.);
+        for (mode, idle_on, lock_on) in [
+            (LaserMode::Off, false, false),
+            (LaserMode::OnLock, false, true),
+            (LaserMode::Always, true, true),
+        ] {
+            let mut cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+            cfg.assoc.birth_min_hits = 1;
+            cfg.output.laser = mode;
+            let mut core = TrackerCore::new(cfg, cam);
+            let idle =
+                core.step(&[], FrameTiming { exposure_mid_ns: 0, received_ns: 10_000_000 }, 10_000_000);
+            assert_eq!((idle.packet.state & FLAG_LASER_ON) != 0, idle_on, "idle {mode:?}");
+            assert_eq!(idle.packet.state & FLAG_RELAY_ON, 0);
+            let locked = frame(&mut core, det, 1);
+            assert_eq!(locked.phase, Phase::Tracking);
+            assert_eq!((locked.packet.state & FLAG_LASER_ON) != 0, lock_on, "locked {mode:?}");
+            assert_eq!(locked.packet.state & FLAG_RELAY_ON, 0);
+        }
+    }
+
+    #[test]
+    fn boresight_offset_converges_consistently_in_projected_and_measured_modes() {
+        let cam = CameraModel::from_hfov(1280, 720, 68.2);
+        let (target_pan, target_tilt) = (15.0, -4.0);
+        let (bp, bt) = (-10.5, 2.5);
+        for lead_s in [0.035, 0.0] {
+            let mut cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+            cfg.assoc.birth_min_hits = 1;
+            cfg.servo.dead_time_s = 0.0;
+            cfg.servo.tau_s = 0.020;
+            cfg.output.actuation_lead_s = lead_s;
+            cfg.output.boresight_pan_deg = bp;
+            cfg.output.boresight_tilt_deg = bt;
+            let mut core = TrackerCore::new(cfg, cam);
+            let (mut gp, mut gt): (f64, f64) = (0.0, 0.0);
+            let mut last = None;
+            for i in 0..180 {
+                let rel_p = (target_pan - gp).to_radians();
+                let rel_t = (target_tilt - gt).to_radians();
+                let (u, v) = cam.angle_to_pixel(rel_p, rel_t);
+                // Shift template nose so aim_point lands at (u, v).
+                let base = person_at(0.0, 0.0);
+                let a0 = aim_point(&base, &PoseSchema::human(), None, &PostprocessConfig::default());
+                let mut d = person_at(u as f32 - a0.x, v as f32 - a0.y);
+                d.score = 0.92;
+                let out = frame(&mut core, d, i);
+                // Instantaneous plant step with first-order lag.
+                gp += 0.5 * (out.pan_deg - gp);
+                gt += 0.5 * (out.tilt_deg - gt);
+                last = Some(out);
+            }
+            let out = last.unwrap();
+            let tol = if lead_s > 0.0 { 0.15 } else { 0.75 }; // Measured mode holds at deadband_deg (0.65)
+                                                              // Gimbal angle settles to target + boresight so laser (= gimbal - boresight) hits target.
+            assert!(
+                (out.pan_deg - (target_pan + bp)).abs() < tol
+                    && (out.tilt_deg - (target_tilt + bt)).abs() < tol,
+                "lead={lead_s}: cmd=({:.3}, {:.3}) want=({:.3}, {:.3})",
+                out.pan_deg,
+                out.tilt_deg,
+                target_pan + bp,
+                target_tilt + bt
+            );
+            // World-frame laser aim = gimbal - boresight matches target.
+            assert!(
+                ((gp - bp) - target_pan).abs() < tol && ((gt - bt) - target_tilt).abs() < tol,
+                "lead={lead_s}: laser=({:.3}, {:.3}) target=({:.3}, {:.3})",
+                gp - bp,
+                gt - bt,
+                target_pan,
+                target_tilt
+            );
+        }
+    }
+
+    #[test]
+    fn headless_weak_pose_ghost_is_rejected_without_blocking_real_subjects() {
+        let cam = CameraModel::from_hfov(1280, 720, 68.2);
+        let mut cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        cfg.assoc.birth_min_hits = 1;
+        let mut core = TrackerCore::new(cfg, cam);
+        // Establish lock on a real person.
+        let real = person_at(900., 300.);
+        assert_eq!(frame(&mut core, real, 0).phase, Phase::Tracking);
+        // Simulate a overlapping barrel ghost (conf 0.57 < 0.65, zero head/shoulder keypoints, only ankles).
+        let mut ghost = Detection::new([880., 20., 1275., 540.], 0.57);
+        ghost.num_keypoints = 17;
+        ghost.keypoints[15] = [1135., 320., 0.65];
+        ghost.keypoints[16] = [1128., 290., 0.67];
+        let out = frame(&mut core, ghost, 1);
+        assert_eq!(out.phase, Phase::Coasting, "barrel ghost must not match locked subject");
+        assert_eq!(out.aim_px, None);
+    }
+
+    #[test]
+    fn dynamic_parallax_boresight_adapts_with_target_distance() {
+        let cam = CameraModel::from_hfov(1280, 720, 68.25);
+        let mut cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        cfg.assoc.birth_min_hits = 1;
+        cfg.output.boresight_pan_deg = -1.30;
+        cfg.output.boresight_tilt_deg = 3.18;
+        cfg.output.parallax_pan_deg_per_rad = -20.12;
+        cfg.output.parallax_tilt_deg_per_rad = -3.19;
+        cfg.output.parallax_ref_omega_rad = 0.15;
+
+        let make_scaled = |scale: f32| {
+            let mut d = person_at(640.0, 360.0);
+            for k in 1..7 {
+                d.keypoints[k][0] = 640.0 + (d.keypoints[k][0] - 640.0) * scale;
+                d.keypoints[k][1] = 360.0 + (d.keypoints[k][1] - 360.0) * scale;
+            }
+            d
+        };
+
+        // Close subject (~0.65 m: ear span 220 px -> scale 220/32 = 6.875)
+        let mut close_core = TrackerCore::new(cfg.clone(), cam);
+        frame(&mut close_core, make_scaled(6.875), 0);
+        let (bp_close, bt_close) = close_core.active_boresight_deg();
+        assert!((bp_close - (-2.97)).abs() < 0.4, "close pan {bp_close}");
+        assert!((bt_close - 2.92).abs() < 0.2, "close tilt {bt_close}");
+
+        // Farther subject (~1.15 m: ear span 125 px -> scale 125/32 = 3.906)
+        let mut far_core = TrackerCore::new(cfg, cam);
+        frame(&mut far_core, make_scaled(3.906), 0);
+        let (bp_far, bt_far) = far_core.active_boresight_deg();
+        assert!((bp_far - (-0.94)).abs() < 0.4, "far pan {bp_far}");
+        assert!((bt_far - 3.24).abs() < 0.2, "far tilt {bt_far}");
+        assert!(bp_far > bp_close + 1.5, "farther target needs less left pan offset");
     }
 }
