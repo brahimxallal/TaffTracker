@@ -1,1 +1,7 @@
 /target
+/engines/TensorrtExecutionProvider_*.engine
+/engines/TensorrtExecutionProvider_*.timing
+# Files next to the phone-rtc pairing store: keys, paired phones and camera modes.
+*.identity.json
+*.modes.json
+phones.json

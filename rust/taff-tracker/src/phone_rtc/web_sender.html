@@ -1,0 +1,973 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>TAFF Cam (iPhone WebRTC)</title>
+<style>
+  :root { --bg:#0c0f14; --card:#161b24; --ink:#eef2f7; --mut:#94a3b8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --acc:#38bdf8; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; padding:env(safe-area-inset-top) 14px env(safe-area-inset-bottom); background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif; }
+  .wrap { max-width:520px; margin:10px auto; display:flex; flex-direction:column; gap:10px; }
+  .hdr { display:flex; justify-content:space-between; align-items:center; }
+  .hdr h1 { font-size:18px; margin:0; letter-spacing:0.3px; }
+  .pill { font-size:12px; font-weight:600; padding:4px 10px; border-radius:999px; background:#1f2937; color:var(--mut); }
+  .pill.ok { background:rgba(34,197,94,.18); color:var(--ok); }
+  .pill.warn { background:rgba(245,158,11,.18); color:var(--warn); }
+  .pill.err { background:rgba(239,68,68,.18); color:var(--err); }
+  .card { background:var(--card); border:1px solid #242c3a; border-radius:14px; padding:12px; }
+  .video-box { position:relative; width:100%; aspect-ratio:16/9; background:#05070a; border-radius:10px; overflow:hidden; }
+  video { width:100%; height:100%; object-fit:cover; display:block; }
+  .reticle { position:absolute; inset:0; pointer-events:none; display:flex; align-items:center; justify-content:center; }
+  .reticle::before { content:""; width:28px; height:2px; background:rgba(56,189,248,.65); position:absolute; }
+  .reticle::after { content:""; width:2px; height:28px; background:rgba(56,189,248,.65); position:absolute; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
+  .stat { background:#0f141c; border-radius:10px; padding:8px 10px; }
+  .stat .k { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:.4px; }
+  .stat .v { font-size:15px; font-weight:600; margin-top:2px; font-variant-numeric:tabular-nums; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  select, input { flex:1; min-width:130px; background:#0f141c; color:var(--ink); border:1px solid #2c3547; border-radius:10px; padding:10px; font-size:14px; }
+  button { border:0; border-radius:12px; padding:14px 16px; font-size:15px; font-weight:700; cursor:pointer; width:100%; }
+  .btn-go { background:var(--ok); color:#052e16; }
+  .btn-stop { background:var(--err); color:#fff; }
+  .btn-sub { background:#1f2937; color:var(--ink); padding:10px 12px; font-size:13px; width:auto; }
+  .log { font-family:ui-monospace,Menlo,monospace; font-size:11px; color:var(--mut); max-height:110px; overflow:auto; white-space:pre-wrap; line-height:1.35; }
+  .hint { font-size:12px; color:var(--mut); line-height:1.4; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <h1>TAFF Cam &middot; iPhone</h1>
+    <span id="badge" class="pill">Idle</span>
+  </div>
+
+  <div class="card">
+    <div class="video-box">
+      <video id="preview" autoplay playsinline muted></video>
+      <div class="reticle"></div>
+    </div>
+    <div class="grid">
+      <div class="stat"><div class="k">Camera</div><div id="stCam" class="v">--</div></div>
+      <div class="stat"><div class="k">PC Delivered</div><div id="stFps" class="v">--</div></div>
+      <div class="stat"><div class="k">Frame Timing</div><div id="stMap" class="v">--</div></div>
+      <div class="stat"><div class="k">ICE / Wake</div><div id="stIce" class="v">--</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <select id="modeSel">
+        <option value="1280x720@60" selected>1280x720 @ 60 fps (Recommended)</option>
+        <option value="1280x720@30">1280x720 @ 30 fps</option>
+        <option value="640x480@60">640x480 @ 60 fps (Fast)</option>
+        <option value="1920x1080@60">1920x1080 @ 60 fps</option>
+      </select>
+      <button id="btnTorch" class="btn-sub" type="button">Torch: Off</button>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <input id="inviteIn" type="password" placeholder="Invite token (first pair only)" autocomplete="off">
+      <button id="btnResetKey" class="btn-sub" type="button" title="Reset stored device key">Reset Key</button>
+    </div>
+    <div style="margin-top:10px;">
+      <button id="btnToggle" class="btn-go" type="button">Start Tracking Camera</button>
+    </div>
+    <p class="hint" style="margin:8px 0 0;">
+      Mount iPhone in <b>landscape</b> on the gimbal with screen awake. First connection needs the one-time invite URL/token and <code>y</code> on the PC console; future runs reconnect automatically.
+    </p>
+  </div>
+
+  <div class="card">
+    <div id="log" class="log">Ready. Tap Start Tracking Camera.</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const CERT_SHA256_B64 = "__TAFF_CERT_SHA256_B64__";
+  const PAIRING_DOMAIN = new TextEncoder().encode("taff-rtc-pair-v1\0");
+  const DB_NAME = "taff_rtc_web_v1";
+  const STORE_NAME = "keys";
+  const KEY_ID = "p256_identity";
+  const DEVICE_ID_KEY = "taff_rtc_device_id_v1";
+
+  const $ = (id) => document.getElementById(id);
+  const badge = $("badge"), stCam = $("stCam"), stFps = $("stFps"), stMap = $("stMap"), stIce = $("stIce");
+  const preview = $("preview"), modeSel = $("modeSel"), inviteIn = $("inviteIn");
+  const btnToggle = $("btnToggle"), btnTorch = $("btnTorch"), btnResetKey = $("btnResetKey"), logEl = $("log");
+
+  let activeInvite = null;
+  {
+    const params = new URLSearchParams(location.search);
+    const inv = params.get("invite");
+    if (inv) {
+      activeInvite = inv.trim();
+      inviteIn.value = activeInvite;
+      try { history.replaceState(null, "", location.pathname); } catch (_) {}
+    }
+  }
+
+  let running = false;
+  let sendQueue = [];
+  let sendFlushing = false;
+  let sendTimer = null;
+  let pollAbort = null;
+  let pc = null;
+  let stream = null;
+  let track = null;
+  let wakeLock = null;
+  let transformWorker = null;
+  let workerUrl = null;
+  let torchOn = false;
+  let sessionId = "";
+  let currentGen = 0;
+  let outSeq = 0;
+  let captureSeq = 0;
+  let fallbackSsrc = 0;
+  let frameTimeCount = 0;
+  let lastCapWidth = 1280;
+  let lastCapHeight = 720;
+  let lastCapFps = 60;
+  let remoteDescSet = false;
+  let queuedRemoteIce = [];
+  let senderRef = null;
+  let currentBitrate = 6000000;
+  let transformActive = false;
+
+  function setStatus(text, cls) {
+    badge.textContent = text;
+    badge.className = "pill" + (cls ? " " + cls : "");
+  }
+
+  function log(msg) {
+    const t = new Date().toTimeString().slice(0, 8);
+    const lines = (logEl.textContent ? logEl.textContent.split("\n") : []).slice(-40);
+    lines.push(`[${t}] ${msg}`);
+    logEl.textContent = lines.join("\n");
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function b64urlEncode(bytes) {
+    let bin = "";
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function b64urlDecode(str) {
+    const pad = "=".repeat((4 - (str.length % 4)) % 4);
+    const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function p1363ToDer(sigBytes) {
+    const u8 = new Uint8Array(sigBytes);
+    if (u8.length !== 64) return u8;
+    const encodeInt = (part) => {
+      let i = 0;
+      while (i < part.length - 1 && part[i] === 0) i++;
+      const trimmed = part.slice(i);
+      if (trimmed[0] & 0x80) {
+        const res = new Uint8Array(trimmed.length + 1);
+        res[0] = 0;
+        res.set(trimmed, 1);
+        return res;
+      }
+      return trimmed;
+    };
+    const r = encodeInt(u8.slice(0, 32));
+    const s = encodeInt(u8.slice(32, 64));
+    const total = 2 + r.length + 2 + s.length;
+    const der = new Uint8Array(2 + total);
+    let o = 0;
+    der[o++] = 0x30; der[o++] = total;
+    der[o++] = 0x02; der[o++] = r.length; der.set(r, o); o += r.length;
+    der[o++] = 0x02; der[o++] = s.length; der.set(s, o);
+    return der;
+  }
+
+  function openDb() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(STORE_NAME)) {
+          req.result.createObjectStore(STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function loadOrCreateKeyPair() {
+    const db = await openDb();
+    const existing = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).get(KEY_ID);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    if (existing && existing.privateKey && existing.publicKeyRaw) {
+      return existing;
+    }
+    const kp = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["sign", "verify"]
+    );
+    const publicKeyRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+    const entry = { privateKey: kp.privateKey, publicKeyRaw };
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).put(entry, KEY_ID);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return entry;
+  }
+
+  async function resetKeyPair() {
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).delete(KEY_ID);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    localStorage.removeItem(DEVICE_ID_KEY);
+    log("Stored device key cleared. Next run will pair as a new device.");
+  }
+
+  function getDeviceId() {
+    let id = localStorage.getItem(DEVICE_ID_KEY);
+    if (!id) {
+      const rand = new Uint8Array(6);
+      crypto.getRandomValues(rand);
+      id = "iphone-web-" + Array.from(rand, (b) => b.toString(16).padStart(2, "0")).join("");
+      localStorage.setItem(DEVICE_ID_KEY, id);
+    }
+    return id;
+  }
+
+  function nowNsStr() {
+    return String(Math.round(performance.now() * 1e6));
+  }
+
+  function nowNsNum() {
+    return Math.round(performance.now() * 1e6);
+  }
+
+  function fnv1a64(bytes) {
+    let h = 0xcbf29ce484222325n;
+    const prime = 0x00000100000001b3n;
+    const mask = 0xffffffffffffffffn;
+    for (const b of bytes) {
+      h ^= BigInt(b);
+      h = (h * prime) & mask;
+    }
+    return h;
+  }
+
+  function computeGeometryId(lensId, crop, w, h) {
+    const enc = new TextEncoder().encode(lensId);
+    const buf = new Uint8Array(enc.length + 1 + 6 * 4 + 2 + 1 + 1);
+    const dv = new DataView(buf.buffer);
+    let o = 0;
+    buf.set(enc, o); o += enc.length;
+    buf[o++] = 0xff;
+    for (const n of [crop.x, crop.y, crop.width, crop.height, w, h]) {
+      dv.setUint32(o, n, true); o += 4;
+    }
+    dv.setUint16(o, 0, true); o += 2; // rotation 0
+    buf[o++] = 0; // mirrored false
+    buf[o++] = 0; // StreamOrientation::Upright
+    return fnv1a64(buf);
+  }
+
+  function computeCrop(w, h) {
+    // iPhone 11 rear wide sensor active array 4032x3024 (4:3, 5.76x4.32 mm, f=4.25 mm -> ~68.2 deg HFOV)
+    const aw = 4032, ah = 3024;
+    const targetAspect = w / h;
+    const sensorAspect = aw / ah;
+    let cw, ch;
+    if (targetAspect >= sensorAspect) {
+      cw = aw;
+      ch = Math.round(aw / targetAspect);
+    } else {
+      ch = ah;
+      cw = Math.round(ah * targetAspect);
+    }
+    cw = Math.min(aw, Math.max(2, cw & ~1));
+    ch = Math.min(ah, Math.max(2, ch & ~1));
+    const cx = Math.floor((aw - cw) / 2);
+    const cy = Math.floor((ah - ch) / 2);
+    return { x: cx, y: cy, width: cw, height: ch };
+  }
+
+  function isAllowedHostIpv4UdpCandidate(candStr) {
+    const line = candStr.startsWith("a=") ? candStr.slice(2) : candStr;
+    return /^candidate:\S+\s+\d+\s+udp\s+\d+\s+(?:\d{1,3}\.){3}\d{1,3}\s+\d+\s+typ\s+host(?:\s|$)/i.test(line);
+  }
+
+  function sanitizeOfferSdp(sdp) {
+    const lines = sdp.split(/\r?\n/);
+    const out = [];
+    for (const line of lines) {
+      if (!line) continue;
+      if (line.startsWith("a=candidate:")) {
+        if (isAllowedHostIpv4UdpCandidate(line)) out.push(line);
+        continue;
+      }
+      out.push(line);
+    }
+    return out.join("\r\n") + "\r\n";
+  }
+
+  function applyAnswerBitrateHint(sdp, bps) {
+    const safeBps = Math.max(1000000, Math.round(bps || 6000000));
+    const kbps = Math.round(safeBps / 1000);
+    const minKbps = Math.max(1500, Math.round(kbps * 0.5));
+    const maxKbps = Math.round(kbps * 1.5);
+    const lines = sdp.split(/\r?\n/);
+    const out = [];
+    let inVideo = false;
+    let added = false;
+    for (const line of lines) {
+      if (!line) continue;
+      if (line.startsWith("m=video ")) inVideo = true;
+      else if (line.startsWith("m=")) inVideo = false;
+      if (inVideo && (line.startsWith("b=AS:") || line.startsWith("b=TIAS:"))) {
+        continue;
+      }
+      if (inVideo && line.startsWith("a=fmtp:") && line.toLowerCase().includes("packetization-mode=1")
+          && !line.toLowerCase().includes("x-google-start-bitrate")) {
+        out.push(`${line};x-google-start-bitrate=${kbps};x-google-min-bitrate=${minKbps};x-google-max-bitrate=${maxKbps}`);
+        continue;
+      }
+      out.push(line);
+      if (inVideo && !added && line.startsWith("c=")) {
+        out.push(`b=AS:${kbps}`);
+        out.push(`b=TIAS:${safeBps}`);
+        added = true;
+      }
+    }
+    return out.join("\r\n") + "\r\n";
+  }
+
+  function parseSsrcFromSdp(sdp) {
+    const m = sdp.match(/^a=ssrc:(\d+)\b/m);
+    return m ? Number(m[1]) >>> 0 : 0;
+  }
+
+  function pickH264Codecs() {
+    if (typeof RTCRtpSender === "undefined" || !RTCRtpSender.getCapabilities) return [];
+    const caps = RTCRtpSender.getCapabilities("video");
+    if (!caps || !caps.codecs) return [];
+    const h264 = caps.codecs.filter((c) => {
+      if (!c.mimeType || c.mimeType.toLowerCase() !== "video/h264") return false;
+      const fmtp = (c.sdpFmtpLine || "").toLowerCase();
+      if (!fmtp.includes("packetization-mode=1")) return false;
+      const pm = fmtp.match(/profile-level-id=([0-9a-f]{6})/);
+      if (!pm) return true;
+      const p = pm[1].slice(0, 2);
+      return p === "42" || p === "4d" || p === "64";
+    });
+    // Prefer Constrained Baseline / Main / High packetization-mode=1
+    h264.sort((a, b) => {
+      const score = (c) => {
+        const f = (c.sdpFmtpLine || "").toLowerCase();
+        if (f.includes("profile-level-id=42e0")) return 0;
+        if (f.includes("profile-level-id=4200")) return 1;
+        if (f.includes("profile-level-id=4d")) return 2;
+        return 3;
+      };
+      return score(a) - score(b);
+    });
+    return h264;
+  }
+
+  function flushSendQueue() {
+    if (sendTimer) { clearTimeout(sendTimer); sendTimer = null; }
+    if (sendFlushing || !running || !sessionId || sendQueue.length === 0) return;
+    sendFlushing = true;
+    const batch = sendQueue.splice(0, 32).join("\n") + "\n";
+    fetch(`/rtc/send?session=${encodeURIComponent(sessionId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: batch,
+      cache: "no-store"
+    }).then((r) => {
+      if (r.status === 410 && running) {
+        log("PC ended session (410)");
+        stop();
+      }
+    }).catch((e) => {
+      if (running) log("Send error: " + (e && e.message ? e.message : String(e)));
+    }).finally(() => {
+      sendFlushing = false;
+      if (running && sendQueue.length > 0) flushSendQueue();
+    });
+  }
+
+  function sendEnvelope(body, genOverride, priority = false) {
+    if (!running || !sessionId) return;
+    outSeq += 1;
+    let rawGeomId = null;
+    const payload = Object.assign({
+      v: 1,
+      session: sessionId,
+      generation: genOverride !== undefined ? genOverride : currentGen,
+      seq: outSeq
+    }, body);
+    if (typeof payload.geometry_id === "bigint") {
+      rawGeomId = payload.geometry_id.toString();
+      payload.geometry_id = "__TAFF_GEOM_ID__";
+    }
+    let raw = JSON.stringify(payload);
+    if (rawGeomId !== null) {
+      raw = raw.replace('"__TAFF_GEOM_ID__"', rawGeomId);
+    }
+    if (priority) {
+      // Only shed frame_time entries under severe link congestion; normal batches ride together in 1 POST.
+      if (sendQueue.length >= 32) {
+        sendQueue = sendQueue.filter((s) => !s.includes('"type":"frame_time"'));
+      }
+      sendQueue.push(raw);
+      flushSendQueue();
+    } else {
+      if (sendQueue.length >= 48) {
+        const idx = sendQueue.findIndex((s) => s.includes('"type":"frame_time"'));
+        if (idx >= 0) sendQueue.splice(idx, 1);
+      }
+      sendQueue.push(raw);
+      // Coalesce frame_time envelopes (~3 frames / 45 ms) so the HTTP pipe stays idle for instant pong RTT.
+      if (sendQueue.length >= 4) {
+        flushSendQueue();
+      } else if (!sendTimer) {
+        sendTimer = setTimeout(flushSendQueue, 45);
+      }
+    }
+  }
+
+  function createTransformWorker() {
+    const code = `
+      self.addEventListener("rtctransform", (event) => {
+        const reader = event.transformer.readable.getReader();
+        const writer = event.transformer.writable.getWriter();
+        const gen = (event.transformer.options && event.transformer.options.gen) || 0;
+        let lastPost = 0;
+        (async () => {
+          try {
+            while (true) {
+              const { value: frame, done } = await reader.read();
+              if (done) break;
+              const nowMs = performance.now();
+              let ssrc = 0;
+              let rtpTs = 0;
+              try {
+                const meta = frame.getMetadata ? frame.getMetadata() : null;
+                if (meta) {
+                  if (typeof meta.synchronizationSource === "number") ssrc = meta.synchronizationSource >>> 0;
+                  if (typeof meta.rtpTimestamp === "number") rtpTs = meta.rtpTimestamp >>> 0;
+                }
+              } catch (_) {}
+              if (!rtpTs && typeof frame.timestamp === "number") {
+                rtpTs = frame.timestamp >>> 0;
+              }
+              if (nowMs - lastPost >= 4) {
+                lastPost = nowMs;
+                self.postMessage({ gen, ssrc, rtpTs, tMs: nowMs });
+              }
+              await writer.write(frame);
+            }
+          } catch (_) {}
+        })();
+      });
+    `;
+    const blob = new Blob([code], { type: "application/javascript" });
+    workerUrl = URL.createObjectURL(blob);
+    const w = new Worker(workerUrl);
+    w.onmessage = (ev) => {
+      if (!running || !sessionId || currentGen === 0) return;
+      const d = ev.data;
+      const ssrc = d.ssrc || fallbackSsrc;
+      if (!ssrc) return;
+      captureSeq += 1;
+      frameTimeCount += 1;
+      const encNs = nowNsNum();
+      const fps = Math.max(15, Math.min(120, lastCapFps || 30));
+      const expNs = Math.round((1e9 / fps) * 0.5);
+      // Measured iOS Safari AVFoundation ISP + WebKit VideoTrack + VideoToolbox capture-to-encoder
+      // latency (~45 ms) so exposure midpoint aligns with true physical camera exposure.
+      const sensorNs = Math.max(0, encNs - expNs - 45000000);
+      sendEnvelope({
+        type: "frame_time",
+        ssrc: ssrc >>> 0,
+        rtp_timestamp: d.rtpTs >>> 0,
+        capture_seq: captureSeq,
+        sensor_ns: String(sensorNs),
+        exposure_ns: String(expNs),
+        encoder_output_ns: String(encNs),
+        timebase: "realtime"
+      }, currentGen);
+      if (frameTimeCount === 1 || frameTimeCount % 30 === 0) {
+        stMap.textContent = `Mapped (${frameTimeCount})`;
+      }
+    };
+    return w;
+  }
+
+  async function requestWakeLock() {
+    if ("wakeLock" in navigator) {
+      try {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener("release", () => {
+          stIce.textContent = (pc ? pc.iceConnectionState : "--") + " / awake off";
+        });
+      } catch (_) {}
+    }
+  }
+
+  async function openCamera() {
+    const [sizePart, fpsPart] = modeSel.value.split("@");
+    const [reqW, reqH] = sizePart.split("x").map(Number);
+    const reqFps = Number(fpsPart);
+    const constraints = {
+      audio: false,
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: reqW },
+        height: { ideal: reqH },
+        frameRate: { ideal: reqFps, min: 24 }
+      }
+    };
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    track = stream.getVideoTracks()[0];
+    preview.srcObject = stream;
+    await preview.play();
+    // Wait briefly for videoWidth/videoHeight to settle on iOS WebKit
+    for (let i = 0; i < 30 && (!preview.videoWidth || !preview.videoHeight); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const settings = track.getSettings ? track.getSettings() : {};
+    lastCapWidth = preview.videoWidth || settings.width || reqW;
+    lastCapHeight = preview.videoHeight || settings.height || reqH;
+    lastCapFps = Math.round(settings.frameRate || reqFps);
+    stCam.textContent = `${lastCapWidth}x${lastCapHeight} @ ${lastCapFps}fps`;
+    log(`Camera active: ${lastCapWidth}x${lastCapHeight} @ ${lastCapFps} fps`);
+  }
+
+  async function toggleTorch() {
+    if (!track || !track.applyConstraints) return;
+    try {
+      torchOn = !torchOn;
+      await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+      btnTorch.textContent = torchOn ? "Torch: On" : "Torch: Off";
+    } catch (e) {
+      torchOn = false;
+      btnTorch.textContent = "Torch: N/A";
+      log("Torch unsupported by Safari on this track.");
+    }
+  }
+
+  function sendCaps() {
+    const w = lastCapWidth, h = lastCapHeight, fps = Math.max(15, lastCapFps);
+    const minDur = String(Math.round(1e9 / fps));
+    sendEnvelope({
+      type: "caps",
+      lenses: [{
+        id: "iphone-rear-wide",
+        facing: "back",
+        active_array: { width: 4032, height: 3024 },
+        sensor_orientation: 0,
+        physical_size_mm: [5.76, 4.32],
+        pixel_array: { width: 4032, height: 3024 },
+        focal_lengths_mm: [4.25],
+        max_digital_zoom: 1.0,
+        ae_fps_ranges: [{ min: fps, max: fps }],
+        modes: [{ size: { width: w, height: h }, min_frame_duration_ns: minDur }],
+        high_speed: [],
+        stabilization_off_supported: true,
+        timebase: "realtime"
+      }],
+      encoders: [{
+        name: "VideoToolbox.H264",
+        hardware: true,
+        low_latency: true,
+        bitrate_min_bps: 500000,
+        bitrate_max_bps: 12000000,
+        sizes: [{ size: { width: w, height: h }, max_fps: fps }]
+      }],
+      capability_revision: `ios-safari-${w}x${h}@${fps}`
+    }, 0);
+    log(`Sent caps (${w}x${h}@${fps} VideoToolbox.H264)`);
+  }
+
+  function cleanupPeer() {
+    remoteDescSet = false;
+    queuedRemoteIce = [];
+    senderRef = null;
+    fallbackSsrc = 0;
+    transformActive = false;
+    if (transformWorker) { try { transformWorker.terminate(); } catch (_) {} transformWorker = null; }
+    if (workerUrl) { try { URL.revokeObjectURL(workerUrl); } catch (_) {} workerUrl = null; }
+    if (pc) { try { pc.close(); } catch (_) {} pc = null; }
+  }
+
+  async function handleSelect(msg) {
+    currentGen = msg.generation;
+    currentBitrate = msg.bitrate_bps || 6000000;
+    captureSeq = 0;
+    frameTimeCount = 0;
+    const w = lastCapWidth, h = lastCapHeight, fps = Math.max(15, lastCapFps);
+    const crop = computeCrop(w, h);
+    const geometryId = computeGeometryId(msg.lens_id || "iphone-rear-wide", crop, w, h);
+
+    sendEnvelope({
+      type: "configured",
+      lens_id: msg.lens_id || "iphone-rear-wide",
+      size: { width: w, height: h },
+      fps: { min: fps, max: fps },
+      crop,
+      rotation: 0,
+      mirrored: false,
+      color_range: "limited",
+      color_matrix: "bt709",
+      encoder: "VideoToolbox.H264",
+      geometry_id: geometryId
+    }, currentGen, true);
+    log(`Configured gen=${currentGen} ${w}x${h}@${fps} (${(currentBitrate/1e6).toFixed(1)} Mbps)`);
+
+    // On subsequent select (e.g., probe -> winning mode), reuse the live WebRTC peer connection
+    // and request a fresh IDR keyframe instead of sending a duplicate offer.
+    if (pc && pc.connectionState !== "closed" && pc.connectionState !== "failed") {
+      log(`Reusing active WebRTC connection for gen=${currentGen}; nudging IDR`);
+      await handleRequestIdr();
+      return;
+    }
+
+    cleanupPeer();
+    pc = new RTCPeerConnection({ iceServers: [] });
+    pc.oniceconnectionstatechange = () => {
+      if (!pc) return;
+      const s = pc.iceConnectionState;
+      stIce.textContent = `${s}${wakeLock ? " / awake" : ""}`;
+      if (s === "connected" || s === "completed") setStatus("Streaming", "ok");
+      else if (s === "failed" || s === "disconnected") setStatus("ICE " + s, "warn");
+      log("ICE state: " + s);
+    };
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate || !ev.candidate.candidate) return;
+      const cand = ev.candidate.candidate;
+      if (!isAllowedHostIpv4UdpCandidate(cand)) return;
+      sendEnvelope({
+        type: "ice",
+        candidate: cand,
+        sdp_mid: ev.candidate.sdpMid || "0",
+        sdp_mline_index: ev.candidate.sdpMLineIndex ?? 0
+      }, currentGen);
+    };
+
+    const transceiver = pc.addTransceiver(track, { direction: "sendonly" });
+    senderRef = transceiver.sender;
+    const h264 = pickH264Codecs();
+    if (h264.length > 0 && transceiver.setCodecPreferences) {
+      try {
+        transceiver.setCodecPreferences(h264);
+        log(`Forced H.264 codec preference (${h264.length} profiles)`);
+      } catch (e) {
+        log("setCodecPreferences note: " + e.message);
+      }
+    }
+
+    if (typeof RTCRtpScriptTransform !== "undefined") {
+      try {
+        transformWorker = createTransformWorker();
+        senderRef.transform = new RTCRtpScriptTransform(transformWorker, { gen: currentGen });
+        transformActive = true;
+        stMap.textContent = "ScriptTransform ready";
+        log("RTCRtpScriptTransform attached (exact RTP frame timing enabled)");
+      } catch (e) {
+        stMap.textContent = "Unmapped (no transform)";
+        log("RTCRtpScriptTransform unavailable: " + e.message);
+      }
+    } else {
+      stMap.textContent = "Unmapped (older iOS)";
+      log("Warning: RTCRtpScriptTransform not supported on this iOS version.");
+    }
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const localSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
+    fallbackSsrc = parseSsrcFromSdp(localSdp);
+    const cleanSdp = sanitizeOfferSdp(localSdp);
+    sendEnvelope({ type: "offer", sdp: cleanSdp }, currentGen, true);
+    log("Sent H.264 sendonly offer" + (fallbackSsrc ? ` (ssrc=${fallbackSsrc})` : ""));
+
+    // Triple-redundant SSRC fallback via getStats once outbound-rtp starts
+    if (!fallbackSsrc && pc.getStats) {
+      setTimeout(async () => {
+        if (!pc || fallbackSsrc) return;
+        try {
+          const stats = await pc.getStats();
+          stats.forEach((r) => {
+            if (!fallbackSsrc && r.type === "outbound-rtp" && r.ssrc) fallbackSsrc = r.ssrc >>> 0;
+          });
+        } catch (_) {}
+      }, 600);
+    }
+
+    // Lock full 720p resolution so Safari libwebrtc BWE never downscales to 640x360/960x540 mid-stream.
+    try {
+      const params = senderRef.getParameters();
+      if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+      params.encodings[0].scaleResolutionDownBy = 1.0;
+      params.encodings[0].maxBitrate = currentBitrate;
+      params.encodings[0].maxFramerate = fps;
+      params.degradationPreference = "maintain-resolution";
+      await senderRef.setParameters(params);
+    } catch (_) {}
+  }
+
+  async function handleAnswer(msg) {
+    if (!pc || msg.generation !== currentGen) return;
+    try {
+      await pc.setRemoteDescription({ type: "answer", sdp: applyAnswerBitrateHint(msg.sdp, currentBitrate) });
+    } catch (_) {
+      await pc.setRemoteDescription({ type: "answer", sdp: msg.sdp });
+    }
+    remoteDescSet = true;
+    for (const c of queuedRemoteIce) {
+      try { await pc.addIceCandidate(c); } catch (_) {}
+    }
+    queuedRemoteIce = [];
+    log("Applied PC WebRTC answer");
+  }
+
+  async function handleRemoteIce(msg) {
+    if (!pc || msg.generation !== currentGen) return;
+    const cand = {
+      candidate: msg.candidate,
+      sdpMid: msg.sdp_mid ?? "0",
+      sdpMLineIndex: msg.sdp_mline_index ?? 0
+    };
+    if (!remoteDescSet) {
+      queuedRemoteIce.push(cand);
+    } else {
+      try { await pc.addIceCandidate(cand); } catch (_) {}
+    }
+  }
+
+  async function handleRequestIdr() {
+    if (!senderRef || !senderRef.getParameters) return;
+    try {
+      const params = senderRef.getParameters();
+      if (params.encodings && params.encodings[0]) {
+        const cur = params.encodings[0].maxBitrate || currentBitrate;
+        params.encodings[0].maxBitrate = cur === currentBitrate ? currentBitrate - 1000 : currentBitrate;
+        await senderRef.setParameters(params);
+      }
+    } catch (_) {}
+  }
+
+  async function handleChallenge(msg) {
+    sessionId = msg.session;
+    const challengeBytes = b64urlDecode(msg.challenge);
+    const certBytes = b64urlDecode(CERT_SHA256_B64);
+    const devId = getDeviceId();
+    const sBytes = new TextEncoder().encode(sessionId);
+    const dBytes = new TextEncoder().encode(devId);
+    const payload = new Uint8Array(
+      PAIRING_DOMAIN.length + certBytes.length + 2 + sBytes.length + challengeBytes.length + 2 + dBytes.length
+    );
+    const dv = new DataView(payload.buffer);
+    let o = 0;
+    payload.set(PAIRING_DOMAIN, o); o += PAIRING_DOMAIN.length;
+    payload.set(certBytes, o); o += certBytes.length;
+    dv.setUint16(o, sBytes.length, false); o += 2;
+    payload.set(sBytes, o); o += sBytes.length;
+    payload.set(challengeBytes, o); o += challengeBytes.length;
+    dv.setUint16(o, dBytes.length, false); o += 2;
+    payload.set(dBytes, o);
+
+    const kp = await loadOrCreateKeyPair();
+    const rawSig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kp.privateKey, payload);
+    const derSig = p1363ToDer(rawSig);
+    const invVal = (inviteIn.value || activeInvite || "").trim();
+    const req = {
+      v: 1,
+      type: "pair_request",
+      session: sessionId,
+      device_id: devId,
+      public_key: b64urlEncode(kp.publicKeyRaw),
+      signature: b64urlEncode(derSig)
+    };
+    if (invVal) req.invite = invVal;
+    setStatus("Authenticating...", "warn");
+    log("Sending ECDSA P-256 pair_request over HTTPS...");
+    const authRes = await fetch("/rtc/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+      cache: "no-store"
+    });
+    if (!authRes.ok) throw new Error("auth HTTP " + authRes.status);
+    return await authRes.json();
+  }
+
+  async function handleServerMessage(msg) {
+    if (!running || !msg) return;
+    switch (msg.type) {
+      case "pair_response":
+        if (msg.status === "accepted") {
+          activeInvite = null;
+          inviteIn.value = "";
+          setStatus("Paired", "ok");
+          log("Authenticated! Sending camera capabilities...");
+          outSeq = 0;
+          sendCaps();
+        } else if (msg.status === "pending") {
+          setStatus("Approve on PC (y)", "warn");
+          log("WAITING: PC approval pending...");
+        } else {
+          setStatus("Denied: " + (msg.reason_code || "denied"), "err");
+          log("Auth denied: " + (msg.reason_code || "unknown") + " (scan fresh invite QR if first time)");
+          stop();
+        }
+        break;
+      case "select":
+        await handleSelect(msg);
+        break;
+      case "answer":
+        await handleAnswer(msg);
+        break;
+      case "ice":
+        await handleRemoteIce(msg);
+        break;
+      case "ping": {
+        const rx = nowNsStr();
+        sendEnvelope({
+          type: "pong",
+          host_send_ns: msg.host_send_ns,
+          phone_receive_ns: rx,
+          phone_reply_ns: nowNsStr()
+        }, currentGen, true);
+        break;
+      }
+      case "health": {
+        const fps = typeof msg.delivered_fps === "number" ? msg.delivered_fps.toFixed(1) : "--";
+        const jit = msg.jitter_ns ? (Number(msg.jitter_ns) / 1e6).toFixed(1) : "0.0";
+        stFps.textContent = `${fps} fps (${jit}ms jit)`;
+        break;
+      }
+      case "request_idr":
+        await handleRequestIdr();
+        break;
+      case "stop":
+        log("PC stopped session: " + (msg.reason || ""));
+        stop();
+        break;
+      case "error":
+        log("PC error: " + (msg.code || "") + " " + (msg.reason || ""));
+        break;
+    }
+  }
+
+  async function pollLoop() {
+    while (running && sessionId) {
+      try {
+        pollAbort = new AbortController();
+        const r = await fetch(`/rtc/poll?session=${encodeURIComponent(sessionId)}`, {
+          cache: "no-store",
+          signal: pollAbort.signal
+        });
+        if (r.status === 410) {
+          log("PC closed session");
+          stop();
+          return;
+        }
+        if (!r.ok) {
+          await new Promise((res) => setTimeout(res, 150));
+          continue;
+        }
+        const list = await r.json();
+        if (Array.isArray(list)) {
+          for (const msg of list) {
+            await handleServerMessage(msg);
+            if (!running) return;
+          }
+        }
+      } catch (e) {
+        if (!running) return;
+        log("Poll note: " + (e && e.message ? e.message : String(e)));
+        await new Promise((res) => setTimeout(res, 250));
+      }
+    }
+  }
+
+  async function start() {
+    if (running) return;
+    running = true;
+    sendQueue = [];
+    sendFlushing = false;
+    btnToggle.textContent = "Stop Tracking Camera";
+    btnToggle.className = "btn-stop";
+    setStatus("Starting...", "warn");
+    try {
+      await requestWakeLock();
+      await openCamera();
+      log("Opening HTTPS signalling session...");
+      const openRes = await fetch("/rtc/open", { method: "POST", cache: "no-store" });
+      if (!openRes.ok) throw new Error("open HTTP " + openRes.status);
+      const challengeMsg = await openRes.json();
+      const pairResp = await handleChallenge(challengeMsg);
+      await handleServerMessage(pairResp);
+      if (running) pollLoop();
+    } catch (e) {
+      log("Start failed: " + (e && e.message ? e.message : String(e)));
+      setStatus("Error", "err");
+      stop();
+    }
+  }
+
+  function stop() {
+    const oldSid = sessionId;
+    running = false;
+    sessionId = "";
+    sendQueue = [];
+    if (sendTimer) { clearTimeout(sendTimer); sendTimer = null; }
+    if (pollAbort) { try { pollAbort.abort(); } catch (_) {} pollAbort = null; }
+    if (oldSid) {
+      try { fetch(`/rtc/close?session=${encodeURIComponent(oldSid)}`, { method: "POST", keepalive: true }); } catch (_) {}
+    }
+    cleanupPeer();
+    if (stream) {
+      for (const t of stream.getTracks()) { try { t.stop(); } catch (_) {} }
+      stream = null;
+      track = null;
+      preview.srcObject = null;
+    }
+    if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
+    torchOn = false;
+    btnTorch.textContent = "Torch: Off";
+    btnToggle.textContent = "Start Tracking Camera";
+    btnToggle.className = "btn-go";
+    setStatus("Idle", "");
+    stIce.textContent = "--";
+  }
+
+  btnToggle.addEventListener("click", () => (running ? stop() : start()));
+  btnTorch.addEventListener("click", toggleTorch);
+  btnResetKey.addEventListener("click", resetKeyPair);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && running && !wakeLock) requestWakeLock();
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,113 @@
+{
+  "caps": {
+    "v": 1, "type": "caps", "session": "3f1c9a2e", "generation": 0, "seq": 1,
+    "lenses": [
+      {
+        "id": "0",
+        "facing": "back",
+        "active_array": { "width": 4000, "height": 3000 },
+        "sensor_orientation": 90,
+        "physical_size_mm": [5.5, 4.25],
+        "pixel_array": { "width": 4032, "height": 3024 },
+        "focal_lengths_mm": [4.25],
+        "max_digital_zoom": 8.0,
+        "ae_fps_ranges": [{ "min": 15, "max": 30 }, { "min": 30, "max": 60 }],
+        "modes": [
+          { "size": { "width": 1280, "height": 720 }, "min_frame_duration_ns": "16666666" },
+          { "size": { "width": 640, "height": 480 }, "min_frame_duration_ns": null }
+        ],
+        "high_speed": [{ "size": { "width": 1280, "height": 720 }, "fps": { "min": 120, "max": 120 } }],
+        "stabilization_off_supported": true,
+        "timebase": "realtime"
+      }
+    ],
+    "encoders": [
+      {
+        "name": "c2.example.avc.encoder",
+        "hardware": true,
+        "low_latency": false,
+        "bitrate_min_bps": 64000,
+        "bitrate_max_bps": 20000000,
+        "sizes": [
+          { "size": { "width": 1280, "height": 720 }, "max_fps": 60.0 },
+          { "size": { "width": 3840, "height": 2160 }, "max_fps": null }
+        ]
+      }
+    ],
+    "capability_revision": "app-12/os-34"
+  },
+  "select": {
+    "v": 1, "type": "select", "session": "3f1c9a2e", "generation": 1, "seq": 2,
+    "lens_id": "0",
+    "size": { "width": 1280, "height": 720 },
+    "fps": 60,
+    "high_speed": false,
+    "bitrate_bps": 6000000
+  },
+  "configured": {
+    "v": 1, "type": "configured", "session": "3f1c9a2e", "generation": 1, "seq": 2,
+    "lens_id": "0",
+    "size": { "width": 1280, "height": 720 },
+    "fps": { "min": 30, "max": 30 },
+    "crop": { "x": 0, "y": 375, "width": 4000, "height": 2250 },
+    "rotation": 90,
+    "mirrored": false,
+    "color_range": "limited",
+    "color_matrix": "bt709",
+    "encoder": "c2.example.avc.encoder",
+    "geometry_id": 17
+  },
+  "offer": {
+    "v": 1, "type": "offer", "session": "3f1c9a2e", "generation": 1, "seq": 3,
+    "sdp": "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=sendonly\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 profile-level-id=42e01f;packetization-mode=1;level-asymmetry-allowed=1\r\n"
+  },
+  "answer": {
+    "v": 1, "type": "answer", "session": "3f1c9a2e", "generation": 1, "seq": 3,
+    "sdp": "v=0\r\no=- 2 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 profile-level-id=42e01f;packetization-mode=1;level-asymmetry-allowed=1\r\n"
+  },
+  "ice": {
+    "v": 1, "type": "ice", "session": "3f1c9a2e", "generation": 1, "seq": 4,
+    "candidate": "candidate:1 1 UDP 2122252543 192.168.1.20 50432 typ host",
+    "sdp_mid": "0",
+    "sdp_mline_index": 0
+  },
+  "stop": {
+    "v": 1, "type": "stop", "session": "3f1c9a2e", "generation": 1, "seq": 9,
+    "reason": "user pressed stop"
+  },
+  "error": {
+    "v": 1, "type": "error", "session": "3f1c9a2e", "generation": 1, "seq": 9,
+    "code": "unsupported_version",
+    "reason": "unsupported protocol version; this host speaks v1"
+  },
+  "ping": {
+    "v": 1, "type": "ping", "session": "3f1c9a2e", "generation": 1, "seq": 5,
+    "host_send_ns": "1000000000"
+  },
+  "pong": {
+    "v": 1, "type": "pong", "session": "3f1c9a2e", "generation": 1, "seq": 5,
+    "host_send_ns": "1000000000",
+    "phone_receive_ns": "987654321000",
+    "phone_reply_ns": "987654400000"
+  },
+  "frame_time": {
+    "v": 1, "type": "frame_time", "session": "3f1c9a2e", "generation": 1, "seq": 6,
+    "ssrc": 305419896,
+    "rtp_timestamp": 4294960000,
+    "capture_seq": 42,
+    "sensor_ns": "987650000000",
+    "exposure_ns": "8000000",
+    "encoder_output_ns": "987662000000",
+    "timebase": "realtime"
+  },
+  "health": {
+    "v": 1, "type": "health", "session": "3f1c9a2e", "generation": 1, "seq": 6,
+    "lost_packets": 3,
+    "jitter_ns": "1500000",
+    "decode_queue_age_ns": "4000000",
+    "delivered_fps": 59.5
+  },
+  "request_idr": {
+    "v": 1, "type": "request_idr", "session": "3f1c9a2e", "generation": 1, "seq": 7
+  }
+}
