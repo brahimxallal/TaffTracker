@@ -13,6 +13,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+#[cfg(feature = "webcam")]
+use nokhwa::utils::{CameraFormat, FrameFormat, Resolution};
+use taff_core::camera::CameraModel;
 use taff_core::types::FrameTiming;
 
 use crate::clock::{now_ns, OffsetEstimator};
@@ -25,29 +28,67 @@ pub enum PixelFormat {
     Nv21,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum YuvMatrix {
+    #[default]
+    Bt601,
+    Bt709,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum YuvRange {
+    #[default]
+    Limited,
+    Full,
+}
+
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
+    pub matrix: YuvMatrix,
+    pub range: YuvRange,
     pub data: Vec<u8>,
     pub seq: u64,
     pub timing: FrameTiming,
     /// Where the exposure-time estimate came from, for the report.
     pub timing_source: TimingSource,
+    /// Optional stream geometry identifier (set by `phone-rtc` when configured).
+    pub geometry_id: Option<u64>,
+    /// Camera model resolved by the source. `None`: use `camera.fov` from config.yaml.
+    pub camera: Option<CameraModel>,
+    /// Which connection of the source it came over (`phone-rtc`). The scene may have changed in between.
+    pub connection: u32,
+    /// The source is only trying this mode (`phone-rtc`): track the frame, but leave it out of the report.
+    pub probing: bool,
     /// Synthetic source only: true nose position (px), read by the mock detector.
     pub truth: Option<(f32, f32)>,
+}
+
+/// What the tracking loop made of the frames, for a source that compares its modes.
+#[derive(Debug, Default)]
+pub struct InferenceCounts {
+    pub inferred: AtomicU64,
+    /// Frames after which the tracker had a target.
+    pub tracked: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimingSource {
     /// Sensor timestamp mapped to the host clock (phone YUV).
     Sensor,
-    /// Host receive time minus a configured capture latency (webcam).
+    /// Verified `phone-rtc` sensor-to-host clock mapping (with uncertainty and rolling-shutter caveat).
+    #[cfg_attr(not(feature = "phone-rtc-gst"), allow(dead_code))]
+    Mapped,
+    /// Webcam media timing with an assumed capture latency floor.
     #[cfg_attr(not(feature = "webcam"), allow(dead_code))]
     Assumed,
     /// Exact (synthetic).
     Exact,
+    /// No sender-clock mapping yet: exposure time is set to the host receive time (phone-rtc).
+    #[cfg_attr(not(feature = "phone-rtc-gst"), allow(dead_code))]
+    Unmapped,
 }
 
 impl Frame {
@@ -56,10 +97,16 @@ impl Frame {
             width: 0,
             height: 0,
             format: PixelFormat::Rgb8,
+            matrix: YuvMatrix::Bt601,
+            range: YuvRange::Limited,
             data: Vec::new(),
             seq: 0,
             timing: FrameTiming::default(),
             timing_source: TimingSource::Exact,
+            geometry_id: None,
+            camera: None,
+            connection: 0,
+            probing: false,
             truth: None,
         }
     }
@@ -144,9 +191,19 @@ pub struct CaptureThread {
 
 impl CaptureThread {
     /// Runs `make` on the capture thread (some camera APIs are not `Send`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawn<F>(make: F) -> Self
     where
         F: FnOnce() -> Result<Box<dyn Source>> + Send + 'static,
+    {
+        Self::spawn_with_stop(|_stop| make())
+    }
+
+    /// Runs `make` on the capture thread with a shared stop flag so blocking
+    /// sources can cancel promptly when [`Self::stop`] or `Drop` runs.
+    pub fn spawn_with_stop<F>(make: F) -> Self
+    where
+        F: FnOnce(Arc<AtomicBool>) -> Result<Box<dyn Source>> + Send + 'static,
     {
         let slot = Arc::new(LatestSlot::default());
         let stop = Arc::new(AtomicBool::new(false));
@@ -154,15 +211,30 @@ impl CaptureThread {
         let handle = std::thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
-                let mut src = match make() {
+                let mut src = match make(st.clone()) {
                     Ok(s) => s,
-                    Err(e) => return s.close(Some(format!("{e:#}"))),
+                    Err(e) => {
+                        if st.load(Ordering::SeqCst) {
+                            return s.close(None);
+                        }
+                        return s.close(Some(format!("{e:#}")));
+                    }
                 };
-                while !st.load(Ordering::Relaxed) {
+                while !st.load(Ordering::SeqCst) {
                     let mut f = s.spare();
                     match src.next_frame(&mut f) {
-                        Ok(()) => s.publish(f),
-                        Err(e) => return s.close(Some(format!("{}: {e:#}", src.name()))),
+                        Ok(()) => {
+                            if st.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            s.publish(f);
+                        }
+                        Err(e) => {
+                            if st.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            return s.close(Some(format!("{}: {e:#}", src.name())));
+                        }
                     }
                 }
                 s.close(None);
@@ -172,9 +244,16 @@ impl CaptureThread {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // The thread may be blocked in a read; it is detached on exit.
-        self.handle.take();
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for CaptureThread {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -231,12 +310,16 @@ impl Source for Synthetic {
         out.width = w;
         out.height = h;
         out.format = PixelFormat::I420;
+        out.matrix = YuvMatrix::Bt601;
+        out.range = YuvRange::Limited;
         out.seq = self.seq;
         self.seq += 1;
         let received = now_ns();
         // Ideal camera: the frame lands one exposure after its start.
         out.timing = FrameTiming { exposure_mid_ns: received - self.exposure_ns / 2, received_ns: received };
         out.timing_source = TimingSource::Exact;
+        out.geometry_id = None;
+        out.camera = None;
         let cx = w as f64 * (0.5 + 0.3 * (0.25 * core::f64::consts::TAU * t).sin());
         let cy = h as f64 * 0.3;
         out.truth = Some((cx as f32, cy as f32));
@@ -305,9 +388,80 @@ pub fn parse_yuv_header(b: &[u8; YUV_HEADER_SIZE]) -> Result<YuvHeader> {
     Ok(h)
 }
 
+const PHONE_YUV_POLL: Duration = Duration::from_millis(25);
+
+fn accept_or_stop(listener: &TcpListener, stop: &AtomicBool, wait_msg: &str) -> Result<TcpStream> {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            bail!("phone-yuv: stopped while {wait_msg}");
+        }
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                stream.set_nodelay(true).ok();
+                stream.set_read_timeout(Some(PHONE_YUV_POLL)).ok();
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(PHONE_YUV_POLL);
+            }
+            Err(e) => return Err(e).with_context(|| wait_msg.to_string()),
+        }
+    }
+}
+
+fn read_exact_or_stop(stream: &mut TcpStream, mut buf: &mut [u8], stop: &AtomicBool) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        if stop.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "capture stopped"));
+        }
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "peer closed frame stream",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn is_disconnect_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
+enum ReadFrameError {
+    Stopped,
+    Disconnected(std::io::Error),
+    Protocol(anyhow::Error),
+}
+
 pub struct PhoneYuv {
-    stream: TcpStream,
+    stream: Option<TcpStream>,
+    // TaffCam reopens its frame socket when it applies set_mode, so keep
+    // listening and accept the new connection instead of failing.
+    frames: TcpListener,
     _control: Option<TcpStream>,
+    stop: Arc<AtomicBool>,
     clock: OffsetEstimator,
     header: [u8; YUV_HEADER_SIZE],
     skip: Vec<u8>,
@@ -329,7 +483,13 @@ pub struct PhoneYuvOptions {
 impl PhoneYuv {
     /// Listens on the frame and control ports and waits for TaffCam to connect.
     /// Start the TaffCam app (or run the Python host once) so it dials in.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(o: &PhoneYuvOptions) -> Result<Self> {
+        Self::open_with_stop(o, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Same as [`Self::open`], cancelling accept and reads promptly when `stop` becomes true.
+    pub fn open_with_stop(o: &PhoneYuvOptions, stop: Arc<AtomicBool>) -> Result<Self> {
         if o.adb_reverse {
             for p in [o.frame_port, o.control_port] {
                 crate::adb::reverse(&o.adb_path, p);
@@ -340,20 +500,24 @@ impl PhoneYuv {
         let control = TcpListener::bind((o.bind_host.as_str(), o.control_port))
             .with_context(|| format!("binding control port {}", o.control_port))?;
         eprintln!(
-            "phone-yuv: waiting for TaffCam on {}:{} (control {})",
-            o.bind_host, o.frame_port, o.control_port
+            "phone-yuv: waiting for TaffCam on frame port {} (control port {})",
+            o.frame_port, o.control_port
         );
+        frames.set_nonblocking(true)?;
         control.set_nonblocking(true)?;
-        let (stream, addr) = frames.accept()?;
-        eprintln!("phone-yuv: frame stream from {addr}");
-        stream.set_nodelay(true).ok();
+        let stream = accept_or_stop(&frames, &stop, "waiting for TaffCam frame stream")?;
+        eprintln!("phone-yuv: frame stream connected");
         // Give the control channel a moment, then send set_mode like the Python host.
         let mut ctl = None;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
+            if stop.load(Ordering::SeqCst) {
+                bail!("phone-yuv: stopped while waiting for control channel");
+            }
             match control.accept() {
                 Ok((mut s, _)) => {
                     s.set_nonblocking(false).ok();
+                    s.set_write_timeout(Some(Duration::from_secs(1))).ok();
                     let mut cmds = format!(
                         "{{\"cmd\":\"set_mode\",\"width\":{},\"height\":{},\"fps\":{},\"stream_format\":\"yuv\"}}\n",
                         o.width, o.height, o.fps
@@ -372,12 +536,17 @@ impl PhoneYuv {
                     ctl = Some(s);
                     break;
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
             }
         }
         Ok(Self {
-            stream,
+            stream: Some(stream),
+            frames,
             _control: ctl,
+            stop,
             clock: OffsetEstimator::new(),
             header: [0; YUV_HEADER_SIZE],
             skip: Vec::new(),
@@ -397,15 +566,62 @@ impl Source for PhoneYuv {
     }
 
     fn next_frame(&mut self, out: &mut Frame) -> Result<()> {
-        self.stream.read_exact(&mut self.header).context("reading frame header")?;
-        let h = parse_yuv_header(&self.header)?;
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                bail!("phone-yuv: stopped");
+            }
+            match self.read_frame(out) {
+                Ok(()) => return Ok(()),
+                Err(ReadFrameError::Stopped) => bail!("phone-yuv: stopped"),
+                Err(ReadFrameError::Protocol(e)) => return Err(e),
+                Err(ReadFrameError::Disconnected(e)) => {
+                    // Drop the old socket before waiting for TaffCam to reopen it.
+                    self.stream = None;
+                    // Do not resend set_mode here: that would make TaffCam reopen again.
+                    eprintln!("phone-yuv: stream lost ({}); waiting for TaffCam to reconnect", e.kind());
+                    let s = accept_or_stop(&self.frames, &self.stop, "waiting for TaffCam reconnect")?;
+                    eprintln!("phone-yuv: frame stream reconnected");
+                    self.stream = Some(s);
+                }
+            }
+        }
+    }
+}
+
+impl PhoneYuv {
+    fn map_io_error(&self, err: std::io::Error) -> ReadFrameError {
+        if self.stop.load(Ordering::SeqCst) || err.kind() == std::io::ErrorKind::Interrupted {
+            ReadFrameError::Stopped
+        } else if is_disconnect_error(&err) {
+            ReadFrameError::Disconnected(err)
+        } else {
+            ReadFrameError::Protocol(anyhow::Error::new(err))
+        }
+    }
+
+    fn read_frame(&mut self, out: &mut Frame) -> Result<(), ReadFrameError> {
+        let stream = self.stream.as_mut().ok_or_else(|| {
+            ReadFrameError::Disconnected(std::io::Error::from(std::io::ErrorKind::NotConnected))
+        })?;
+        let header_res = read_exact_or_stop(stream, &mut self.header, &self.stop);
+        if let Err(e) = header_res {
+            return Err(self.map_io_error(e));
+        }
+        let h = parse_yuv_header(&self.header).map_err(ReadFrameError::Protocol)?;
         let extra = h.header_size as usize - YUV_HEADER_SIZE;
+        let stream = self.stream.as_mut().ok_or_else(|| {
+            ReadFrameError::Disconnected(std::io::Error::from(std::io::ErrorKind::NotConnected))
+        })?;
         if extra > 0 {
             self.skip.resize(extra, 0);
-            self.stream.read_exact(&mut self.skip)?;
+            if let Err(e) = read_exact_or_stop(stream, &mut self.skip, &self.stop) {
+                return Err(self.map_io_error(e));
+            }
         }
         out.data.resize(h.payload_len as usize, 0);
-        self.stream.read_exact(&mut out.data).context("reading frame payload")?;
+        if let Err(e) = read_exact_or_stop(stream, &mut out.data, &self.stop) {
+            return Err(self.map_io_error(e));
+        }
         let received = now_ns();
         // Android timestamps are exposure start on the sensor clock. The
         // estimator maps them onto the host clock (min-delay filter).
@@ -417,10 +633,14 @@ impl Source for PhoneYuv {
             2 => PixelFormat::Nv12,
             _ => PixelFormat::Nv21,
         };
+        out.matrix = YuvMatrix::Bt601;
+        out.range = YuvRange::Limited;
         out.seq = h.sequence;
         out.timing =
             FrameTiming { exposure_mid_ns: start_host + h.exposure_ns.max(0) / 2, received_ns: received };
         out.timing_source = TimingSource::Sensor;
+        out.geometry_id = None;
+        out.camera = None;
         out.truth = None;
         Ok(())
     }
@@ -430,9 +650,69 @@ impl Source for PhoneYuv {
 // Webcam (DroidCam virtual camera on Windows) through nokhwa.
 
 #[cfg(feature = "webcam")]
+const WEBCAM_FORMATS: [FrameFormat; 3] = [FrameFormat::YUYV, FrameFormat::NV12, FrameFormat::MJPEG];
+
+#[cfg(feature = "webcam")]
+fn better_webcam_modes(
+    mut modes: Vec<CameraFormat>,
+    current: CameraFormat,
+    resolution: Resolution,
+    fps: u32,
+) -> Vec<CameraFormat> {
+    // Some Media Foundation drivers omit modes from the capability list.
+    // Probe the requested rate explicitly before considering advertised fallbacks.
+    modes.extend(WEBCAM_FORMATS.map(|fmt| CameraFormat::new(resolution, fmt, fps)));
+    let rank = |mode: &CameraFormat| (mode.frame_rate().abs_diff(fps), mode.frame_rate() < fps);
+    modes.retain(|mode| {
+        mode.resolution() == resolution
+            && mode.frame_rate() > 0
+            && WEBCAM_FORMATS.contains(&mode.format())
+            && (current.resolution() != resolution || rank(mode) < rank(&current))
+    });
+    modes.sort_unstable_by_key(|mode| {
+        (rank(mode), WEBCAM_FORMATS.iter().position(|&fmt| fmt == mode.format()))
+    });
+    modes.dedup();
+    modes
+}
+
+#[cfg(feature = "webcam")]
+struct WebcamClock {
+    offset: OffsetEstimator,
+    latency_ns: i64,
+    last_sample_ns: Option<i64>,
+}
+
+#[cfg(feature = "webcam")]
+impl WebcamClock {
+    fn new(latency_ns: i64) -> Self {
+        let latency_ns = latency_ns.max(0);
+        Self { offset: OffsetEstimator::with(5_000_000_000, latency_ns), latency_ns, last_sample_ns: None }
+    }
+
+    /// Media timestamps reveal extra buffering but not the sensor exposure.
+    /// Their epoch may differ from the host's monotonic clock.
+    fn timing(&mut self, sample: Option<Duration>, received_ns: i64) -> FrameTiming {
+        let sample_ns = sample.and_then(|d| i64::try_from(d.as_nanos()).ok()).filter(|&ns| ns > 0);
+        let exposure_mid_ns = match sample_ns {
+            Some(ns) => {
+                if self.last_sample_ns.is_some_and(|last| ns < last) {
+                    // The media clock restarted. Forget the old epoch.
+                    *self = Self::new(self.latency_ns);
+                }
+                self.last_sample_ns = Some(ns);
+                self.offset.map_to_host(ns, received_ns)
+            }
+            None => received_ns - self.latency_ns,
+        };
+        FrameTiming { exposure_mid_ns, received_ns }
+    }
+}
+
+#[cfg(feature = "webcam")]
 pub struct Webcam {
     cam: nokhwa::Camera,
-    capture_latency_ns: i64,
+    clock: WebcamClock,
     seq: u64,
 }
 
@@ -440,17 +720,49 @@ pub struct Webcam {
 impl Webcam {
     pub fn open(index: u32, width: u32, height: u32, fps: u32, capture_latency_ns: i64) -> Result<Self> {
         use nokhwa::pixel_format::RgbFormat;
-        use nokhwa::utils::{
-            CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
-        };
-        let want = CameraFormat::new(Resolution::new(width, height), FrameFormat::NV12, fps);
-        let req = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(want));
-        let mut cam = nokhwa::Camera::new(CameraIndex::Index(index), req)
-            .map_err(|e| anyhow::anyhow!("opening camera {index}: {e}"))?;
+        use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+        // `Closest` only matches the exact pixel format, so try the formats virtual
+        // cameras commonly offer before accepting whatever the camera gives.
+        let mut last_err = None;
+        let mut cam = None;
+        let resolution = Resolution::new(width, height);
+        let mut reqs: Vec<RequestedFormatType> = WEBCAM_FORMATS
+            .into_iter()
+            .map(|ff| RequestedFormatType::Closest(CameraFormat::new(resolution, ff, fps)))
+            .collect();
+        reqs.push(RequestedFormatType::AbsoluteHighestFrameRate);
+        for r in reqs {
+            match nokhwa::Camera::new(CameraIndex::Index(index), RequestedFormat::new::<RgbFormat>(r)) {
+                Ok(c) => {
+                    cam = Some(c);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut cam = cam.ok_or_else(|| {
+            anyhow::anyhow!("opening camera {index}: {}", last_err.map(|e| e.to_string()).unwrap_or_default())
+        })?;
+        let current = cam.camera_format();
+        if current.resolution() != resolution || current.frame_rate() != fps {
+            let modes = cam.compatible_camera_formats().unwrap_or_default();
+            for mode in better_webcam_modes(modes, current, resolution, fps) {
+                let request = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(mode));
+                if cam.set_camera_requset(request).is_ok() {
+                    break;
+                }
+            }
+        }
         cam.open_stream().map_err(|e| anyhow::anyhow!("starting camera {index}: {e}"))?;
         let f = cam.camera_format();
-        eprintln!("webcam {index}: {}x{} {:?} @ {} fps", f.width(), f.height(), f.format(), f.frame_rate());
-        Ok(Self { cam, capture_latency_ns, seq: 0 })
+        eprintln!(
+            "webcam {index}: requested {width}x{height} @ {fps} fps, driver reports {}x{} {:?} @ {} fps",
+            f.width(),
+            f.height(),
+            f.format(),
+            f.frame_rate()
+        );
+        Ok(Self { cam, clock: WebcamClock::new(capture_latency_ns), seq: 0 })
     }
 }
 
@@ -472,12 +784,14 @@ impl Source for Webcam {
         out.width = w;
         out.height = h;
         out.format = PixelFormat::Rgb8;
+        out.matrix = YuvMatrix::Bt601;
+        out.range = YuvRange::Limited;
         out.seq = self.seq;
         self.seq += 1;
-        // A virtual camera gives no exposure time; use the configured estimate.
-        out.timing =
-            FrameTiming { exposure_mid_ns: received - self.capture_latency_ns, received_ns: received };
+        out.timing = self.clock.timing(buf.capture_timestamp(), received);
         out.timing_source = TimingSource::Assumed;
+        out.geometry_id = None;
+        out.camera = None;
         out.truth = None;
         Ok(())
     }
@@ -485,7 +799,60 @@ impl Source for Webcam {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU16;
+
     use super::*;
+
+    #[cfg(feature = "webcam")]
+    #[test]
+    fn webcam_tries_exact_rate_across_formats_before_fallback() {
+        let res = Resolution::new(640, 480);
+        let mode = |format, fps| CameraFormat::new(res, format, fps);
+        let initial = mode(FrameFormat::YUYV, 30);
+        let available = vec![
+            initial,
+            mode(FrameFormat::MJPEG, 24),
+            CameraFormat::new(Resolution::new(1280, 720), FrameFormat::NV12, 60),
+            mode(FrameFormat::NV12, 50),
+            mode(FrameFormat::NV12, 60),
+        ];
+        let choices = better_webcam_modes(available, initial, res, 60);
+        assert_eq!(
+            choices,
+            [
+                mode(FrameFormat::YUYV, 60),
+                mode(FrameFormat::NV12, 60),
+                mode(FrameFormat::MJPEG, 60),
+                mode(FrameFormat::NV12, 50),
+            ]
+        );
+        assert!(better_webcam_modes(vec![initial], choices[1], res, 60).is_empty());
+    }
+
+    #[cfg(feature = "webcam")]
+    #[test]
+    fn webcam_media_clock_keeps_extra_buffering_in_frame_age() {
+        const MS: i64 = 1_000_000;
+        let mut clock = WebcamClock::new(60 * MS);
+        let ts = |ms: u64| Some(Duration::from_millis(1_800_000_000_000 + ms));
+        let first = clock.timing(ts(0), 100 * MS);
+        assert_eq!(first.exposure_mid_ns, 40 * MS);
+        let delayed = clock.timing(ts(16), 150 * MS);
+        assert_eq!(delayed.received_ns, 150 * MS);
+        assert_eq!(delayed.exposure_mid_ns, 56 * MS);
+        let caught_up = clock.timing(ts(64), 164 * MS);
+        assert_eq!(caught_up.exposure_mid_ns, 104 * MS);
+    }
+
+    #[cfg(feature = "webcam")]
+    #[test]
+    fn webcam_missing_timestamps_and_clock_restart_use_latency_floor() {
+        let mut clock = WebcamClock::new(60);
+        clock.timing(Some(Duration::from_secs(10)), 100);
+        for timestamp in [None, Some(Duration::ZERO), Some(Duration::MAX), Some(Duration::from_secs(1))] {
+            assert_eq!(clock.timing(timestamp, 200).exposure_mid_ns, 140);
+        }
+    }
 
     fn header(w: u16, h: u16, fmt: u16) -> [u8; YUV_HEADER_SIZE] {
         let mut b = [0u8; YUV_HEADER_SIZE];
@@ -582,5 +949,177 @@ mod tests {
         assert_eq!(f.seq, 2);
         assert_eq!(slot.dropped.load(Ordering::Relaxed), 2);
         assert!(slot.take(Duration::from_millis(1)).unwrap().is_none());
+    }
+
+    #[test]
+    fn capture_thread_stop_joins_and_drops_source() {
+        struct DropGuard {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(80));
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl Source for DropGuard {
+            fn name(&self) -> &'static str {
+                "drop-guard"
+            }
+            fn next_frame(&mut self, out: &mut Frame) -> Result<()> {
+                std::thread::sleep(Duration::from_millis(10));
+                out.seq += 1;
+                Ok(())
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = dropped.clone();
+        let mut cap = CaptureThread::spawn(move || Ok(Box::new(DropGuard { dropped: flag })));
+        let _ = cap.slot.take(Duration::from_secs(1)).unwrap();
+        cap.stop();
+        assert!(dropped.load(Ordering::SeqCst), "CaptureThread::stop() returned before Source::drop ran");
+    }
+
+    /// A port that no other connection of this test run gets before it is used: the system assigns
+    /// higher ones.
+    fn free_port() -> u16 {
+        static NEXT: AtomicU16 = AtomicU16::new(21_000);
+        loop {
+            let port = NEXT.fetch_add(1, Ordering::SeqCst);
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+    }
+
+    fn test_phone_yuv_opts(frame_port: u16, control_port: u16) -> PhoneYuvOptions {
+        PhoneYuvOptions {
+            bind_host: "127.0.0.1".into(),
+            frame_port,
+            control_port,
+            adb_reverse: false,
+            adb_path: "adb".into(),
+            width: 32,
+            height: 24,
+            fps: 30,
+            exposure_ns: None,
+            iso: None,
+        }
+    }
+
+    #[test]
+    fn free_ports_differ_and_the_system_does_not_assign_them() {
+        let ports: Vec<u16> = (0..20).map(|_| free_port()).collect();
+        assert!(ports.windows(2).all(|pair| pair[0] < pair[1]), "{ports:?}");
+        // Linux assigns ports from 32768, Windows from 49152.
+        assert!(ports.iter().all(|&port| port < 32_768), "{ports:?}");
+    }
+
+    #[test]
+    fn phone_yuv_surfaces_bad_header_instead_of_reconnecting() {
+        let (fp, cp) = (free_port(), free_port());
+        let opts = test_phone_yuv_opts(fp, cp);
+        let peer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ctl = TcpStream::connect(("127.0.0.1", cp)).unwrap();
+            let mut frames = TcpStream::connect(("127.0.0.1", fp)).unwrap();
+            let mut bad = header(32, 24, 1);
+            bad[0] = b'X';
+            frames.write_all(&bad).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let mut src = PhoneYuv::open(&opts).unwrap();
+        let mut f = Frame::empty();
+        let started = Instant::now();
+        let err = src.next_frame(&mut f).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "bad header blocked in reconnect");
+        assert!(err.to_string().contains("invalid phone YUV magic"), "{err:#}");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn phone_yuv_reconnects_after_eof_and_stops_promptly() {
+        // 1. Cancel during initial accept.
+        let (fp, cp) = (free_port(), free_port());
+        let opts = test_phone_yuv_opts(fp, cp);
+        let mut cap =
+            CaptureThread::spawn_with_stop(move |stop| Ok(Box::new(PhoneYuv::open_with_stop(&opts, stop)?)));
+        std::thread::sleep(Duration::from_millis(60));
+        let started = Instant::now();
+        cap.stop();
+        assert!(started.elapsed() < Duration::from_secs(1), "open did not stop promptly");
+
+        // 2. Reconnect cleanly after EOF, then cancel while waiting on an idle peer.
+        let (fp, cp) = (free_port(), free_port());
+        let opts = test_phone_yuv_opts(fp, cp);
+        let peer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ctl = TcpStream::connect(("127.0.0.1", cp)).unwrap();
+            {
+                let mut s1 = TcpStream::connect(("127.0.0.1", fp)).unwrap();
+                s1.write_all(&header(16, 16, 1)).unwrap();
+                s1.write_all(&vec![1u8; 16 * 16 * 3 / 2]).unwrap();
+                // Drop s1 immediately to trigger EOF disconnect.
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let mut s2 = TcpStream::connect(("127.0.0.1", fp)).unwrap();
+            let mut h2 = header(16, 16, 1);
+            h2[12..20].copy_from_slice(&99u64.to_le_bytes());
+            s2.write_all(&h2).unwrap();
+            s2.write_all(&vec![2u8; 16 * 16 * 3 / 2]).unwrap();
+            // Keep s2 open and idle until cancelled.
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut src = PhoneYuv::open_with_stop(&opts, stop.clone()).unwrap();
+        let mut f = Frame::empty();
+        src.next_frame(&mut f).unwrap();
+        assert_eq!(f.seq, 42);
+        src.next_frame(&mut f).unwrap();
+        assert_eq!(f.seq, 99);
+        let stopper = stop.clone();
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            stopper.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        assert!(src.next_frame(&mut f).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1), "idle read did not stop promptly");
+        cancel.join().unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn mapped_timing_source_is_distinct_and_non_rtc_sources_clear_geometry_id() {
+        assert_ne!(TimingSource::Mapped, TimingSource::Sensor);
+        assert_ne!(TimingSource::Mapped, TimingSource::Unmapped);
+
+        let mut f = Frame::empty();
+        assert_eq!(f.geometry_id, None);
+
+        f.geometry_id = Some(42);
+        f.camera = Some(CameraModel::from_hfov(16, 16, 50.0));
+        let mut synth = Synthetic::new(16, 16, 60.0, 8_000_000);
+        synth.next_frame(&mut f).unwrap();
+        assert_eq!(f.geometry_id, None);
+        assert_eq!(f.camera, None);
+
+        let (fp, cp) = (free_port(), free_port());
+        let opts = test_phone_yuv_opts(fp, cp);
+        let peer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ctl = TcpStream::connect(("127.0.0.1", cp)).unwrap();
+            let mut s = TcpStream::connect(("127.0.0.1", fp)).unwrap();
+            s.write_all(&header(16, 16, 1)).unwrap();
+            s.write_all(&vec![3u8; 16 * 16 * 3 / 2]).unwrap();
+        });
+        let mut src = PhoneYuv::open(&opts).unwrap();
+        f.geometry_id = Some(99);
+        f.camera = Some(CameraModel::from_hfov(16, 16, 50.0));
+        src.next_frame(&mut f).unwrap();
+        assert_eq!(f.geometry_id, None);
+        assert_eq!(f.camera, None);
+        assert_eq!(f.timing_source, TimingSource::Sensor);
+        peer.join().unwrap();
     }
 }
