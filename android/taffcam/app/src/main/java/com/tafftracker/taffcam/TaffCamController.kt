@@ -15,20 +15,33 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
-import android.hardware.Camera as LegacyCamera
+import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Build
 import android.util.Log
 import android.util.Range
 import android.util.Size
+import android.view.Display
+import android.view.OrientationEventListener
 import android.view.Surface
+import com.tafftracker.taffcam.rtc.ColorMatrix
+import com.tafftracker.taffcam.rtc.ColorRange
+import com.tafftracker.taffcam.rtc.CropRect
+import com.tafftracker.taffcam.rtc.Facing
+import com.tafftracker.taffcam.rtc.PixelSize
+import com.tafftracker.taffcam.rtc.StreamGeometryMath
+import com.tafftracker.taffcam.rtc.StreamRotation
+import com.tafftracker.taffcam.rtc.encoderLatencyReport
+import com.tafftracker.taffcam.rtc.rtcEncoderLatencyFrames
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -36,7 +49,56 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
+
+data class ConfiguredStreamInfo(
+    val lensId: String,
+    val width: Int,
+    val height: Int,
+    val minFps: Int,
+    val maxFps: Int,
+    val cropX: Int,
+    val cropY: Int,
+    val cropWidth: Int,
+    val cropHeight: Int,
+    val rotationDeg: Int,
+    val mirrored: Boolean,
+    val encoderName: String,
+    val hardwareEncoder: Boolean,
+    val colorRange: ColorRange,
+    val colorMatrix: ColorMatrix,
+    val timebaseRealtime: Boolean
+)
+
+interface EncodedOutputSink {
+    fun onStreamConfigured(info: ConfiguredStreamInfo)
+    fun onCaptureResult(sensorTimestampNs: Long, exposureNs: Long)
+    fun onCodecConfig(spsPpsBytes: ByteArray, width: Int, height: Int)
+    fun onEncodedFrame(
+        bytes: ByteArray,
+        ptsUs: Long,
+        isKeyFrame: Boolean,
+        isCodecConfig: Boolean,
+        width: Int,
+        height: Int
+    )
+    fun onEncoderStopped()
+}
+
+internal fun isLikelySoftwareEncoder(name: String): Boolean {
+    val lower = name.lowercase()
+    return lower.startsWith("omx.google.") ||
+        lower.startsWith("c2.android.") ||
+        lower.startsWith("omx.ffmpeg.") ||
+        lower.startsWith("omx.sw.")
+}
+
+internal fun isHardwareEncoderInfo(info: MediaCodecInfo): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        info.isHardwareAccelerated
+    } else {
+        !isLikelySoftwareEncoder(info.name)
+    }
+}
 
 class TaffCamController(
     private val context: Context,
@@ -67,7 +129,7 @@ class TaffCamController(
     private var captureMode: String = CAPTURE_MODE_AUTO
     private var streamFormat: String = STREAM_FORMAT_MPEG
     private var codecName: String = CODEC_H264
-    private var bitrateBps: Int = DEFAULT_BITRATE_BPS
+    @Volatile private var bitrateBps: Int = DEFAULT_BITRATE_BPS
     private var keyframeIntervalS: Float = DEFAULT_KEYFRAME_INTERVAL_S
     private var highSpeedActive: Boolean = false
     private var vendorHfpsActive: Boolean = false
@@ -87,7 +149,29 @@ class TaffCamController(
     @Volatile private var reportedExposureNs: Long = 0L
     @Volatile private var reportedIso: Int = 0
     @Volatile private var reportedFocusDiopters: Float = 0f
+    @Volatile private var rtcMode: Boolean = false
+    @Volatile private var rtcSink: EncodedOutputSink? = null
+    @Volatile private var activeEncoderName: String = ""
+    @Volatile private var activeEncoderIsHardware: Boolean = false
+    @Volatile private var activeColorRange: ColorRange = ColorRange.UNKNOWN
+    @Volatile private var activeColorMatrix: ColorMatrix = ColorMatrix.UNKNOWN
+    @Volatile private var streamConfiguredEmitted: Boolean = false
+    /** Undoes what [startRtcMode] did to the settings of the legacy stream. Set while RTC mode is on. */
+    private var restoreLegacySettings: (() -> Unit)? = null
     private var aeFpsRange: Range<Int> = Range(DEFAULT_FPS, DEFAULT_FPS)
+    @Volatile private var rtcOrientation: RtcOrientationListener? = null
+
+    /** Accelerometer based: the display rotation stays at 0 while auto-rotate is locked. */
+    private inner class RtcOrientationListener :
+        OrientationEventListener(context, SensorManager.SENSOR_DELAY_UI) {
+        val rotation = StreamRotation()
+
+        override fun onOrientationChanged(orientation: Int) {
+            if (rotation.onDeviceOrientation(orientation) && rtcOrientation === this) {
+                status("Phone orientation no longer matches the stream. Reconnect to update it.")
+            }
+        }
+    }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
@@ -98,9 +182,15 @@ class TaffCamController(
             val generation = lifecycle.current() ?: return
             lifecycle.runIfCurrent(generation) {
                 if (session === captureSession) {
-                    reportedExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: exposureNs
+                    val sensorExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                    val sensorTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP)
+                    reportedExposureNs = sensorExposureNs ?: exposureNs
                     reportedIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: iso
                     reportedFocusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: focusDiopters
+                    val sink = rtcSink
+                    if (sink != null && sensorTimestampNs != null && sensorTimestampNs >= 0L) {
+                        sink.onCaptureResult(sensorTimestampNs, sensorExposureNs ?: 0L)
+                    }
                 }
             }
         }
@@ -113,6 +203,9 @@ class TaffCamController(
             return
         }
         val generation = lifecycle.start() ?: return
+        rtcMode = false
+        rtcSink = null
+        streamConfiguredEmitted = false
         try {
             startCameraThread()
             controlServer.start()
@@ -124,10 +217,164 @@ class TaffCamController(
     }
 
     @Synchronized
-    fun stop() {
+    fun startRtcMode(
+        lensId: String?,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int,
+        highSpeed: Boolean,
+        sink: EncodedOutputSink
+    ) {
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            status("Camera permission missing.")
+            sink.onEncoderStopped()
+            return
+        }
+        stop()
+        restoreLegacySettings = saveSettings()
+        rtcMode = true
+        rtcSink = sink
+        streamConfiguredEmitted = false
+        activeColorRange = ColorRange.UNKNOWN
+        activeColorMatrix = ColorMatrix.UNKNOWN
+        activeEncoderName = ""
+        activeEncoderIsHardware = false
+        mode = CaptureMode(width, height, fps)
+        streamFormat = STREAM_FORMAT_MPEG
+        codecName = CODEC_H264
+        this.bitrateBps = bitrateBps.coerceAtLeast(MIN_BITRATE_BPS)
+        keyframeIntervalS = DEFAULT_KEYFRAME_INTERVAL_S
+        captureMode = if (highSpeed) CAPTURE_MODE_HIGH_SPEED else CAPTURE_MODE_NORMAL
+        requestedCameraId = lensId?.takeIf { it.isNotBlank() }
+        manualExposureEnabled = false
+        manualFocusEnabled = false
+        torchEnabled = false
+        aeLocked = false
+        awbLocked = false
+        awbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
+        zoom = 1f
+
+        val generation = lifecycle.start() ?: return
+        try {
+            // Before the camera opens, so that a reading is there when the stream is configured.
+            rtcOrientation = RtcOrientationListener().also { it.enable() }
+            startCameraThread()
+            // Keep loopback TCP control server and streamers OFF in RTC mode.
+            openCamera(generation)
+        } catch (ex: Exception) {
+            requestFailure(generation, "Start RTC camera failed: ${ex.javaClass.simpleName}")
+        }
+    }
+
+    @Synchronized
+    fun stopRtcMode() {
+        val stoppedSink = detachRtcSink()
         lifecycle.stop(::closeRunResources)
         stopCameraThread()
+        leaveRtcSettings()
+        stoppedSink?.onEncoderStopped()
+        status("TaffCam RTC stopped.")
+    }
+
+    /** All settings that [startRtcMode] overwrites. The result puts them back. */
+    private fun saveSettings(): () -> Unit {
+        val mode = mode
+        val streamFormat = streamFormat
+        val codecName = codecName
+        val bitrateBps = bitrateBps
+        val keyframeIntervalS = keyframeIntervalS
+        val captureMode = captureMode
+        val requestedCameraId = requestedCameraId
+        val manualExposureEnabled = manualExposureEnabled
+        val manualFocusEnabled = manualFocusEnabled
+        val torchEnabled = torchEnabled
+        val aeLocked = aeLocked
+        val awbLocked = awbLocked
+        val awbMode = awbMode
+        val zoom = zoom
+        return {
+            this.mode = mode
+            this.streamFormat = streamFormat
+            this.codecName = codecName
+            this.bitrateBps = bitrateBps
+            this.keyframeIntervalS = keyframeIntervalS
+            this.captureMode = captureMode
+            this.requestedCameraId = requestedCameraId
+            this.manualExposureEnabled = manualExposureEnabled
+            this.manualFocusEnabled = manualFocusEnabled
+            this.torchEnabled = torchEnabled
+            this.aeLocked = aeLocked
+            this.awbLocked = awbLocked
+            this.awbMode = awbMode
+            this.zoom = zoom
+        }
+    }
+
+    /** Only after the camera callbacks are retired: they still read the RTC settings. */
+    private fun leaveRtcSettings() {
+        restoreLegacySettings?.invoke()
+        restoreLegacySettings = null
+    }
+
+    fun requestSyncFrame() {
+        val handler = cameraHandler ?: return
+        val generation = lifecycle.current() ?: return
+        handler.post {
+            lifecycle.runIfCurrent(generation) {
+                val codec = encoder ?: return@runIfCurrent
+                try {
+                    val params = Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                    }
+                    codec.setParameters(params)
+                } catch (ex: Exception) {
+                    Log.w(TAG, "Request sync frame failed: ${ex.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun setEncoderBitrate(newBitrateBps: Int) {
+        if (!rtcMode) return
+        val clamped = newBitrateBps.coerceAtLeast(MIN_BITRATE_BPS)
+        bitrateBps = clamped
+        val handler = cameraHandler ?: return
+        val generation = lifecycle.current() ?: return
+        handler.post {
+            lifecycle.runIfCurrent(generation) {
+                val codec = encoder ?: return@runIfCurrent
+                try {
+                    val params = Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+                    }
+                    codec.setParameters(params)
+                } catch (ex: Exception) {
+                    Log.w(TAG, "Set encoder bitrate failed: ${ex.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        val stoppedSink = detachRtcSink()
+        lifecycle.stop(::closeRunResources)
+        stopCameraThread()
+        leaveRtcSettings()
+        stoppedSink?.onEncoderStopped()
         status("TaffCam stopped.")
+    }
+
+    private fun detachRtcSink(): EncodedOutputSink? {
+        val sink = rtcSink
+        rtcSink = null
+        rtcMode = false
+        rtcOrientation?.disable()
+        rtcOrientation = null
+        streamConfiguredEmitted = false
+        return sink
     }
 
     private fun closeRunResources() {
@@ -140,12 +387,16 @@ class TaffCamController(
     private fun requestFailure(generation: Long, message: String) {
         // Do not join the camera callback thread from inside that thread.
         mainHandler.post {
+            var stoppedSink: EncodedOutputSink? = null
             synchronized(this) {
                 if (lifecycle.fail(generation, ::closeRunResources)) {
+                    stoppedSink = detachRtcSink()
                     stopCameraThread()
+                    leaveRtcSettings()
                     status(message)
                 }
             }
+            stoppedSink?.onEncoderStopped()
         }
     }
 
@@ -306,10 +557,23 @@ class TaffCamController(
                             highSpeedActive -> "high-speed"
                             else -> "YUV"
                         }
-                        status(
-                            "Streaming $kind ${actual.width}x${actual.height} requested=${actual.fps}fps " +
-                                "ae=${aeFpsRange.lower}-${aeFpsRange.upper} to $STREAM_HOST:$STREAM_PORT."
-                        )
+                        if (rtcMode) {
+                            val sink = rtcSink
+                            if (sink != null) {
+                                streamConfiguredEmitted = true
+                                sink.onStreamConfigured(buildConfiguredStreamInfo(actual))
+                            }
+                            status(
+                                "Streaming RTC $kind ${actual.width}x${actual.height} requested=${actual.fps}fps " +
+                                    "ae=${aeFpsRange.lower}-${aeFpsRange.upper} " +
+                                    "(${if (activeEncoderIsHardware) "hw" else "sw"})."
+                            )
+                        } else {
+                            status(
+                                "Streaming $kind ${actual.width}x${actual.height} requested=${actual.fps}fps " +
+                                    "ae=${aeFpsRange.lower}-${aeFpsRange.upper} to $STREAM_HOST:$STREAM_PORT."
+                            )
+                        }
                     }
                 }
 
@@ -335,12 +599,30 @@ class TaffCamController(
         val format = buildEncoderFormat(mime, actual, preferCbr = true)
         val fallbackFormat = buildEncoderFormat(mime, actual, preferCbr = false)
         val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        val encoderName = codecList.findEncoderForFormat(format)
-            ?: codecList.findEncoderForFormat(fallbackFormat)
-            ?: firstEncoderForMime(codecList, mime)
-            ?: throw IllegalStateException("No encoder for $mime ${actual.width}x${actual.height}@${actual.fps}")
+        val selected = if (mime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)) {
+            chooseAvcEncoderName(codecList, mime, format, fallbackFormat)
+        } else {
+            val name = codecList.findEncoderForFormat(format)
+                ?: codecList.findEncoderForFormat(fallbackFormat)
+                ?: firstEncoderForMime(codecList, mime)
+            name?.let { encName ->
+                val info = codecList.codecInfos.firstOrNull { it.isEncoder && it.name == encName }
+                encName to (info?.let(::isHardwareEncoderInfo) ?: !isLikelySoftwareEncoder(encName))
+            }
+        } ?: throw IllegalStateException("No encoder for $mime ${actual.width}x${actual.height}@${actual.fps}")
+        val (encoderName, isHardware) = selected
+        activeEncoderName = encoderName
+        activeEncoderIsHardware = isHardware
         var codec = MediaCodec.createByCodecName(encoderName)
         encoder = codec // Own partial initialization so configure/surface failures unwind.
+        if (rtcMode) {
+            // The framework that runs the codec decides, and an OMX name can be the alias of a Codec2 one.
+            val canonicalName =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) codec.canonicalName else encoderName
+            val latencyFrames = rtcEncoderLatencyFrames(canonicalName)
+            format.setInteger(MediaFormat.KEY_LATENCY, latencyFrames)
+            fallbackFormat.setInteger(MediaFormat.KEY_LATENCY, latencyFrames)
+        }
         try {
             configureEncoder(codec, format, actual, generation)
         } catch (ex: IllegalArgumentException) {
@@ -364,7 +646,10 @@ class TaffCamController(
         actual: CaptureMode,
         generation: Long
     ) {
+        val askedLatency = format.getInteger(MediaFormat.KEY_LATENCY)
         codec.setCallback(object : MediaCodec.Callback() {
+            private var latencyShown = false
+
             override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
 
             override fun onOutputBufferAvailable(
@@ -387,7 +672,20 @@ class TaffCamController(
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
                 lifecycle.runIfCurrent(generation) {
                     if (codec === encoder) {
-                        status("MPEG encoder format: $format")
+                        if (rtcMode) {
+                            status("RTC encoder format updated (${actual.width}x${actual.height}).")
+                            if (!latencyShown) {
+                                latencyShown = true
+                                val reported = if (format.containsKey(MediaFormat.KEY_LATENCY)) {
+                                    format.getInteger(MediaFormat.KEY_LATENCY)
+                                } else {
+                                    null
+                                }
+                                status(encoderLatencyReport(askedLatency, reported))
+                            }
+                        } else {
+                            status("MPEG encoder format: $format")
+                        }
                         sendCodecConfig(format, actual)
                     }
                 }
@@ -403,7 +701,13 @@ class TaffCamController(
     }
 
     private fun sendCodecConfig(format: MediaFormat, actual: CaptureMode) {
+        updateColorInfoFromFormat(format, actual)
         val payload = codecConfigPayload(format) ?: return
+        val sink = rtcSink
+        if (sink != null) {
+            sink.onCodecConfig(payload, actual.width, actual.height)
+            return
+        }
         val packet = EncodedFramePacket(
             sequence = sequence.getAndIncrement(),
             timestampNs = 0L,
@@ -417,6 +721,92 @@ class TaffCamController(
             payload = payload
         )
         encodedStreamer.offer(packet)
+    }
+
+    private fun updateColorInfoFromFormat(format: MediaFormat, actual: CaptureMode) {
+        val newRange = try {
+            if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                when (format.getInteger(MediaFormat.KEY_COLOR_RANGE)) {
+                    MediaFormat.COLOR_RANGE_LIMITED -> ColorRange.LIMITED
+                    MediaFormat.COLOR_RANGE_FULL -> ColorRange.FULL
+                    else -> ColorRange.UNKNOWN
+                }
+            } else {
+                activeColorRange
+            }
+        } catch (_: Exception) {
+            activeColorRange
+        }
+        val newMatrix = try {
+            if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                when (format.getInteger(MediaFormat.KEY_COLOR_STANDARD)) {
+                    MediaFormat.COLOR_STANDARD_BT601_PAL,
+                    MediaFormat.COLOR_STANDARD_BT601_NTSC -> ColorMatrix.BT601
+                    MediaFormat.COLOR_STANDARD_BT709 -> ColorMatrix.BT709
+                    else -> ColorMatrix.UNKNOWN
+                }
+            } else {
+                activeColorMatrix
+            }
+        } catch (_: Exception) {
+            activeColorMatrix
+        }
+        val changed = newRange != activeColorRange || newMatrix != activeColorMatrix
+        activeColorRange = newRange
+        activeColorMatrix = newMatrix
+        val sink = rtcSink
+        if (sink != null && streamConfiguredEmitted && changed) {
+            sink.onStreamConfigured(buildConfiguredStreamInfo(actual))
+        }
+    }
+
+    private fun buildConfiguredStreamInfo(actual: CaptureMode): ConfiguredStreamInfo {
+        val chars = characteristics
+        val activeArray = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val cropRegion = try {
+            requestBuilder?.get(CaptureRequest.SCALER_CROP_REGION)
+        } catch (_: Exception) {
+            null
+        }?.let { CropRect(it.left, it.top, it.width(), it.height()) }
+            ?: activeArray?.let { CropRect(0, 0, it.width(), it.height()) }
+            ?: CropRect(0, 0, actual.width, actual.height)
+        val crop = StreamGeometryMath.streamCrop(cropRegion, PixelSize(actual.width, actual.height))
+        val facing = when (chars?.get(CameraCharacteristics.LENS_FACING)) {
+            CameraCharacteristics.LENS_FACING_BACK -> Facing.BACK
+            CameraCharacteristics.LENS_FACING_FRONT -> Facing.FRONT
+            CameraCharacteristics.LENS_FACING_EXTERNAL -> Facing.EXTERNAL
+            else -> Facing.UNKNOWN
+        }
+        val displayRotation = context.getSystemService(DisplayManager::class.java)
+            .getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        val rotation = (rtcOrientation?.rotation ?: StreamRotation()).configure(
+            sensorOrientationDeg = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+            facing = facing,
+            displayRotation = displayRotation
+        )
+        val timebaseRealtime =
+            chars?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+        return ConfiguredStreamInfo(
+            lensId = cameraId.orEmpty(),
+            width = actual.width,
+            height = actual.height,
+            minFps = aeFpsRange.lower,
+            maxFps = aeFpsRange.upper,
+            cropX = crop.x,
+            cropY = crop.y,
+            cropWidth = crop.width,
+            cropHeight = crop.height,
+            rotationDeg = rotation.degrees,
+            // Camera2 mirrors front cameras only by a transform flag, which MediaCodec inputs
+            // ignore (OutputConfiguration.setMirrorMode): these pixels are never mirrored.
+            mirrored = false,
+            encoderName = activeEncoderName,
+            hardwareEncoder = activeEncoderIsHardware,
+            colorRange = activeColorRange,
+            colorMatrix = activeColorMatrix,
+            timebaseRealtime = timebaseRealtime
+        )
     }
 
     private fun codecConfigPayload(format: MediaFormat): ByteArray? {
@@ -437,6 +827,48 @@ class TaffCamController(
         return output.toByteArray().takeIf { it.isNotEmpty() }
     }
 
+    private fun chooseAvcEncoderName(
+        codecList: MediaCodecList,
+        mime: String,
+        format: MediaFormat,
+        fallbackFormat: MediaFormat
+    ): Pair<String, Boolean>? {
+        val matching = codecList.codecInfos.filter { info ->
+            info.isEncoder && info.supportedTypes.any { type -> type.equals(mime, ignoreCase = true) }
+        }
+        val hwCandidates = matching.filter(::isHardwareEncoderInfo)
+        val swCandidates = matching.filterNot(::isHardwareEncoderInfo)
+
+        hwCandidates.firstOrNull { encoderAcceptsFormat(it, mime, format) }?.let { return it.name to true }
+        hwCandidates.firstOrNull { encoderAcceptsFormat(it, mime, fallbackFormat) }?.let { return it.name to true }
+
+        val systemMatch = try {
+            codecList.findEncoderForFormat(format) ?: codecList.findEncoderForFormat(fallbackFormat)
+        } catch (_: Exception) {
+            null
+        }
+        if (systemMatch != null) {
+            val sysInfo = matching.firstOrNull { it.name == systemMatch }
+            if (sysInfo != null && isHardwareEncoderInfo(sysInfo)) {
+                return sysInfo.name to true
+            }
+        }
+
+        swCandidates.firstOrNull { encoderAcceptsFormat(it, mime, format) }?.let { return it.name to false }
+        swCandidates.firstOrNull { encoderAcceptsFormat(it, mime, fallbackFormat) }?.let { return it.name to false }
+
+        hwCandidates.firstOrNull()?.let { return it.name to true }
+        return swCandidates.firstOrNull()?.let { it.name to false }
+    }
+
+    private fun encoderAcceptsFormat(info: MediaCodecInfo, mime: String, format: MediaFormat): Boolean {
+        return try {
+            info.getCapabilitiesForType(mime).isFormatSupported(format)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun firstEncoderForMime(codecList: MediaCodecList, mime: String): String? {
         return codecList.codecInfos.firstOrNull { info ->
             info.isEncoder && info.supportedTypes.any { type -> type.equals(mime, ignoreCase = true) }
@@ -453,16 +885,25 @@ class TaffCamController(
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, actual.fps)
             setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeIntervalS)
-            try {
-                if (preferCbr) {
-                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-                }
-                setInteger("latency", 0)
-                setInteger("priority", 0)
-                setInteger("max-bframes", 0)
-                setInteger("prepend-sps-pps-to-idr-frames", 1)
-            } catch (_: Exception) {
+            if (preferCbr) {
+                setOptionalInt(this, MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             }
+            setOptionalInt(this, MediaFormat.KEY_LATENCY, 0)
+            setOptionalInt(this, MediaFormat.KEY_PRIORITY, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setOptionalInt(this, MediaFormat.KEY_MAX_B_FRAMES, 0)
+            } else {
+                setOptionalInt(this, "max-bframes", 0)
+            }
+            // An encoder without this feature refuses to start. The RTC sender adds SPS/PPS itself.
+            if (!rtcMode) setOptionalInt(this, "prepend-sps-pps-to-idr-frames", 1)
+        }
+    }
+
+    private fun setOptionalInt(format: MediaFormat, key: String, value: Int) {
+        try {
+            format.setInteger(key, value)
+        } catch (_: Exception) {
         }
     }
 
@@ -479,6 +920,20 @@ class TaffCamController(
             buffer.limit(info.offset + info.size)
             val payload = ByteArray(info.size)
             buffer.get(payload)
+            val sink = rtcSink
+            if (sink != null) {
+                val isKeyFrame = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                val isCodecConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                sink.onEncodedFrame(
+                    bytes = payload,
+                    ptsUs = info.presentationTimeUs,
+                    isKeyFrame = isKeyFrame,
+                    isCodecConfig = isCodecConfig,
+                    width = actual.width,
+                    height = actual.height
+                )
+                return
+            }
             val packet = EncodedFramePacket(
                 sequence = sequence.getAndIncrement(),
                 timestampNs = info.presentationTimeUs * 1000L,
@@ -495,7 +950,8 @@ class TaffCamController(
         } catch (ex: Exception) {
             Log.w(TAG, "Encoded output failed", ex)
         } finally {
-            codec.releaseOutputBuffer(index, false)
+            // Throws on a failed codec. Its onError is queued behind this callback and ends the run.
+            try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) { }
         }
     }
 
@@ -780,7 +1236,34 @@ class TaffCamController(
             val effectiveFocus = if (maxFocus > 0f) focusDiopters.coerceIn(0f, maxFocus) else focusDiopters.coerceAtLeast(0f)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, effectiveFocus)
         }
-        builder.set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+        if (rtcMode) {
+            val stabModes = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            if (stabModes != null && CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF in stabModes) {
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                )
+            }
+            val oisModes = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            if (oisModes != null && CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF in oisModes) {
+                builder.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                )
+            }
+            // The default AUTO may rotate and crop the picture in compatibility and multi-window modes.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                chars?.availableCaptureRequestKeys?.contains(CaptureRequest.SCALER_ROTATE_AND_CROP) == true
+            ) {
+                builder.set(
+                    CaptureRequest.SCALER_ROTATE_AND_CROP,
+                    CaptureRequest.SCALER_ROTATE_AND_CROP_NONE
+                )
+            }
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+        } else {
+            builder.set(CaptureRequest.FLASH_MODE, if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+        }
         applyZoom(builder, chars)
     }
 
@@ -845,11 +1328,14 @@ class TaffCamController(
         val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
         val maxZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
         val ratio = zoom.coerceIn(1f, maxZoom)
-        val cropWidth = (activeArray.width() / ratio).roundToInt()
-        val cropHeight = (activeArray.height() / ratio).roundToInt()
-        val left = activeArray.left + (activeArray.width() - cropWidth) / 2
-        val top = activeArray.top + (activeArray.height() - cropHeight) / 2
-        builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropWidth, top + cropHeight))
+        val crop = StreamGeometryMath.zoomCrop(
+            CropRect(activeArray.left, activeArray.top, activeArray.width(), activeArray.height()),
+            ratio
+        )
+        builder.set(
+            CaptureRequest.SCALER_CROP_REGION,
+            Rect(crop.x, crop.y, crop.x + crop.width, crop.y + crop.height)
+        )
     }
 
     private fun startCameraThread() {
@@ -903,6 +1389,11 @@ class TaffCamController(
         } catch (_: Exception) {
         }
         encoder = null
+        activeEncoderName = ""
+        activeEncoderIsHardware = false
+        activeColorRange = ColorRange.UNKNOWN
+        activeColorMatrix = ColorMatrix.UNKNOWN
+        streamConfiguredEmitted = false
         val surface = encoderSurface
         val reader = imageReader
         encoderSurface = null
@@ -912,6 +1403,7 @@ class TaffCamController(
     }
 
     private fun startActiveStreamer() {
+        if (rtcMode) return
         if (isMpegStream()) {
             yuvStreamer.stop()
             encodedStreamer.start()
@@ -1166,17 +1658,18 @@ class TaffCamController(
         return result
     }
 
+    @Suppress("DEPRECATION") // android.hardware.Camera, on purpose
     private fun legacyCapabilityJson(cameraId: String): JSONObject {
         val root = JSONObject()
         val legacyId = cameraId.toIntOrNull()
             ?: return root.put("available", false).put("error", "non-numeric camera id")
-        if (legacyId !in 0 until LegacyCamera.getNumberOfCameras()) {
+        if (legacyId !in 0 until android.hardware.Camera.getNumberOfCameras()) {
             return root.put("available", false).put("error", "legacy camera id out of range")
         }
 
-        var camera: LegacyCamera? = null
+        var camera: android.hardware.Camera? = null
         return try {
-            camera = LegacyCamera.open(legacyId)
+            camera = android.hardware.Camera.open(legacyId)
             val params = camera.parameters
             Log.i(
                 TAG,
@@ -1211,7 +1704,8 @@ class TaffCamController(
         }
     }
 
-    private fun legacySizesSummary(values: List<LegacyCamera.Size>?): String {
+    @Suppress("DEPRECATION")
+    private fun legacySizesSummary(values: List<android.hardware.Camera.Size>?): String {
         return values.orEmpty()
             .take(12)
             .joinToString(prefix = "[", postfix = "]") { size -> "${size.width}x${size.height}" }
@@ -1231,7 +1725,8 @@ class TaffCamController(
         return result
     }
 
-    private fun legacySizesJson(values: List<LegacyCamera.Size>?): JSONArray {
+    @Suppress("DEPRECATION")
+    private fun legacySizesJson(values: List<android.hardware.Camera.Size>?): JSONArray {
         val result = JSONArray()
         values.orEmpty().forEach { size ->
             result.put(JSONObject().put("width", size.width).put("height", size.height))
