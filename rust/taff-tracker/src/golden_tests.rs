@@ -1,5 +1,5 @@
-//! Phone wire formats checked against bytes packed by the Python host
-//! (rust/tools/gen_golden.py -> taff-core/tests/golden.json).
+//! Phone wire formats checked against bytes packed by the earlier Python host
+//! and frozen in taff-core/tests/golden.json.
 
 use crate::capture::{parse_yuv_header, YUV_HEADER_SIZE};
 use crate::imu::{parse_imu, IMU_PACKET_SIZE};
