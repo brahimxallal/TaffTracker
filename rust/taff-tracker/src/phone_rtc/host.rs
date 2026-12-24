@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
+use super::announce::Announcer;
 use super::caps::{SelectPolicy, SettingsCache};
 use super::private_file::write_private_file;
 use super::probe::ModeProbe;
@@ -55,11 +56,15 @@ pub struct HostOptions {
     pub select: SelectPolicy,
     /// Filled by the tracking loop, so that the probe can compare the modes.
     pub counts: Arc<InferenceCounts>,
+    /// Announce the signalling port over DNS-SD, so that the app finds the PC again.
+    pub announce: bool,
 }
 
 /// Live `phone-rtc` source: the WSS signalling server, the pairing state and one session after another.
 /// A phone whose session is lost opens a new one by itself.
 pub struct PairedSource {
+    /// The first field, so that the service is withdrawn before the server closes.
+    announcer: Option<Announcer>,
     server: SignallingServer,
     pairing: Arc<Mutex<PairingState>>,
     opts: HostOptions,
@@ -181,7 +186,14 @@ impl PairedSource {
             );
         }
 
+        // Only a convenience: without it the phone keeps the address it knows.
+        let announcer = opts
+            .announce
+            .then(|| Announcer::start(bind_addr, port))
+            .and_then(|started| started.map_err(|why| eprintln!("phone-rtc: {why}")).ok());
+
         Ok(Self {
+            announcer,
             server,
             pairing,
             opts: opts.clone(),
@@ -775,7 +787,15 @@ mod tests {
             mode: None,
             select: SelectPolicy::default(),
             counts: Arc::default(),
+            announce: false,
         }
+    }
+
+    #[test]
+    fn with_announcing_off_no_announcer_is_created() {
+        let source =
+            PairedSource::open_with_stop(&host_options(None), Arc::new(AtomicBool::new(true))).unwrap();
+        assert!(source.announcer.is_none());
     }
 
     #[test]
