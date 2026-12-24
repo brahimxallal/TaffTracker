@@ -3599,6 +3599,8 @@ pub(super) mod tests {
                     std::thread::sleep(Duration::from_millis(hold_ms));
                 }
                 // Only pictures: what is sent again has another payload type.
+                // Newer Rust renames fetch_update to try_update, which Rust 1.82 does not have.
+                #[allow(deprecated)]
                 let lost = |buf: &gst::BufferRef| {
                     buf.map_readable().is_ok_and(|packet| packet[1] & 0x7f == 96)
                         && seen.lose.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
