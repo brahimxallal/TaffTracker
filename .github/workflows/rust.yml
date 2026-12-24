@@ -60,7 +60,9 @@ jobs:
 
   gstreamer:
     name: phone receiver (GStreamer)
-    runs-on: ubuntu-24.04
+    # GStreamer before 1.28 leaves profile-level-id out of the answer when the offer has
+    # level-asymmetry-allowed=1, and the host refuses such an answer. 24.04 has 1.24.
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     defaults:
       run:

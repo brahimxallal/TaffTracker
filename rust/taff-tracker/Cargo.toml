@@ -14,7 +14,7 @@ onnx = ["dep:ort", "dep:libloading"]
 webcam = ["dep:nokhwa"]
 # TaffCam H.264 over local WebRTC: negotiation, geometry and session logic. Camera-only.
 phone-rtc = ["dep:serde_json"]
-# The phone-rtc media receiver on GStreamer webrtcbin (needs GStreamer 1.22+ with dev files).
+# The phone-rtc media receiver on GStreamer webrtcbin (needs GStreamer 1.28+ with dev files).
 phone-rtc-gst = [
     "phone-rtc",
     "dep:gstreamer",
