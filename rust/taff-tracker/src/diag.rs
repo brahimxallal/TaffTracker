@@ -294,8 +294,7 @@ fn write_snap(dir: &Path, job: &SnapJob) -> Result<()> {
             "det={idx} score={:.4} bbox={:.2},{:.2},{:.2},{:.2} kps=",
             d.score, d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3]
         )?;
-        for k in 0..d.num_keypoints {
-            let [kx, ky, kv] = d.keypoints[k];
+        for (k, &[kx, ky, kv]) in d.keypoints.iter().take(d.num_keypoints).enumerate() {
             if k > 0 {
                 write!(m, ";")?;
             }
