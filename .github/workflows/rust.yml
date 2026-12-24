@@ -42,11 +42,12 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      - name: Clippy (all features, warnings are errors)
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # phone-rtc-gst is left out: it needs GStreamer development files on the runner.
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked --all-targets --features taff-tracker/onnx,taff-tracker/webcam,taff-tracker/phone-rtc-ws -- -D warnings
 
-      - name: Tests (unit + golden vs Python)
-        run: cargo test --locked --all-features
+      - name: Tests (unit + golden vectors)
+        run: cargo test --locked --features taff-tracker/onnx,taff-tracker/webcam,taff-tracker/phone-rtc-ws
 
       - name: Benchmarks compile
         run: cargo bench --locked -p taff-core --no-run
