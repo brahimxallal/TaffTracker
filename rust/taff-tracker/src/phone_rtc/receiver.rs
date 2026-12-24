@@ -3862,6 +3862,7 @@ pub(super) mod tests {
                     mode: None,
                     select: any_mode_will_do(),
                     counts: counts.clone(),
+                    announce: false,
                 };
                 let known = Arc::new(Mutex::new(load_modes(&opts)));
                 let mut modes = open_modes(&opts, "phone-key", &known);

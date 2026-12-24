@@ -207,6 +207,9 @@ struct RunArgs {
     /// It may be a high-speed mode the phone advertises.
     #[arg(long, value_parser = parse_phone_mode, conflicts_with = "phone_rtc_selftest")]
     phone_rtc_mode: Option<(u32, u32, u32)>,
+    /// phone-rtc: do not announce the paired host on the LAN (DNS-SD _taffrtc._tcp).
+    #[arg(long)]
+    phone_rtc_no_announce: bool,
 }
 
 /// `WIDTHxHEIGHT@FPS`.
@@ -297,6 +300,12 @@ fn check_phone_mode(a: &RunArgs) -> Result<()> {
         bail!("--phone-rtc-mode needs --source phone-rtc");
     }
     Ok(())
+}
+
+/// Only a paired phone host announces itself, unless told not to.
+#[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+fn phone_rtc_announces(a: &RunArgs) -> bool {
+    a.source == SourceKind::PhoneRtc && !a.phone_rtc_selftest && !a.phone_rtc_no_announce
 }
 
 /// Requested capture size: the command-line override, else config.yaml.
@@ -440,6 +449,7 @@ fn open_source(a: &RunArgs, cfg: &FileConfig, counts: Arc<InferenceCounts>) -> R
                 .map(|(width, height, fps)| (phone_rtc::types::Size { width, height }, fps)),
             select: cfg.phone_rtc.select.clone(),
             counts,
+            announce: phone_rtc_announces(a),
         })
     } else {
         None
@@ -454,6 +464,7 @@ fn open_source(a: &RunArgs, cfg: &FileConfig, counts: Arc<InferenceCounts>) -> R
         &a.phone_rtc_qr_out,
         a.phone_rtc_web,
         &a.phone_rtc_web_url_out,
+        a.phone_rtc_no_announce,
         counts,
     );
     Ok(CaptureThread::spawn_with_stop(move |stop| -> Result<Box<dyn Source>> {
@@ -1104,6 +1115,21 @@ mod tests {
                 .phone_rtc_reset_identity
         );
         assert!(Cli::try_parse_from(["tracker", "run", "--phone-rtc-reset-identity"]).is_err());
+    }
+
+    #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+    #[test]
+    fn only_a_paired_phone_host_announces_itself() {
+        assert!(phone_rtc_announces(&run_args(&["--source", "phone-rtc"])));
+        for off in [
+            &["--source", "phone-rtc", "--phone-rtc-no-announce"][..],
+            &["--source", "phone-rtc", "--phone-rtc-selftest"],
+            &["--source", "synthetic"],
+            &["--source", "webcam"],
+            &["--source", "phone-yuv"],
+        ] {
+            assert!(!phone_rtc_announces(&run_args(off)), "{off:?}");
+        }
     }
 
     #[test]

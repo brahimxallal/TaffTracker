@@ -229,6 +229,7 @@ impl Host {
                 ..SelectPolicy::default()
             },
             counts: counts.clone(),
+            announce: false,
         };
         let (operator, lines) = mpsc::channel();
         let clock = Arc::new(AtomicI64::new(0));
