@@ -101,7 +101,7 @@ Every item needs the owner's OK first. Each names the check that proves it.
 8. **Finding the PC again after its address changed**: TaffCam looks for `_taffrtc._tcp`, but the PC does not announce itself yet.
 9. **Signed release APK** with the owner's key. The minified build works offline; run it once on a phone, because the native library calls Kotlin by name.
 10. **Rust 1.82**: compile once with that toolchain.
-11. **CI**: `.github/workflows/rust.yml` uses `--all-features`, which now needs GStreamer. List the features, or install GStreamer on the runner.
+11. **CI on Ubuntu**: the `gstreamer` job in `.github/workflows/rust.yml` tests the receiver on Windows only. The host refuses GStreamer before 1.28.5, and no Ubuntu runner has that yet.
 12. **Windows package** with the GStreamer runtime, only the plugins in use and their notices, and a check at start-up. Check: it runs on a clean PC.
 13. **Comparison with DroidCam** (only when the user asks): follow "Release comparison" in the design exactly. Promote `phone-rtc` only if the repeated p95 improvement exceeds the measurement uncertainty, p99 and stalls do not get worse, and tracking quality holds. If the results overlap, keep DroidCam.
 14. **Open points in the PC program**, none of them needed for the first live session:

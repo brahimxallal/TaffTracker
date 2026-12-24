@@ -42,7 +42,7 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      # phone-rtc-gst is left out: it needs GStreamer development files on the runner.
+      # phone-rtc-gst is covered by the gstreamer job below.
       - name: Clippy (warnings are errors)
         run: cargo clippy --locked --all-targets --features taff-tracker/onnx,taff-tracker/webcam,taff-tracker/phone-rtc-ws -- -D warnings
 
@@ -57,3 +57,56 @@ jobs:
 
       - name: Latency smoke test (synthetic source, mock detector)
         run: cargo run --locked --release -p taff-tracker -- latency-test --config ../config.yaml --frames 240 --warmup 30
+
+  gstreamer:
+    name: phone receiver (GStreamer)
+    # The host needs GStreamer 1.28.5: older versions do not check the sender's certificate, and
+    # before 1.28 their answer has no H.264 profile. Ubuntu runners have at most 1.28.2.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GST_VERSION: 1.28.9
+      GST_SHA256: ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install GStreamer (official package, checked against its SHA-256)
+        working-directory: ${{ runner.temp }}
+        run: |
+          $file = "gstreamer-1.0-msvc-x86_64-$env:GST_VERSION.exe"
+          curl.exe -fsSLO --retry 3 "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST_VERSION/msvc/$file"
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:GST_SHA256) { throw "wrong checksum" }
+          $dir = "C:\gstreamer"
+          $options = "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/TYPE=devel", "/DIR=$dir"
+          $setup = Start-Process ".\$file" -ArgumentList $options -Wait -PassThru
+          if ($setup.ExitCode) { throw "the installer returned $($setup.ExitCode)" }
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$dir" >> $env:GITHUB_ENV
+          "PKG_CONFIG=$dir\bin\pkg-config.exe" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$dir\lib\pkgconfig" >> $env:GITHUB_ENV
+          "$dir\bin" >> $env:GITHUB_PATH
+
+      - name: Check the elements the receiver and its tests use
+        shell: bash
+        run: |
+          gst-inspect-1.0 --version
+          for element in webrtcbin rtph264depay rtph264pay rtpjitterbuffer h264parse avdec_h264 \
+              x264enc videotestsrc netsim nicesrc dtlsdec srtpdec; do
+            gst-inspect-1.0 --exists "$element" || { echo "missing element: $element"; exit 1; }
+          done
+
+      - name: Install Rust (runner rustup, no third-party action)
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked -p taff-tracker --all-targets --features phone-rtc-gst,phone-rtc-ws -- -D warnings
+
+      # Real media over loopback: parallel tests would compete for the CPU and time out.
+      - name: Tests
+        run: cargo test --locked -p taff-tracker --features phone-rtc-gst,phone-rtc-ws -- --test-threads=1

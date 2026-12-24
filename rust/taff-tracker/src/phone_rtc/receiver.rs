@@ -401,10 +401,25 @@ fn make(factory: &str) -> Result<gst::Element> {
 
 static DECODER: OnceLock<&str> = OnceLock::new();
 
+/// Older versions of webrtcbin do not compare the sender's certificate with the one in the offer, so
+/// whoever answers at the phone's address could send the pictures.
+fn check_gstreamer(version: (u32, u32, u32)) -> Result<()> {
+    if version < (1, 28, 5) {
+        let (major, minor, micro) = version;
+        bail!(
+            "GStreamer {major}.{minor}.{micro} does not check that the pictures come from the paired phone; \
+             install 1.28.5 or newer"
+        );
+    }
+    Ok(())
+}
+
 /// The H.264 decoder that every session of this program uses. The first call opens NVDEC to see whether
 /// it works. That can take seconds, so a source does it before a phone can connect.
 pub(super) fn decoder() -> Result<&'static str> {
     gst::init().context("GStreamer init")?;
+    let (major, minor, micro, _) = gst::version();
+    check_gstreamer((major, minor, micro))?;
     Ok(DECODER.get_or_init(|| {
         let (decoder, why) = pick_decoder();
         eprintln!("phone-rtc: decoder {decoder} ({why})");
@@ -2712,6 +2727,17 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_gstreamer_that_does_not_check_the_senders_certificate_is_refused() {
+        for old in [(1, 24, 2), (1, 26, 11), (1, 28, 2), (1, 28, 4)] {
+            let refused = check_gstreamer(old).unwrap_err().to_string();
+            assert!(refused.contains("1.28.5"), "{refused}");
+        }
+        for new in [(1, 28, 5), (1, 28, 9), (1, 30, 0), (2, 0, 0)] {
+            check_gstreamer(new).unwrap();
+        }
+    }
+
+    #[test]
     fn receiver_timing_glue_maps_valid_frames_and_rejects_untrusted_cases() {
         const MS: i64 = 1_000_000;
         const S: i64 = 1_000_000_000;
@@ -3599,6 +3625,8 @@ pub(super) mod tests {
                     std::thread::sleep(Duration::from_millis(hold_ms));
                 }
                 // Only pictures: what is sent again has another payload type.
+                // Newer Rust renames fetch_update to try_update, which Rust 1.82 does not have.
+                #[allow(deprecated)]
                 let lost = |buf: &gst::BufferRef| {
                     buf.map_readable().is_ok_and(|packet| packet[1] & 0x7f == 96)
                         && seen.lose.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()

@@ -196,4 +196,4 @@ Then, each on its own request:
 - The PC does not announce itself on the network, although TaffCam looks for it. After a change of the PC's address the phone needs a new QR payload.
 - TaffCam takes the payload as text or by intent. A camera scanner needs a library.
 - There is no lens calibration tool; the camera model comes from the lens data the phone reports.
-- `.github/workflows/rust.yml` uses `--all-features`, which now needs GStreamer on the runner. CI was left unchanged.
+- CI runs the GStreamer tests on Windows with GStreamer 1.28.9. Nothing tests them on Ubuntu, whose GStreamer is older than the 1.28.5 that the host needs.
