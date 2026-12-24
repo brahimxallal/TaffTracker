@@ -60,10 +60,13 @@ jobs:
 
   gstreamer:
     name: phone receiver (GStreamer)
-    # GStreamer before 1.28 leaves profile-level-id out of the answer when the offer has
-    # level-asymmetry-allowed=1, and the host refuses such an answer. 24.04 has 1.24.
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # The host needs GStreamer 1.28.5: older versions do not check the sender's certificate, and
+    # before 1.28 their answer has no H.264 profile. Ubuntu runners have at most 1.28.2.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GST_VERSION: 1.28.9
+      GST_SHA256: ce4008705e8c6fe92803535b82fb3d6551e183f438e6ef26682ac4d0aca61076
     defaults:
       run:
         working-directory: rust
@@ -72,15 +75,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install GStreamer
+      - name: Install GStreamer (official package, checked against its SHA-256)
+        working-directory: ${{ runner.temp }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
-            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice
+          $file = "gstreamer-1.0-msvc-x86_64-$env:GST_VERSION.exe"
+          curl.exe -fsSLO --retry 3 "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST_VERSION/msvc/$file"
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:GST_SHA256) { throw "wrong checksum" }
+          $dir = "C:\gstreamer"
+          $options = "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/TYPE=devel", "/DIR=$dir"
+          $setup = Start-Process ".\$file" -ArgumentList $options -Wait -PassThru
+          if ($setup.ExitCode) { throw "the installer returned $($setup.ExitCode)" }
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$dir" >> $env:GITHUB_ENV
+          "PKG_CONFIG=$dir\bin\pkg-config.exe" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$dir\lib\pkgconfig" >> $env:GITHUB_ENV
+          "$dir\bin" >> $env:GITHUB_PATH
 
       - name: Check the elements the receiver and its tests use
+        shell: bash
         run: |
           gst-inspect-1.0 --version
           for element in webrtcbin rtph264depay rtph264pay rtpjitterbuffer h264parse avdec_h264 \
