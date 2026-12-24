@@ -42,7 +42,7 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      # phone-rtc-gst is left out: it needs GStreamer development files on the runner.
+      # phone-rtc-gst is covered by the gstreamer job below.
       - name: Clippy (warnings are errors)
         run: cargo clippy --locked --all-targets --features taff-tracker/onnx,taff-tracker/webcam,taff-tracker/phone-rtc-ws -- -D warnings
 
@@ -57,3 +57,43 @@ jobs:
 
       - name: Latency smoke test (synthetic source, mock detector)
         run: cargo run --locked --release -p taff-tracker -- latency-test --config ../config.yaml --frames 240 --warmup 30
+
+  gstreamer:
+    name: phone receiver (GStreamer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install GStreamer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice
+
+      - name: Check the elements the receiver and its tests use
+        run: |
+          gst-inspect-1.0 --version
+          for element in webrtcbin rtph264depay rtph264pay rtpjitterbuffer h264parse avdec_h264 \
+              x264enc videotestsrc netsim nicesrc dtlsdec srtpdec; do
+            gst-inspect-1.0 --exists "$element" || { echo "missing element: $element"; exit 1; }
+          done
+
+      - name: Install Rust (runner rustup, no third-party action)
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked -p taff-tracker --all-targets --features phone-rtc-gst,phone-rtc-ws -- -D warnings
+
+      # Real media over loopback: parallel tests would compete for the CPU and time out.
+      - name: Tests
+        run: cargo test --locked -p taff-tracker --features phone-rtc-gst,phone-rtc-ws -- --test-threads=1
