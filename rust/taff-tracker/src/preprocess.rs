@@ -4,6 +4,9 @@
 //! bilinear luma and nearest chroma. The column/row tables are rebuilt only
 //! when the source size changes, so a frame costs one read of the source and
 //! one write of the 3xSxS tensor, with no allocation.
+//!
+//! `letterbox.cu` does the same on the card from these tables; `run` is its
+//! fallback and the reference it must match bit for bit.
 
 use taff_core::yolo::Letterbox;
 
@@ -11,13 +14,26 @@ use crate::capture::{Frame, PixelFormat, YuvMatrix, YuvRange};
 
 const PAD: f32 = 114.0 / 255.0;
 
+/// Where one output column or row reads from. The card gets it as it is.
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct Tap {
+pub struct Tap {
     i0: u32,
     i1: u32,
-    w1: u16, // weight of i1 in 1/256
+    w1: u32, // weight of i1 in 1/256
     /// Nearest chroma sample (4:2:0 half resolution).
     chroma: u32,
+}
+
+/// What the card needs to convert one frame.
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+pub struct CardJob<'a> {
+    pub size: u32,
+    pub x0: u32,
+    pub y0: u32,
+    pub cols: &'a [Tap],
+    pub rows: &'a [Tap],
+    pub yuv: &'a YuvTable,
 }
 
 pub struct Preprocessor {
@@ -58,7 +74,7 @@ impl Preprocessor {
                 let s = ((d as f32 + 0.5) / scale - 0.5).clamp(0.0, (n_src - 1) as f32);
                 let i0 = s.floor() as u32;
                 let i1 = (i0 + 1).min(n_src - 1);
-                let w1 = ((s - i0 as f32) * 256.0).round() as u16;
+                let w1 = ((s - i0 as f32) * 256.0).round() as u32;
                 let chroma = (if w1 >= 128 { i1 } else { i0 }) / 2;
                 Tap { i0, i1, w1, chroma }
             })
@@ -81,11 +97,30 @@ impl Preprocessor {
         self.src = (w, h);
     }
 
-    /// Fill `self.input` from `f`. Returns the letterbox for decoding.
-    pub fn run(&mut self, f: &Frame) -> Letterbox {
+    /// The letterbox of `f`, without converting it. Rebuilds the tables when the size changes.
+    pub fn letterbox(&mut self, f: &Frame) -> Letterbox {
         if self.src != (f.width, f.height) {
             self.configure(f.width, f.height);
         }
+        self.lb
+    }
+
+    /// `None`: the card cannot convert `f`, or the tables are not those of its size (see `letterbox`).
+    #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+    pub fn card_job(&self, f: &Frame) -> Option<CardJob<'_>> {
+        (self.src == (f.width, f.height) && fits_card(f)).then(|| CardJob {
+            size: self.size,
+            x0: self.x0,
+            y0: self.y0,
+            cols: &self.cols,
+            rows: &self.rows,
+            yuv: &TABLES.yuv[table_index(f.matrix, f.range)],
+        })
+    }
+
+    /// Fill `self.input` from `f`. Returns the letterbox for decoding.
+    pub fn run(&mut self, f: &Frame) -> Letterbox {
+        self.letterbox(f);
         let s = self.size as usize;
         let plane = s * s;
         let w = f.width as usize;
@@ -145,7 +180,7 @@ impl Preprocessor {
             let r_out = &mut r_plane[base..base + n];
             let g_out = &mut g_plane[base..base + n];
             let b_out = &mut b_plane[base..base + n];
-            let wy1 = row.w1 as u32;
+            let wy1 = row.w1;
             let wy0 = 256 - wy1;
             match f.format {
                 PixelFormat::Rgb8 => {
@@ -153,7 +188,7 @@ impl Preprocessor {
                     let r1 = &f.data[row.i1 as usize * w * 3..][..w * 3];
                     for (cx, col) in self.cols.iter().enumerate() {
                         let (a, b) = (col.i0 as usize * 3, col.i1 as usize * 3);
-                        let wx1 = col.w1 as u32;
+                        let wx1 = col.w1;
                         let wx0 = 256 - wx1;
                         let px = |c: usize| -> usize {
                             let top = r0[a + c] as u32 * wx0 + r0[b + c] as u32 * wx1;
@@ -179,7 +214,7 @@ impl Preprocessor {
                         _ => (&chroma[crow * w..][..w], &chroma[crow * w..][..w], 2, 1, 0),
                     };
                     for (cx, col) in self.cols.iter().enumerate() {
-                        let wx1 = col.w1 as u32;
+                        let wx1 = col.w1;
                         let wx0 = 256 - wx1;
                         let (a, b) = (col.i0 as usize, col.i1 as usize);
                         let top = y0[a] as u32 * wx0 + y0[b] as u32 * wx1;
@@ -200,13 +235,27 @@ impl Preprocessor {
     }
 }
 
+/// Whether the card can convert `f`: the data is exactly one frame, so the kernel cannot read past it, and a 4:2:0
+/// frame has whole chroma planes.
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+fn fits_card(f: &Frame) -> bool {
+    let (w, h) = (f.width as usize, f.height as usize);
+    let bytes = w.checked_mul(h).and_then(|pixels| match f.format {
+        PixelFormat::Rgb8 => pixels.checked_mul(3),
+        _ => (w % 2 == 0 && h % 2 == 0).then_some(pixels + pixels / 2),
+    });
+    w > 0 && h > 0 && bytes == Some(f.data.len())
+}
+
 #[inline(always)]
 fn clamp8(v: i32) -> usize {
     ((v + 512) >> 10).clamp(0, 255) as usize
 }
 
 /// YUV -> RGB lookup tables in 10-bit fixed point for all 4 (matrix, range) pairs.
-struct YuvTable {
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct YuvTable {
     y: [i32; 256],
     rv: [i32; 256],
     gu: [i32; 256],
@@ -357,6 +406,49 @@ mod tests {
         let lb = p.run(&rgb(480, 360, [0, 0, 0]));
         let (x, y) = lb.unmap(320.0, 320.0);
         assert!((x - 240.0).abs() < 0.5 && (y - 180.0).abs() < 0.5, "{x} {y}");
+    }
+
+    #[test]
+    fn letterbox_alone_gives_what_run_gives() {
+        let mut geometry = Preprocessor::new(640);
+        let mut full = Preprocessor::new(640);
+        // Small, big, small again, portrait: the tables follow the size of each frame.
+        for (w, h) in [(480, 360), (1920, 1080), (480, 360), (720, 1280)] {
+            let f = rgb(w, h, [200, 100, 50]);
+            let (alone, run) = (geometry.letterbox(&f), full.run(&f));
+            assert_eq!((alone.scale, alone.pad_x, alone.pad_y), (run.scale, run.pad_x, run.pad_y), "{w}x{h}");
+            assert_eq!((geometry.cols.len(), geometry.rows.len()), (full.cols.len(), full.rows.len()));
+        }
+        // The recorder converts on the CPU after the geometry: the same tensor, padding included.
+        let f = rgb(720, 1280, [200, 100, 50]);
+        geometry.run(&f);
+        assert!(geometry.input == full.input);
+    }
+
+    #[test]
+    fn only_a_whole_frame_of_a_usable_size_goes_to_the_card() {
+        let frame = |w: u32, h: u32, format, len: u32| {
+            let mut f = Frame::empty();
+            (f.width, f.height, f.format) = (w, h, format);
+            f.data = vec![0; len as usize];
+            f
+        };
+        assert!(fits_card(&frame(1280, 720, PixelFormat::Rgb8, 1280 * 720 * 3)));
+        assert!(fits_card(&frame(641, 481, PixelFormat::Rgb8, 641 * 481 * 3)));
+        assert!(!fits_card(&frame(0, 0, PixelFormat::Rgb8, 0)));
+        for format in [PixelFormat::I420, PixelFormat::Nv12, PixelFormat::Nv21] {
+            assert!(fits_card(&frame(1280, 720, format, 1280 * 720 * 3 / 2)), "{format:?}");
+            for (w, h) in [(641, 480), (640, 481), (641, 481)] {
+                for len in [w * h * 3 / 2, w * h + w / 2 * (h / 2) * 2] {
+                    assert!(!fits_card(&frame(w, h, format, len)), "{format:?} {w}x{h}");
+                }
+            }
+        }
+        for (format, whole) in [(PixelFormat::Rgb8, 64 * 48 * 3), (PixelFormat::Nv12, 64 * 48 * 3 / 2)] {
+            for len in [0, whole - 1, whole + 1] {
+                assert!(!fits_card(&frame(64, 48, format, len)), "{format:?} {len} bytes");
+            }
+        }
     }
 
     fn i420_solid(w: u32, h: u32, y: u8, u: u8, v: u8, matrix: YuvMatrix, range: YuvRange) -> Frame {
