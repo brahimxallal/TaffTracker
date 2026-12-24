@@ -822,6 +822,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             cap.slot.recycle(frame);
             continue;
         }
+        preprocess::check_frame(&frame)?;
         let lb = pre.letterbox(&frame);
         let on_card = det.convert(&pre, &frame);
         if !on_card {

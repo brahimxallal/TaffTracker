@@ -8,6 +8,7 @@
 //! `letterbox.cu` does the same on the card from these tables; `run` is its
 //! fallback and the reference it must match bit for bit.
 
+use anyhow::{ensure, Result};
 use taff_core::yolo::Letterbox;
 
 use crate::capture::{Frame, PixelFormat, YuvMatrix, YuvRange};
@@ -119,8 +120,13 @@ impl Preprocessor {
     }
 
     /// Fill `self.input` from `f`. Returns the letterbox for decoding.
+    /// A frame that `check_frame` refuses leaves only padding.
     pub fn run(&mut self, f: &Frame) -> Letterbox {
         self.letterbox(f);
+        if check_frame(f).is_err() {
+            self.input.fill(PAD);
+            return self.lb;
+        }
         let s = self.size as usize;
         let plane = s * s;
         let w = f.width as usize;
@@ -233,6 +239,20 @@ impl Preprocessor {
         }
         self.lb
     }
+}
+
+/// Refuses a frame that `Preprocessor::run` cannot convert: a size its format cannot carry, or too few bytes.
+pub fn check_frame(f: &Frame) -> Result<()> {
+    let need = f.format.frame_len(f.width, f.height)?;
+    ensure!(
+        f.data.len() >= need,
+        "frame {}x{} {:?} needs {need} bytes but has {}",
+        f.width,
+        f.height,
+        f.format,
+        f.data.len()
+    );
+    Ok(())
 }
 
 /// Whether the card can convert `f`: the data is exactly one frame, so the kernel cannot read past it, and a 4:2:0
@@ -423,6 +443,49 @@ mod tests {
         let f = rgb(720, 1280, [200, 100, 50]);
         geometry.run(&f);
         assert!(geometry.input == full.input);
+    }
+
+    fn frame(w: u32, h: u32, format: PixelFormat, len: u32) -> Frame {
+        let mut f = Frame::empty();
+        (f.width, f.height, f.format) = (w, h, format);
+        f.data = vec![200; len as usize];
+        f
+    }
+
+    #[test]
+    fn a_frame_run_cannot_convert_leaves_only_padding() {
+        let yuv = [PixelFormat::I420, PixelFormat::Nv12, PixelFormat::Nv21];
+        let mut bad = Vec::new();
+        for format in yuv {
+            // Odd sides, with as many bytes as the sources build.
+            bad.extend([(63, 48), (64, 47), (63, 47)].map(|(w, h)| frame(w, h, format, w * h * 3 / 2)));
+            bad.extend([0, 64 * 48, 64 * 48 * 3 / 2 - 1].map(|len| frame(64, 48, format, len)));
+        }
+        bad.extend([0, 64 * 48 * 3 - 1].map(|len| frame(64, 48, PixelFormat::Rgb8, len)));
+        for f in bad {
+            let (w, h) = (f.width, f.height);
+            // At the longer side the frame takes the same-size fast path, at 32 it is scaled.
+            for size in [w.max(h), 32] {
+                let mut p = Preprocessor::new(size);
+                // A good picture of this size first: none of it may be left.
+                p.run(&frame(w, h, PixelFormat::Rgb8, w * h * 3));
+                p.run(&f);
+                let case = format!("{:?} {w}x{h}, {} bytes, into {size}", f.format, f.data.len());
+                assert!(p.input.iter().all(|&v| v == PAD), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_frame_says_what_is_wrong() {
+        let refusal = |f: Frame| check_frame(&f).unwrap_err().to_string();
+        let odd = refusal(frame(641, 480, PixelFormat::Nv12, 641 * 480 * 2));
+        assert!(odd.contains("641x480") && odd.contains("even width and height"), "{odd}");
+        let short = refusal(frame(64, 48, PixelFormat::I420, 100));
+        assert!(short.contains("64x48") && short.contains("4608") && short.contains("100"), "{short}");
+        // RGB has no chroma planes, so odd sides are fine. Spare bytes are fine too.
+        check_frame(&frame(641, 481, PixelFormat::Rgb8, 641 * 481 * 3)).unwrap();
+        check_frame(&frame(64, 48, PixelFormat::I420, 4608 + 5)).unwrap();
     }
 
     #[test]
