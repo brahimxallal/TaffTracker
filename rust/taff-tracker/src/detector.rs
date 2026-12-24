@@ -6,6 +6,7 @@ use taff_core::types::Detections;
 use taff_core::yolo::Letterbox;
 
 use crate::capture::Frame;
+use crate::preprocess::Preprocessor;
 
 /// Time split of one detector call, in ns.
 #[derive(Clone, Copy, Debug, Default)]
@@ -16,10 +17,16 @@ pub struct DetectTimes {
 
 pub trait Detector {
     fn name(&self) -> String;
-    /// Run on the preprocessed NCHW `input`; write source-pixel detections.
+    /// Convert `frame` straight into the model's input on the card, after `pre.letterbox(frame)`.
+    /// `false`: the CPU has to convert it (`pre.run`).
+    fn convert(&mut self, _pre: &Preprocessor, _frame: &Frame) -> bool {
+        false
+    }
+    /// Run on the preprocessed NCHW `input` (`None`: `convert` has put it on the card); write source-pixel
+    /// detections.
     fn detect(
         &mut self,
-        input: &[f32],
+        input: Option<&[f32]>,
         frame: &Frame,
         lb: &Letterbox,
         dets: &mut Detections,
@@ -56,7 +63,7 @@ impl Detector for MockDetector {
 
     fn detect(
         &mut self,
-        _input: &[f32],
+        _input: Option<&[f32]>,
         frame: &Frame,
         _lb: &Letterbox,
         dets: &mut Detections,
@@ -86,7 +93,7 @@ pub use onnx::OnnxDetector;
 #[cfg(feature = "onnx")]
 mod onnx {
     use super::*;
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
 
     use anyhow::{bail, ensure, Context};
     use libloading::Library;
@@ -96,6 +103,9 @@ mod onnx {
     use ort::session::{IoBinding, Session};
     use ort::value::{Tensor, TensorRef};
     use taff_core::yolo::{Decoder, Layout};
+
+    use crate::capture::{PixelFormat, YuvMatrix, YuvRange};
+    use crate::preprocess::{Tap, YuvTable};
 
     pub struct OnnxDetector {
         /// None: an ordinary call per frame. It stands before the session because its memory on the card must be
@@ -226,6 +236,8 @@ mod onnx {
         output: Tensor<f32>,
         host_output: Vec<f32>,
         cuda: Cuda,
+        /// Writes `input` from the raw frame. None: the CPU converts the frames.
+        converter: Option<CardConverter>,
     }
 
     impl CudaGraph {
@@ -240,39 +252,53 @@ mod onnx {
             binding.bind_input(session.inputs()[0].name(), &input)?;
             binding.bind_output(session.outputs()[0].name(), &mut output)?;
             let host_output = vec![0.0; output_shape.iter().product::<i64>() as usize];
-            let mut graph = Self { binding, input, output, host_output, cuda: Cuda::load()? };
+            let mut graph =
+                Self { binding, input, output, host_output, cuda: Cuda::load()?, converter: None };
 
             // The first call of a session is an ordinary one, the second records the graph, later ones replay it.
             let checkerboard = |square: usize| -> Vec<f32> {
                 (0..3 * size * size).map(|i| ((i / size / square + i % size / square) % 2) as f32).collect()
             };
             let pictures = [checkerboard(16), checkerboard(50)];
-            let expected =
-                [graph.run(session, &pictures[0])?.to_vec(), graph.run(session, &pictures[1])?.to_vec()];
+            let expected = [
+                graph.run(session, Some(&pictures[0]))?.to_vec(),
+                graph.run(session, Some(&pictures[1]))?.to_vec(),
+            ];
             ensure!(expected[0] != expected[1], "two test pictures give the same result");
             for _ in 0..3 {
                 for (picture, expected) in pictures.iter().zip(&expected) {
-                    ensure!(graph.run(session, picture)? == expected, "it does not repeat its first results");
+                    ensure!(
+                        graph.run(session, Some(picture))? == expected,
+                        "it does not repeat its first results"
+                    );
                 }
             }
+            // Last, as its own check writes the input tensor too.
+            graph.converter = CardConverter::checked(size as u32, graph.input.data_ptr() as u64)
+                .inspect_err(|e| eprintln!("detector: the CPU converts the frames: {e:#}"))
+                .ok();
             Ok(graph)
         }
 
-        fn run(&mut self, session: &mut Session, input: &[f32]) -> Result<&[f32]> {
+        /// `None`: the converter has written the input on the card and waited for it.
+        fn run(&mut self, session: &mut Session, input: Option<&[f32]>) -> Result<&[f32]> {
             let cuda = &self.cuda;
-            ensure!(input.len() as i64 == self.input.shape().iter().product::<i64>(), "wrong input size");
-            // SAFETY: the tensors on the card are as long as the slices. The first copy can return before the card has
-            // the data, and the graph does not wait for it: without the wait some results mixed two pictures.
-            unsafe {
-                done((cuda.copy_in)(
-                    self.input.data_ptr() as u64,
-                    input.as_ptr().cast(),
-                    size_of_val(input),
-                ))?;
-                done((cuda.wait)())?;
+            if let Some(input) = input {
+                ensure!(input.len() as i64 == self.input.shape().iter().product::<i64>(), "wrong input size");
+                // SAFETY: the tensor on the card is as long as the slice. The copy can return before the card has
+                // the data, and the graph does not wait for it: without the wait some results mixed two pictures.
+                unsafe {
+                    done((cuda.copy_in)(
+                        self.input.data_ptr() as u64,
+                        input.as_ptr().cast(),
+                        size_of_val(input),
+                    ))?;
+                    done((cuda.wait)())?;
+                }
             }
             session.run_binding(&self.binding)?;
             let output = &mut self.host_output[..];
+            // SAFETY: the tensor on the card is as long as the slice.
             unsafe {
                 done((cuda.wait)())?;
                 done((cuda.copy_out)(
@@ -285,12 +311,211 @@ mod onnx {
         }
     }
 
+    /// `letterbox.cu`, compiled. The driver loads it without the CUDA toolkit and wants a NUL at the end.
+    const LETTERBOX_PTX: &str = concat!(include_str!("letterbox.ptx"), "\0");
+
+    /// `Job` of `letterbox.cu`.
+    #[repr(C)]
+    struct Job {
+        size: u32,
+        x0: u32,
+        y0: u32,
+        nw: u32,
+        nh: u32,
+        w: u32,
+        h: u32,
+        format: u32,
+    }
+
+    /// `Preprocessor::run` on the card: the raw frame goes up and the kernel writes the model input there.
+    struct CardConverter {
+        cuda: Cuda,
+        size: u32,
+        /// The model input on the card, 3 x `size` x `size` f32. Not owned.
+        input: u64,
+        module: *mut c_void,
+        kernel: *mut c_void,
+        // Card memory of the converter, 0: none. The frame buffer grows with the frames.
+        frame: u64,
+        frame_len: usize,
+        cols: u64,
+        rows: u64,
+        yuv: u64,
+        /// The frame size and the colours of the tables on the card.
+        taps_of: (u32, u32),
+        yuv_of: Option<(YuvMatrix, YuvRange)>,
+    }
+
+    impl CardConverter {
+        fn new(size: u32, input: u64) -> Result<Self> {
+            let mut card = Self {
+                cuda: Cuda::load()?,
+                size,
+                input,
+                module: std::ptr::null_mut(),
+                kernel: std::ptr::null_mut(),
+                frame: 0,
+                frame_len: 0,
+                cols: 0,
+                rows: 0,
+                yuv: 0,
+                taps_of: (0, 0),
+                yuv_of: None,
+            };
+            // SAFETY: the image and the name end with a NUL.
+            unsafe {
+                done((card.cuda.load_module)(&mut card.module, LETTERBOX_PTX.as_ptr().cast()))?;
+                done((card.cuda.get_function)(&mut card.kernel, card.module, c"letterbox".as_ptr()))?;
+            }
+            // A picture is at most `size` wide and high.
+            let taps = size as usize * size_of::<Tap>();
+            card.cols = card.cuda.alloc(taps)?;
+            card.rows = card.cuda.alloc(taps)?;
+            card.yuv = card.cuda.alloc(size_of::<YuvTable>())?;
+            Ok(card)
+        }
+
+        /// Fails unless a frame comes out as `Preprocessor::run` makes it: a driver that compiles the kernel to
+        /// something else must not be used.
+        fn checked(size: u32, input: u64) -> Result<Self> {
+            let mut card = Self::new(size, input)?;
+            // Resampled with uneven weights, bytes of every kind.
+            let mut frame = Frame::empty();
+            (frame.width, frame.height, frame.format) = (854, 480, PixelFormat::I420);
+            frame.data =
+                (0..854 * 480 * 3 / 2).map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+            let mut cpu = Preprocessor::new(size);
+            cpu.run(&frame);
+            ensure!(card.convert(&cpu, &frame)?, "the test frame was refused");
+            let mut result = vec![0.0f32; cpu.input.len()];
+            // SAFETY: the input on the card is as long as the CPU's.
+            unsafe {
+                done((card.cuda.copy_out)(result.as_mut_ptr().cast(), input, size_of_val(&result[..])))?;
+            }
+            ensure!(
+                result.iter().zip(&cpu.input).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "the card's result differs from the CPU's"
+            );
+            Ok(card)
+        }
+
+        /// `false`, with nothing done: not a frame for the card, or not for this model size.
+        fn convert(&mut self, pre: &Preprocessor, frame: &Frame) -> Result<bool> {
+            let Some(job) = pre.card_job(frame).filter(|job| job.size == self.size) else {
+                return Ok(false);
+            };
+            let len = frame.data.len();
+            if len > self.frame_len {
+                self.cuda.free(self.frame);
+                (self.frame, self.frame_len) = (0, 0);
+                self.frame = self.cuda.alloc(len)?;
+                self.frame_len = len;
+            }
+            self.cuda.upload(self.frame, &frame.data)?;
+            if self.taps_of != (frame.width, frame.height) {
+                self.taps_of = (0, 0);
+                self.cuda.upload(self.cols, job.cols)?;
+                self.cuda.upload(self.rows, job.rows)?;
+                self.taps_of = (frame.width, frame.height);
+            }
+            if self.yuv_of != Some((frame.matrix, frame.range)) {
+                self.yuv_of = None;
+                self.cuda.upload(self.yuv, std::slice::from_ref(job.yuv))?;
+                self.yuv_of = Some((frame.matrix, frame.range));
+            }
+
+            let mut kernel_job = Job {
+                size: self.size,
+                x0: job.x0,
+                y0: job.y0,
+                nw: job.cols.len() as u32,
+                nh: job.rows.len() as u32,
+                w: frame.width,
+                h: frame.height,
+                format: match frame.format {
+                    PixelFormat::Rgb8 => 0,
+                    PixelFormat::I420 => 1,
+                    PixelFormat::Nv12 => 2,
+                    PixelFormat::Nv21 => 3,
+                },
+            };
+            let mut memory = [self.frame, self.input, self.cols, self.rows, self.yuv];
+            // The kernel's parameters, in its order: the address of each.
+            let mut params = [std::ptr::from_mut(&mut kernel_job).cast::<c_void>(); 6];
+            for (param, address) in params.iter_mut().zip(&mut memory) {
+                *param = std::ptr::from_mut(address).cast();
+            }
+            // SAFETY: `params` are those of `letterbox`. It reads the frame only where the taps point, and `card_job`
+            // vouches that the data is one whole frame of the size the taps were made for. It writes 3 x size x size
+            // values, the length of the input.
+            unsafe {
+                done((self.cuda.launch)(
+                    self.kernel,
+                    self.size.div_ceil(32), // blocks of 32 x 8
+                    self.size.div_ceil(8),
+                    1,
+                    32,
+                    8,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ))?;
+                done((self.cuda.wait)())?;
+            }
+            Ok(true)
+        }
+    }
+
+    /// `false`: the CPU has to convert the frame. After an error it converts all later ones too: a card that is
+    /// full must not end the tracking.
+    fn convert_if_possible(converter: &mut Option<CardConverter>, pre: &Preprocessor, frame: &Frame) -> bool {
+        let Some(card) = converter else { return false };
+        card.convert(pre, frame).unwrap_or_else(|e| {
+            eprintln!("detector: the CPU converts the frames from now on: {e:#}");
+            *converter = None;
+            false
+        })
+    }
+
+    impl Drop for CardConverter {
+        fn drop(&mut self) {
+            for memory in [self.frame, self.cols, self.rows, self.yuv] {
+                self.cuda.free(memory);
+            }
+            if !self.module.is_null() {
+                // SAFETY: loaded by `new`, and no launch is left running.
+                unsafe { (self.cuda.unload_module)(self.module) };
+            }
+        }
+    }
+
     /// Copies between the PC and the card, straight from the graphics driver: `ort` has no function for a tensor
-    /// that already exists except `copy_into`, and that one never returned here.
+    /// that already exists except `copy_into`, and that one never returned here. The rest runs `letterbox.cu`.
     struct Cuda {
         copy_in: unsafe extern "system" fn(u64, *const c_void, usize) -> i32,
         copy_out: unsafe extern "system" fn(*mut c_void, u64, usize) -> i32,
         wait: unsafe extern "system" fn() -> i32,
+        mem_alloc: unsafe extern "system" fn(*mut u64, usize) -> i32,
+        mem_free: unsafe extern "system" fn(u64) -> i32,
+        load_module: unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> i32,
+        get_function: unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *const c_char) -> i32,
+        unload_module: unsafe extern "system" fn(*mut c_void) -> i32,
+        #[allow(clippy::type_complexity)]
+        launch: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+            *mut *mut c_void,
+        ) -> i32,
         _driver: Library,
     }
 
@@ -300,6 +525,9 @@ mod onnx {
             // must be the current one of the thread that copies.
             unsafe {
                 let driver = Library::new(if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" })?;
+                // ONNX Runtime has done it already, the card test has not.
+                let init: unsafe extern "system" fn(u32) -> i32 = *driver.get(c"cuInit")?;
+                done(init(0))?;
                 let device_get: unsafe extern "system" fn(*mut i32, i32) -> i32 =
                     *driver.get(c"cuDeviceGet")?;
                 let retain: unsafe extern "system" fn(*mut *mut c_void, i32) -> i32 =
@@ -314,8 +542,35 @@ mod onnx {
                     copy_in: *driver.get(c"cuMemcpyHtoD_v2")?,
                     copy_out: *driver.get(c"cuMemcpyDtoH_v2")?,
                     wait: *driver.get(c"cuCtxSynchronize")?,
+                    mem_alloc: *driver.get(c"cuMemAlloc_v2")?,
+                    mem_free: *driver.get(c"cuMemFree_v2")?,
+                    load_module: *driver.get(c"cuModuleLoadData")?,
+                    get_function: *driver.get(c"cuModuleGetFunction")?,
+                    unload_module: *driver.get(c"cuModuleUnload")?,
+                    launch: *driver.get(c"cuLaunchKernel")?,
                     _driver: driver,
                 })
+            }
+        }
+
+        /// Into memory of `alloc` that has room for `from`.
+        fn upload<T: Copy>(&self, to: u64, from: &[T]) -> Result<()> {
+            // SAFETY: the driver reads the bytes of `from`; the callers size the memory for it.
+            unsafe { done((self.copy_in)(to, from.as_ptr().cast(), size_of_val(from))) }
+        }
+
+        fn alloc(&self, bytes: usize) -> Result<u64> {
+            let mut memory = 0;
+            // SAFETY: the driver writes the address into `memory`.
+            unsafe { done((self.mem_alloc)(&mut memory, bytes))? };
+            Ok(memory)
+        }
+
+        /// Of `alloc`; 0 is nothing. A failure leaves nothing to do.
+        fn free(&self, memory: u64) {
+            if memory != 0 {
+                // SAFETY: allocated by `alloc`, and no launch is left running.
+                unsafe { (self.mem_free)(memory) };
             }
         }
     }
@@ -332,9 +587,13 @@ mod onnx {
             format!("onnx (provider request {}, {graph}{:?})", self.provider, self.decoder.layout)
         }
 
+        fn convert(&mut self, pre: &Preprocessor, frame: &Frame) -> bool {
+            self.graph.as_mut().is_some_and(|graph| convert_if_possible(&mut graph.converter, pre, frame))
+        }
+
         fn detect(
             &mut self,
-            input: &[f32],
+            input: Option<&[f32]>,
             _frame: &Frame,
             lb: &Letterbox,
             dets: &mut Detections,
@@ -345,6 +604,7 @@ mod onnx {
             let out = match &mut self.graph {
                 Some(graph) => graph.run(&mut self.session, input)?,
                 None => {
+                    let input = input.context("no input: without a graph the CPU converts every frame")?;
                     let tensor = TensorRef::from_array_view(([1usize, 3, s, s], input))?;
                     outputs = self.session.run(ort::inputs![self.input_name.as_str() => tensor])?;
                     outputs[0].try_extract_tensor::<f32>()?.1
@@ -360,6 +620,83 @@ mod onnx {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Run it from `rust/`: `cargo test --release -p taff-tracker --features onnx -- --ignored the_card_converts`
+        #[test]
+        #[ignore = "needs an NVIDIA card"]
+        fn the_card_converts_frames_like_the_cpu() -> Result<()> {
+            use {PixelFormat::*, YuvMatrix::*, YuvRange::*};
+            const SIZE: usize = 640;
+            const LEN: usize = 3 * SIZE * SIZE;
+            let cuda = Cuda::load()?;
+            let input = cuda.alloc(LEN * size_of::<f32>())?;
+            let mut card = CardConverter::new(SIZE as u32, input)?;
+            let mut cpu = Preprocessor::new(SIZE as u32);
+            // Not a number: a value the kernel leaves out shows.
+            let poison = vec![f32::NAN; LEN];
+            let mut result = vec![0.0f32; LEN];
+            let mut frame = Frame::empty();
+            let mut seed = 0x9E37_79B9_u32;
+            // From a small frame to a big one and back, then the other sizes: scales 1 and others, both paddings.
+            let sizes =
+                [(480, 360), (1920, 1080), (480, 360), (1280, 720), (640, 480), (720, 1280), (640, 640)];
+            for (w, h) in sizes {
+                for format in [Rgb8, I420, Nv12, Nv21] {
+                    for (matrix, range) in [(Bt601, Limited), (Bt601, Full), (Bt709, Limited), (Bt709, Full)]
+                    {
+                        (frame.width, frame.height, frame.format) = (w, h, format);
+                        (frame.matrix, frame.range) = (matrix, range);
+                        let pixels = (w * h) as usize;
+                        let bytes = if format == Rgb8 { pixels * 3 } else { pixels * 3 / 2 };
+                        frame.data.resize(bytes, 0);
+                        for byte in &mut frame.data {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 17;
+                            seed ^= seed << 5;
+                            *byte = (seed >> 24) as u8;
+                        }
+                        let case = format!("{w}x{h} {format:?} {matrix:?} {range:?}");
+                        // SAFETY: the memory on the card is as long as the slices.
+                        unsafe {
+                            done((cuda.copy_in)(input, poison.as_ptr().cast(), size_of_val(&poison[..])))?
+                        };
+                        cpu.letterbox(&frame);
+                        assert!(card.convert(&cpu, &frame)?, "{case}: refused");
+                        unsafe {
+                            done((cuda.copy_out)(
+                                result.as_mut_ptr().cast(),
+                                input,
+                                size_of_val(&result[..]),
+                            ))?;
+                        }
+                        cpu.run(&frame);
+                        let differ =
+                            result.iter().zip(&cpu.input).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                        assert_eq!(differ, 0, "{case}: values that differ from the CPU's");
+                    }
+                }
+            }
+            // A frame that is short is left to the CPU.
+            let last = frame.data.pop().unwrap();
+            assert!(!card.convert(&cpu, &frame)?);
+            // So is every frame after an error, here a card without room for a bigger frame.
+            unsafe extern "system" fn full(_: *mut u64, _: usize) -> i32 {
+                2
+            }
+            frame.data.push(last);
+            let mut failing = CardConverter::new(SIZE as u32, input)?;
+            failing.cuda.mem_alloc = full;
+            assert!(failing.convert(&cpu, &frame).is_err());
+            let mut converter = Some(failing);
+            assert!(!convert_if_possible(&mut converter, &cpu, &frame));
+            assert!(converter.is_none());
+            assert!(!convert_if_possible(&mut converter, &cpu, &frame));
+            // The check the program makes when it starts.
+            drop(CardConverter::checked(SIZE as u32, input)?);
+            drop(card);
+            cuda.free(input);
+            Ok(())
+        }
 
         /// Run it from `rust/` with the DLL folders of `rust-test.bat` on PATH:
         /// `cargo test --release -p taff-tracker --features onnx -- --ignored cuda_graph`
@@ -395,10 +732,37 @@ mod onnx {
             let (frame, lb) = (Frame::empty(), Letterbox::fit(1280, 720, SIZE as u32));
             let run = |detector: &mut OnnxDetector, k: usize| -> Result<Detections> {
                 let mut dets = Detections::default();
-                detector.detect(&pictures[k], &frame, &lb, &mut dets)?;
+                detector.detect(Some(&pictures[k]), &frame, &lb, &mut dets)?;
                 Ok(dets)
             };
             let expected: Vec<Detections> = (0..8).map(|k| run(&mut ordinary, k)).collect::<Result<_>>()?;
+
+            // The same for frames: converted on the card, they give the results of the CPU's conversion.
+            let mut pre = Preprocessor::new(SIZE as u32);
+            let frames: Vec<Frame> = (0..8)
+                .map(|k: usize| {
+                    let mut frame = Frame::empty();
+                    (frame.width, frame.height, frame.format) = (1280, 720, PixelFormat::I420);
+                    let luma = |i: usize| {
+                        let (y, x) = (i / 1280, i % 1280);
+                        if x / 160 == k && y / 180 == k % 4 {
+                            235
+                        } else {
+                            ((x + 2 * y + 37 * k) % 128) as u8 + 16
+                        }
+                    };
+                    frame.data = (0..1280 * 720).map(luma).collect();
+                    frame.data.extend((0..1280 * 720 / 2).map(|i| ((i / 640 + 29 * k) % 200) as u8 + 28));
+                    frame
+                })
+                .collect();
+            let mut expected_of_frames = Vec::new();
+            for frame in &frames {
+                let (lb, mut dets) = (pre.run(frame), Detections::default());
+                ordinary.detect(Some(&pre.input), frame, &lb, &mut dets)?;
+                expected_of_frames.push(dets);
+            }
+            assert_ne!(expected_of_frames[0].as_slice(), expected_of_frames[1].as_slice());
             // As in the program, the detector is the last to hold the environment: releasing it must not crash.
             drop((ordinary, env));
             assert_ne!(expected[0].as_slice(), expected[1].as_slice());
@@ -410,6 +774,13 @@ mod onnx {
                     expected[k].as_slice(),
                     "call {call}, picture {k}"
                 );
+            }
+            for call in 0..2_000 {
+                let k = (call * 5 + call / 8) % 8;
+                let (lb, mut dets) = (pre.letterbox(&frames[k]), Detections::default());
+                assert!(graph.convert(&pre, &frames[k]), "call {call}: not converted on the card");
+                graph.detect(None, &frames[k], &lb, &mut dets)?;
+                assert_eq!(dets.as_slice(), expected_of_frames[k].as_slice(), "call {call}, frame {k}");
             }
             Ok(())
         }

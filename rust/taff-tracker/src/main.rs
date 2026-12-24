@@ -822,9 +822,14 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             cap.slot.recycle(frame);
             continue;
         }
-        let lb = pre.run(&frame);
+        let lb = pre.letterbox(&frame);
+        let on_card = det.convert(&pre, &frame);
+        if !on_card {
+            pre.run(&frame);
+        }
         let t_pre = now_ns();
-        let dt = det.detect(&pre.input, &frame, &lb, &mut dets)?;
+        let input = (!on_card).then_some(&pre.input[..]);
+        let dt = det.detect(input, &frame, &lb, &mut dets)?;
         let t_det = now_ns();
         counts.inferred.fetch_add(1, Relaxed);
         if too_old(frame.timing.exposure_mid_ns, t_det, budget_ns) {
@@ -916,7 +921,13 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                             frame.height,
                             imgsz,
                             lb,
-                            &pre.input,
+                            || {
+                                // Converted on the card: the recorder's copy is made only for a snapshot.
+                                if on_card {
+                                    pre.run(&frame);
+                                }
+                                pre.input.clone()
+                            },
                             dets.as_slice(),
                             core.subject_box(),
                             cam_err,

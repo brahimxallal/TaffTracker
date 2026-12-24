@@ -93,7 +93,7 @@ impl DiagRecorder {
         src_h: u32,
         imgsz: u32,
         lb: Letterbox,
-        pre_input: &[f32],
+        pre_input: impl FnOnce() -> Vec<f32>, // called only for a snapshot
         dets: &[Detection],
         subject_box: Option<[f32; 4]>,
         cam_err: Option<(f64, f64)>,
@@ -198,7 +198,7 @@ impl DiagRecorder {
                         src_w,
                         src_h,
                         lb,
-                        chw: pre_input.to_vec(),
+                        chw: pre_input(),
                         dets: dets.to_vec(),
                         subject_box,
                         out: *out,
