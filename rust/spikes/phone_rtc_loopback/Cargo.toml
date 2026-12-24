@@ -1,0 +1,17 @@
+[package]
+name = "phone-rtc-loopback"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+
+[dependencies]
+anyhow = "1"
+gst = { package = "gstreamer", version = "0.23" }
+gst-app = { package = "gstreamer-app", version = "0.23" }
+gst-rtp = { package = "gstreamer-rtp", version = "0.23" }
+gst-sdp = { package = "gstreamer-sdp", version = "0.23" }
+gst-webrtc = { package = "gstreamer-webrtc", version = "0.23" }
+
+# Standalone: keep this crate out of the parent workspace and its lockfile.
+[workspace]

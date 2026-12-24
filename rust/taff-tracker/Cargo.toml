@@ -1,0 +1,80 @@
+[package]
+name = "taff-tracker"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "TAFF Tracker host: capture -> YOLO-pose -> tracking -> ESP32 gimbal packets"
+
+[features]
+default = []
+# GPU inference through ONNX Runtime (TensorRT EP, then CUDA EP, then CPU).
+onnx = ["dep:ort", "dep:libloading"]
+# Windows/Linux/macOS webcams (DroidCam virtual camera) through nokhwa.
+webcam = ["dep:nokhwa"]
+# TaffCam H.264 over local WebRTC: negotiation, geometry and session logic. Camera-only.
+phone-rtc = ["dep:serde_json"]
+# The phone-rtc media receiver on GStreamer webrtcbin (needs GStreamer 1.22+ with dev files).
+phone-rtc-gst = [
+    "phone-rtc",
+    "dep:gstreamer",
+    "dep:gstreamer-app",
+    "dep:gstreamer-sdp",
+    "dep:gstreamer-video",
+    "dep:gstreamer-webrtc",
+]
+# Local WSS signalling and QR pairing (sync std+rustls+ring, no async runtime).
+phone-rtc-ws = [
+    "phone-rtc",
+    "dep:base64",
+    "dep:getrandom",
+    "dep:mio",
+    "dep:rcgen",
+    "dep:ring",
+    "dep:rustls",
+    "dep:sha2",
+    "dep:tungstenite",
+    "dep:windows-sys",
+]
+
+[dependencies]
+taff-core = { path = "../taff-core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serialport = { version = "4.10", default-features = false }
+# The version ort uses. Copies the picture to the card for the CUDA graph.
+libloading = { version = "0.9", optional = true }
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "tensorrt", "cuda", "api-20"] }
+nokhwa = { version = "0.10", optional = true, features = ["input-native"] }
+serde_json = { version = "1", optional = true }
+# 0.23 is the last line that builds with rust-version 1.82.
+gstreamer = { version = "0.23", optional = true }
+gstreamer-app = { version = "0.23", optional = true }
+gstreamer-sdp = { version = "0.23", optional = true }
+gstreamer-video = { version = "0.23", optional = true }
+gstreamer-webrtc = { version = "0.23", optional = true }
+base64 = { version = "0.22", optional = true }
+getrandom = { version = "0.2", optional = true }
+# Waits for a session's socket and its outbound queue together; std cannot (phone_rtc/signalling.rs).
+mio = { version = "1.2", optional = true, default-features = false, features = ["net", "os-poll"] }
+# Pinned for rust-version 1.82 and x86_64-pc-windows-gnu (ring, no aws-lc-rs/tokio).
+rcgen = { version = "0.13", optional = true, default-features = false, features = ["crypto", "pem", "ring"] }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = { version = "0.10", optional = true }
+tungstenite = { version = "0.26", optional = true, default-features = false, features = ["handshake"] }
+
+[target.'cfg(windows)'.dependencies]
+# std cannot create a file with its DACL already set (phone_rtc/private_file.rs).
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,59 @@
+name: Rust host
+
+on:
+  push:
+    branches: [main, 'codex/**', 'rust/**']
+    paths: ['rust/**', 'config.yaml', '.github/workflows/rust.yml']
+  pull_request:
+    paths: ['rust/**', 'config.yaml', '.github/workflows/rust.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (runner rustup, no third-party action)
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # phone-rtc-gst is left out: it needs GStreamer development files on the runner.
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked --all-targets --features taff-tracker/onnx,taff-tracker/webcam,taff-tracker/phone-rtc-ws -- -D warnings
+
+      - name: Tests (unit + golden vectors)
+        run: cargo test --locked --features taff-tracker/onnx,taff-tracker/webcam,taff-tracker/phone-rtc-ws
+
+      - name: Benchmarks compile
+        run: cargo bench --locked -p taff-core --no-run
+
+      - name: Release build with GPU and webcam support
+        run: cargo build --locked --release -p taff-tracker --features onnx,webcam
+
+      - name: Latency smoke test (synthetic source, mock detector)
+        run: cargo run --locked --release -p taff-tracker -- latency-test --config ../config.yaml --frames 240 --warmup 30

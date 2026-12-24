@@ -8,41 +8,32 @@
 <br>
 
 [![firmware][firmware-shield]][firmware-url]
-[![Python][python-shield]][python-url]
+[![Rust][rust-shield]][rust-url]
 [![ESP-IDF][espidf-shield]][espidf-url]
-[![TensorRT][tensorrt-shield]][tensorrt-url]
 [![License: MIT][license-shield]][license-url]
 
-🎯 [How it works](#how-it-works) &nbsp;&middot;&nbsp;
-⚡ [Install](#install) &nbsp;&middot;&nbsp;
-📐 [Architecture](docs/ARCHITECTURE.md)
+[How it works](#how-it-works) &nbsp;&middot;&nbsp;
+[Build and run](#build-and-run) &nbsp;&middot;&nbsp;
+[Design notes](rust/DESIGN-RUST.md)
 
 </div>
 
-TaffTracker points a two-servo gimbal at a person or a dog and keeps it there. A camera streams to a PC, a YOLO26 pose model on TensorRT finds the target, and an ESP32-S3 drives the servos in a 200 Hz loop. On my rig it runs at about **59 FPS** on a 1080p60 source with about **10 ms** of processing latency on the PC side.
+TaffTracker points a two-servo gimbal at a person and keeps it there. A camera streams to a PC, a YOLO26 pose model finds the target, and an ESP32-S3 drives the servos in a 200 Hz loop. The PC side is written in Rust.
 
 I've been building robots since 2018. I made this one end to end: the vision pipeline, the firmware, the binary protocol between them and the rig itself.
-
-<!-- TODO(Brahim): add a short GIF of the real gimbal following someone, or of the OpenCV
-     tracking window, as docs/media/rig.gif (under 10 MB), and uncomment the line below. -->
-<!-- ![TaffTracker following a person](docs/media/rig.gif) -->
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    Cam[Camera or phone] --> Cap[Capture process]
-    Cap -- shared-memory ring --> Inf["Inference process<br/>TensorRT YOLO26 pose<br/>BoT-SORT + Kalman"]
-    Inf -- latest result only --> Out["Output process<br/>angles to CRC16 packets"]
-    Out -- USB serial or Wi-Fi UDP --> FW["ESP32-S3 firmware<br/>200 Hz control loop"]
+    Cam[Webcam or phone] --> Cap[Capture thread]
+    Cap -- latest frame only --> Det["YOLO26 pose<br/>ONNX Runtime with TensorRT"]
+    Det --> Trk["taff-core<br/>association, IMM prediction,<br/>gimbal state estimate"]
+    Trk -- "21-byte packets over USB or Wi-Fi UDP" --> FW["ESP32-S3 firmware<br/>200 Hz control loop"]
     FW --> Servos[Pan and tilt servos]
 ```
 
-The PC side runs as three separate processes, so a slow frame never holds up the servo commands.
-
-- **Capture** writes frames into a shared-memory ring buffer. If a slot is still in use, it drops the frame instead of waiting.
-- **Inference** runs the pose model, matches detections to tracks with BoT-SORT, smooths the target with a Kalman filter and a 1 Euro filter, and turns pixels into angles with a pinhole camera model.
-- **Output** packs the angles into a small binary packet with a CRC16 checksum. There are no ACKs or retries, so a newer packet always replaces an older one.
+The capture thread overwrites a single slot, so the tracker works on the newest frame and never builds a queue. Packets carry a checksum and have no ACKs or retries. A newer packet replaces an older one.
 
 The firmware applies its own smoothing and speed limits. When packets stop arriving, it steps down in stages:
 
@@ -52,7 +43,12 @@ The firmware applies its own smoothing and speed limits. When packets stop arriv
 | Over 500 ms | Holds its position |
 | Over 2 s | Returns home at 10°/s |
 
-Only a fresh, valid packet moves it back to tracking. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the rest.
+| Folder | What is in it |
+| --- | --- |
+| `rust/taff-core` | Protocol, camera geometry, association, prediction and the closed-loop simulator |
+| `rust/taff-tracker` | The program you run: capture, inference, output |
+| `firmware/esp32s3_gimbal` | ESP-IDF firmware for the gimbal |
+| `android/taffcam` | Android camera sender |
 
 ## Hardware
 
@@ -60,9 +56,9 @@ Only a fresh, valid packet moves it back to tracking. [docs/ARCHITECTURE.md](doc
 | --- | --- |
 | ESP32-S3 | Tested on ESP32-S3-N16R8 |
 | 2 × MG996R servos | Pan and tilt, on their own 5 to 6 V supply |
-| Camera | A phone running DroidCam (Android or iPhone), or a USB webcam |
-| NVIDIA GPU | Compute 7.5 or newer, tested on a GTX 1650 SUPER |
-| Laser diode (optional) | Used for boresight calibration |
+| Camera | A webcam, DroidCam, or a phone over WebRTC (TaffCam on Android, Safari on iPhone) |
+| NVIDIA GPU | Tested on a GTX 1650 SUPER |
+| Laser diode (optional) | Off unless you pass `--laser lock` or `--laser always` |
 
 | ESP32-S3 pin | Connected to |
 | --- | --- |
@@ -72,99 +68,65 @@ Only a fresh, valid packet moves it back to tracking. [docs/ARCHITECTURE.md](doc
 | GPIO 6 | Lamp (on while a target is locked) |
 | GPIO 4 | Relay |
 
-<!-- TODO(Brahim): add a photo of the rig and its wiring, for example docs/media/rig.jpg -->
-
 > [!WARNING]
 > If you fit the laser, keep it away from people's eyes. The firmware turns it off when the link drops, but that does not make it safe to aim at anyone.
 
-## Install
+## Build and run
 
-One command sets up everything on Windows:
+You need Rust 1.82 or newer. The tests and the synthetic latency test run without a camera or a GPU:
 
 ```powershell
 git clone https://github.com/brahimxallal/TaffTracker.git
-cd TaffTracker
-.\setup.bat
+cd TaffTracker\rust
+cargo test
+cargo run --release -p taff-tracker -- latency-test --config ..\config.yaml
 ```
 
-On Linux, run `./setup.sh` instead.
-
-Setup finds 64-bit Python 3.12 and offers to install it if it's missing. Then it checks the GPU. With an NVIDIA card of compute 7.5 or newer and driver 580 or newer, it installs the GPU packages into `.venv`, downloads the public YOLO26n pose weights and builds a TensorRT engine for that card. Without one, it sets up `.venv-software` so you can run the tests. It ends with a readiness check, and running it again only redoes what's missing.
-
-| Option | What it does |
-| --- | --- |
-| `--dry-run` | Shows the plan and changes nothing |
-| `--cpu` | Skips the GPU packages and sets up the software profile only |
-| `--yes` | Answers yes to every question |
-
-On a GPU machine, setup also installs PlatformIO 6.2.0 into `.codex_tools` so the launcher can flash the ESP32-S3. On Windows it checks for the DroidCam desktop client and offers to install it with winget.
-
-For dog tracking, put your dog weights at `models/Enhanceddog/best.pt` before you run setup. [docs/INSTALL.md](docs/INSTALL.md) covers manual setup.
-
-### Camera
-
-The camera is a phone running DroidCam. Of everything I tested it has the lowest latency, and it tracks correctly on Android and iPhone at any resolution with no calibration. One step is still manual: open DroidCam on the phone, then connect to it in the DroidCam desktop client and start the video. The tracker reads the client's virtual camera.
-
-The launcher uses the camera index in `config.yaml` (`0`). If that camera gives no picture, it picks the first one that does and tells you which. The ESP32 port is found the same way: the one in `config.yaml`, else a single native ESP32, else a single CP210x, CH34x or FTDI adapter.
-
-## Usage
-
-`launch.bat` opens a menu for tracking, calibration, engine export and firmware. You can also run each action on its own:
+For live tracking, build with the GPU and webcam features:
 
 ```powershell
-.\launch.bat check                       # read-only check of Python, engines and ports
-.\launch.bat human --no-comm             # track a person, gimbal not connected
-.\launch.bat firmware upload --dry-run   # show which port it would flash
-.\launch.bat firmware upload             # flash the ESP32-S3
-.\launch.bat human                       # track a person with the gimbal
-.\launch.bat dog                         # track a dog
+cargo build --release -p taff-tracker --features onnx,webcam
 ```
 
-Start the video in the DroidCam desktop client first. Tracking opens a window with the camera feed and the overlay. ESC stops it and H shows the controls. On Linux, run the tracker straight from the environment:
+The model is not in the repository. [Design notes, section 3](rust/DESIGN-RUST.md#3-windows-steps-gtx-1650-super) shows how to export it to ONNX and where the ONNX Runtime and TensorRT DLLs come from. `rust-test.bat` in the repository root starts the common modes once those files are in place:
 
-```bash
-.venv/bin/python -m src.main --mode camera --target human --source 0 --no-comm
-pio run -d firmware/esp32s3_gimbal -t upload --upload-port /dev/ttyACM0
-```
+| Command | What it does | Moves the gimbal |
+| --- | --- | --- |
+| `rust-test.bat offline` | Synthetic source | No |
+| `rust-test.bat camera` | Webcam latency test | No |
+| `rust-test.bat wireless` | Webcam tracking over Wi-Fi | Yes |
+| `rust-test.bat phone-rtc` | Android phone over WebRTC | No |
+| `rust-test.bat iphone` | iPhone Safari over WebRTC | No |
 
-To run a recorded clip without the gimbal:
+`phone-rtc-wireless` and `iphone-wireless` are the two phone modes that drive the gimbal. The phone modes also need GStreamer; see the [testing guide](docs/PHONE-RTC-TESTING.md).
+
+## Firmware
+
+Copy `firmware/esp32s3_gimbal/wifi_secrets.env.example` to `wifi_secrets.env` and fill it in, then build and flash with PlatformIO 6.2.0:
 
 ```powershell
-python -m src.main --mode video --source videos/your_clip.mp4 --config config.yaml --no-comm
+pio run -d firmware/esp32s3_gimbal -t upload
 ```
 
-Settings live in `config.yaml`, and command-line arguments override them. More in the docs:
+`python scripts/build_firmware.py` compiles the firmware without reading your Wi-Fi settings and without flashing.
 
-- [Use an Android phone as the camera](docs/INSTALL.md#android-camera-via-scrcpy)
-- [Measure latency and tune the filters](docs/TUNING.md)
+## History
 
-## Roadmap
-
-- [ ] Publish newer latency figures (the current build is faster than the old demo video)
-- [ ] Rebuild the rig with better components
-- [ ] Move the latency-critical host code to Rust (in progress on a separate branch)
-
-<!-- TODO(Brahim): add what your newest code on the PC does that is not pushed yet. -->
+The first version of the PC side was written in Python. It is still in the Git history, up to commit `db3e865`.
 
 ## License
 
 MIT, see [LICENSE](LICENSE). Dependencies and model weights keep their own licenses, including the [Ultralytics license](https://www.ultralytics.com/license). To report a security problem privately, email [brahimxallal@gmail.com](mailto:brahimxallal@gmail.com).
 
-Built on [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), [BoT-SORT](https://github.com/NirAharon/BoT-SORT), the [1 Euro filter](https://gery.casiez.net/1euro/) and [scrcpy](https://github.com/Genymobile/scrcpy).
-
 ## Contact
 
 Brahim Allal · [@brahimxallal](https://github.com/brahimxallal) · [brahimxallal@gmail.com](mailto:brahimxallal@gmail.com)
 
-<!-- TODO(Brahim): add your LinkedIn here. -->
-
 [firmware-shield]: https://github.com/brahimxallal/TaffTracker/actions/workflows/firmware.yml/badge.svg?branch=main
 [firmware-url]: https://github.com/brahimxallal/TaffTracker/actions/workflows/firmware.yml
-[python-shield]: https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white
-[python-url]: https://www.python.org/
+[rust-shield]: https://img.shields.io/badge/rust-1.82%2B-000000?logo=rust&logoColor=white
+[rust-url]: https://www.rust-lang.org/
 [espidf-shield]: https://img.shields.io/badge/ESP--IDF-5.5.3-E7352C?logo=espressif&logoColor=white
 [espidf-url]: https://github.com/espressif/esp-idf
-[tensorrt-shield]: https://img.shields.io/badge/TensorRT-10-76B900?logo=nvidia&logoColor=white
-[tensorrt-url]: https://developer.nvidia.com/tensorrt
 [license-shield]: https://img.shields.io/badge/license-MIT-blue
 [license-url]: LICENSE

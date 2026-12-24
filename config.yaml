@@ -156,7 +156,7 @@ comms:
 
 # --- Gimbal (servo direction) ---
 gimbal:
-  invert_pan: false     # Flip pan direction
+  invert_pan: true      # Flip pan direction (unmirrored rear camera on phone-rtc)
   invert_tilt: true     # Flip tilt direction (inverted tilt servo mount)
   pan_limit_deg: 110.0  # Max ±degrees for pan servo (MG996R extended: 210° total = ±105°)
   tilt_limit_deg: 73.0  # Calibrated: mechanical range -20°..+80°, center at +24° → ±44°

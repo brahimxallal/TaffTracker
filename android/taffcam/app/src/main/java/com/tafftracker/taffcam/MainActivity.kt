@@ -2,6 +2,7 @@ package com.tafftracker.taffcam
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -9,21 +10,30 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import com.tafftracker.taffcam.rtc.RtcModePreference
+import com.tafftracker.taffcam.rtc.RtcStatusSnapshot
 import java.lang.ref.WeakReference
 
 class MainActivity : Activity() {
     private lateinit var statusView: TextView
+    private lateinit var rtcStatusView: TextView
+    private lateinit var modeButton: Button
+    private lateinit var lensButton: Button
     private lateinit var controller: TaffCamController
+    private lateinit var rtcController: RtcSessionController
     private var resumed = false
+    private var resumeRtcOnStart = false
     private var pendingCommand: String? = null
     private val commandGeneration = PendingCommand()
     private var postedCommand: Runnable? = null
@@ -38,7 +48,21 @@ class MainActivity : Activity() {
         activeActivity = WeakReference(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         controller = TaffCamController(this) { text -> runOnUiThread { appendStatus(text) } }
+        rtcController = RtcSessionController(
+            context = this,
+            cameraController = controller,
+            onStatus = { snapshot -> runOnUiThread { renderRtcStatus(snapshot) } },
+            onLog = { text -> runOnUiThread { appendStatus(text) } }
+        )
         setContentView(buildUi())
+        resumeRtcOnStart = savedInstanceState?.getBoolean(STATE_RESUME_RTC) ?: false
+        renderRtcStatus(
+            RtcStatusSnapshot(
+                state = "idle",
+                paired = rtcController.hasPairing(),
+                lensId = rtcController.getPreferredLensId()
+            )
+        )
         val commandFilter = IntentFilter().apply {
             addAction(ACTION_START)
             addAction(ACTION_STOP)
@@ -55,7 +79,8 @@ class MainActivity : Activity() {
             handleCommandIntent(intent)
         } else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             appendStatus("Camera permission granted.")
-            handleCommandIntent(intent)
+            // A recreated activity gets its old launch intent again, which would end the session that onStart restores.
+            if (!resumeRtcOnStart) handleCommandIntent(intent)
         } else {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST)
         }
@@ -73,6 +98,21 @@ class MainActivity : Activity() {
         } else {
             appendStatus("Camera permission denied.")
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!resumeRtcOnStart) return
+        resumeRtcOnStart = false
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            rtcController.connectPaired()
+        }
+    }
+
+    // Runs after onStop from API 28 on and before it on older versions.
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_RESUME_RTC, resumeRtcOnStart || rtcController.canResume)
     }
 
     override fun onResume() {
@@ -103,6 +143,8 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         cancelPendingCommand()
+        resumeRtcOnStart = !isFinishing && rtcController.canResume
+        rtcController.stop("activity stopped", notifyPc = !resumeRtcOnStart)
         controller.stop()
         super.onStop()
     }
@@ -114,11 +156,19 @@ class MainActivity : Activity() {
             unregisterReceiver(commandReceiver)
         } catch (_: IllegalArgumentException) {
         }
+        rtcController.close()
         controller.close()
         super.onDestroy()
     }
 
     private fun buildUi(): LinearLayout {
+        rtcStatusView = TextView(this).apply {
+            textSize = 12f
+            setTextIsSelectable(true)
+            setPadding(0, 0, 0, 12)
+            text = "RTC: idle | paired=no"
+        }
+
         statusView = TextView(this).apply {
             textSize = 13f
             setTextIsSelectable(true)
@@ -129,6 +179,7 @@ class MainActivity : Activity() {
             text = "Start 640x480"
             setOnClickListener {
                 cancelPendingCommand()
+                rtcController.stop("legacy start")
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                     controller.start()
                 } else {
@@ -141,6 +192,7 @@ class MainActivity : Activity() {
             text = "Stop"
             setOnClickListener {
                 cancelPendingCommand()
+                rtcController.stop("user stop")
                 controller.stop()
             }
         }
@@ -158,6 +210,69 @@ class MainActivity : Activity() {
             addView(capsButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
 
+        val pairButton = Button(this).apply {
+            text = "Pair QR"
+            setOnClickListener {
+                if (ensureCameraPermission()) {
+                    showPairDialog()
+                }
+            }
+        }
+
+        val connectButton = Button(this).apply {
+            text = "Connect"
+            setOnClickListener {
+                if (ensureCameraPermission()) {
+                    rtcController.connectPaired()
+                }
+            }
+        }
+
+        modeButton = Button(this).apply {
+            text = rtcController.getModePreference().label
+            setOnClickListener {
+                val next = if (rtcController.getModePreference() == RtcModePreference.AUTO) {
+                    RtcModePreference.PREFER_720P
+                } else {
+                    RtcModePreference.AUTO
+                }
+                rtcController.setModePreference(next)
+                text = next.label
+                appendStatus("RTC mode preference: ${next.label}")
+            }
+        }
+
+        val rtcRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(pairButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(connectButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(modeButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+
+        lensButton = Button(this).apply {
+            text = formatLensLabel(rtcController.getPreferredLensId())
+            setOnClickListener { showLensPicker() }
+        }
+
+        val retestButton = Button(this).apply {
+            text = "Re-test"
+            setOnClickListener { rtcController.retestCapabilities() }
+        }
+
+        val forgetButton = Button(this).apply {
+            text = "Forget PC"
+            setOnClickListener { confirmForgetPairing() }
+        }
+
+        val rtcRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(lensButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(retestButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(forgetButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+
         val scroll = ScrollView(this).apply {
             addView(statusView)
         }
@@ -166,8 +281,74 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 24, 24, 24)
             addView(buttons, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            addView(rtcRow1, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            addView(rtcRow2, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            addView(rtcStatusView, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         }
+    }
+
+    private fun ensureCameraPermission(): Boolean {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            return true
+        }
+        requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST)
+        return false
+    }
+
+    private fun showPairDialog() {
+        val input = EditText(this).apply {
+            hint = "Paste pairing QR JSON"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            maxLines = 6
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Pair PC")
+            .setView(input)
+            .setPositiveButton("Pair") { _, _ ->
+                val raw = input.text?.toString().orEmpty()
+                input.setText("")
+                if (raw.isNotBlank()) {
+                    rtcController.startPairing(raw)
+                }
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                input.setText("")
+            }
+            .show()
+    }
+
+    private fun showLensPicker() {
+        val lenses = rtcController.availableLensIds()
+        val labels = arrayOf("Lens: Auto") + lenses.map { "Lens: $it" }
+        AlertDialog.Builder(this)
+            .setTitle("Select Camera Lens")
+            .setItems(labels) { _, which ->
+                val chosen = if (which == 0) null else lenses[which - 1]
+                rtcController.setPreferredLensId(chosen)
+                lensButton.text = formatLensLabel(chosen)
+            }
+            .show()
+    }
+
+    private fun confirmForgetPairing() {
+        AlertDialog.Builder(this)
+            .setTitle("Forget paired PC?")
+            .setMessage("Clears the saved server pin and deletes this phone's pairing key.")
+            .setPositiveButton("Forget") { _, _ -> rtcController.forgetPhone() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun formatLensLabel(lensId: String?): String =
+        if (lensId.isNullOrBlank()) "Lens: Auto" else "Lens: $lensId"
+
+    private fun renderRtcStatus(snapshot: RtcStatusSnapshot) {
+        rtcStatusView.text = snapshot.formatSummary()
+        modeButton.text = rtcController.getModePreference().label
+        lensButton.text = formatLensLabel(rtcController.getPreferredLensId())
     }
 
     private fun showCapabilities() {
@@ -194,6 +375,13 @@ class MainActivity : Activity() {
         }
         Log.i(LOG_TAG, "Command intent action=${intent.action}")
         when {
+            intent.hasExtra(EXTRA_QR_PAYLOAD) -> {
+                val qr = intent.getStringExtra(EXTRA_QR_PAYLOAD).orEmpty()
+                intent.removeExtra(EXTRA_QR_PAYLOAD)
+                if (qr.isNotBlank()) {
+                    rtcController.startPairing(qr)
+                }
+            }
             intent.action == ACTION_START || intent.getBooleanExtra(EXTRA_START, false) -> {
                 pendingCommand = COMMAND_START
                 runPendingCommand()
@@ -220,11 +408,15 @@ class MainActivity : Activity() {
             when (command) {
                 COMMAND_START -> {
                     appendStatus("ADB start command.")
+                    resumeRtcOnStart = false
+                    rtcController.stop("legacy start")
                     controller.applyLaunchIntent(launchIntent)
                     controller.start()
                 }
                 COMMAND_STOP -> {
                     appendStatus("ADB stop command.")
+                    resumeRtcOnStart = false
+                    rtcController.stop("user stop")
                     controller.stop()
                 }
             }
@@ -268,9 +460,11 @@ class MainActivity : Activity() {
         const val ACTION_STOP = "com.tafftracker.taffcam.STOP"
         const val EXTRA_START = "taff_start"
         const val EXTRA_STOP = "taff_stop"
+        const val EXTRA_QR_PAYLOAD = "taff_qr_payload"
         const val EXTRA_SENSOR_ONLY = "sensor_only"
         const val COMMAND_START = "start"
         const val COMMAND_STOP = "stop"
+        private const val STATE_RESUME_RTC = "resume_rtc"
         const val LOG_TAG = "TaffCam"
         var activeActivity: WeakReference<MainActivity>? = null
     }

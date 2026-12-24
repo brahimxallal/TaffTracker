@@ -1,3 +1,0 @@
-# Legacy install filename; generated GPU pins now live in requirements-gpu.txt.
-# Resolve/update dependencies through pyproject.toml and uv.lock.
--r requirements-gpu.txt
