@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>TAFF Cam (iPhone WebRTC)</title>
+<title>TAFF Cam (WebRTC)</title>
 <style>
   :root { --bg:#0c0f14; --card:#161b24; --ink:#eef2f7; --mut:#94a3b8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --acc:#38bdf8; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -40,7 +40,7 @@
 <body>
 <div class="wrap">
   <div class="hdr">
-    <h1>TAFF Cam &middot; iPhone</h1>
+    <h1>TAFF Cam &middot; WebRTC</h1>
     <span id="badge" class="pill">Idle</span>
   </div>
 
@@ -537,20 +537,42 @@
     const [sizePart, fpsPart] = modeSel.value.split("@");
     const [reqW, reqH] = sizePart.split("x").map(Number);
     const reqFps = Number(fpsPart);
-    const constraints = {
+    const tryConstraints = async (fpsConstraint) => navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
         facingMode: { ideal: "environment" },
         width: { ideal: reqW },
         height: { ideal: reqH },
-        frameRate: { ideal: reqFps, min: 24 }
+        frameRate: fpsConstraint
       }
-    };
-    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    });
+    if (reqFps >= 50) {
+      try {
+        // Request strict high-fps first so Android Chrome doesn't silently settle at 25/30 fps
+        // when the rear sensor actually supports 60 fps.
+        stream = await tryConstraints({ ideal: reqFps, min: 50 });
+      } catch (_) {
+        stream = await tryConstraints({ ideal: reqFps, min: 24 });
+      }
+    } else {
+      stream = await tryConstraints({ ideal: reqFps, min: 24 });
+    }
     track = stream.getVideoTracks()[0];
+    if (track && "contentHint" in track) {
+      try { track.contentHint = "motion"; } catch (_) {}
+    }
+    if (track && track.getCapabilities) {
+      try {
+        const caps = track.getCapabilities();
+        const maxFps = caps.frameRate && caps.frameRate.max ? Math.round(caps.frameRate.max) : "?";
+        const maxW = caps.width && caps.width.max ? caps.width.max : "?";
+        const maxH = caps.height && caps.height.max ? caps.height.max : "?";
+        log(`Sensor caps: up to ${maxW}x${maxH} @ ${maxFps} fps`);
+      } catch (_) {}
+    }
     preview.srcObject = stream;
     await preview.play();
-    // Wait briefly for videoWidth/videoHeight to settle on iOS WebKit
+    // Wait briefly for videoWidth/videoHeight to settle on mobile browsers
     for (let i = 0; i < 30 && (!preview.videoWidth || !preview.videoHeight); i++) {
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -722,14 +744,14 @@
       }, 600);
     }
 
-    // Lock full 720p resolution so Safari libwebrtc BWE never downscales to 640x360/960x540 mid-stream.
+    // Prioritize smooth low-latency frame pacing over keyframe stalls on both iOS and Android Chrome.
     try {
       const params = senderRef.getParameters();
       if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
       params.encodings[0].scaleResolutionDownBy = 1.0;
       params.encodings[0].maxBitrate = currentBitrate;
       params.encodings[0].maxFramerate = fps;
-      params.degradationPreference = "maintain-resolution";
+      params.degradationPreference = "maintain-framerate";
       await senderRef.setParameters(params);
     } catch (_) {}
   }
@@ -837,7 +859,7 @@
         } else {
           setStatus("Denied: " + (msg.reason_code || "denied"), "err");
           log("Auth denied: " + (msg.reason_code || "unknown") + " (scan fresh invite QR if first time)");
-          stop();
+          stop(true);
         }
         break;
       case "select":
@@ -929,13 +951,14 @@
       await handleServerMessage(pairResp);
       if (running) pollLoop();
     } catch (e) {
-      log("Start failed: " + (e && e.message ? e.message : String(e)));
-      setStatus("Error", "err");
-      stop();
+      const msg = e && e.message ? e.message : String(e);
+      log("Start failed: " + msg);
+      setStatus("Error: " + msg.slice(0, 26), "err");
+      stop(true);
     }
   }
 
-  function stop() {
+  function stop(keepStatus = false) {
     const oldSid = sessionId;
     running = false;
     sessionId = "";
@@ -957,11 +980,11 @@
     btnTorch.textContent = "Torch: Off";
     btnToggle.textContent = "Start Tracking Camera";
     btnToggle.className = "btn-go";
-    setStatus("Idle", "");
+    if (!keepStatus) setStatus("Idle", "");
     stIce.textContent = "--";
   }
 
-  btnToggle.addEventListener("click", () => (running ? stop() : start()));
+  btnToggle.addEventListener("click", () => (running ? stop(false) : start()));
   btnTorch.addEventListener("click", toggleTorch);
   btnResetKey.addEventListener("click", resetKeyPair);
   document.addEventListener("visibilitychange", () => {
