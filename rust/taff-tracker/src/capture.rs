@@ -28,6 +28,24 @@ pub enum PixelFormat {
     Nv21,
 }
 
+impl PixelFormat {
+    /// Bytes of one `width` x `height` picture. The 4:2:0 formats need a non-zero, even width and height.
+    pub fn frame_len(self, width: u32, height: u32) -> Result<usize> {
+        let (w, h) = (width as usize, height as usize);
+        if self != PixelFormat::Rgb8 && (w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0) {
+            bail!(
+                "frame size {width}x{height}: 4:2:0 formats (I420, NV12, NV21) need a non-zero, even width and height"
+            );
+        }
+        w.checked_mul(h)
+            .and_then(|pixels| match self {
+                PixelFormat::Rgb8 => pixels.checked_mul(3),
+                _ => pixels.checked_add(pixels / 2),
+            })
+            .with_context(|| format!("frame size {width}x{height} is too large"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum YuvMatrix {
     #[default]
@@ -300,7 +318,7 @@ impl Source for Synthetic {
         self.next += self.period;
         let t = self.start.elapsed().as_secs_f64();
         let (w, h) = (self.width, self.height);
-        let len = (w * h * 3 / 2) as usize;
+        let len = PixelFormat::I420.frame_len(w, h)?;
         if out.data.len() != len {
             out.data.resize(len, 0);
             let (y, uv) = out.data.split_at_mut((w * h) as usize);
@@ -381,7 +399,8 @@ pub fn parse_yuv_header(b: &[u8; YUV_HEADER_SIZE]) -> Result<YuvHeader> {
     if !(1..=3).contains(&h.pixel_format) {
         bail!("unsupported phone YUV pixel format {}", h.pixel_format);
     }
-    let need = h.width as usize * h.height as usize * 3 / 2;
+    // All three wire formats are 4:2:0.
+    let need = PixelFormat::I420.frame_len(h.width.into(), h.height.into())?;
     if h.payload_len as usize != need {
         bail!("phone YUV payload {} != {need} for {}x{}", h.payload_len, h.width, h.height);
     }
@@ -881,6 +900,21 @@ mod tests {
         assert_eq!(h.exposure_ns, 16_000_000);
         assert_eq!(h.iso, 1600);
         assert_eq!(h.focus_diopters, 0.5);
+    }
+
+    #[test]
+    fn sizes_that_420_cannot_carry_are_refused_where_they_enter() {
+        for (w, h) in [(641, 480), (640, 481), (641, 481), (0, 480)] {
+            let named = |err: anyhow::Error| {
+                let err = err.to_string();
+                assert!(err.contains(&format!("{w}x{h}")) && err.contains("even width and height"), "{err}");
+            };
+            for pixel_format in 1..=3 {
+                named(parse_yuv_header(&header(w, h, pixel_format)).unwrap_err());
+            }
+            let mut synth = Synthetic::new(w.into(), h.into(), 60.0, 0);
+            named(synth.next_frame(&mut Frame::empty()).unwrap_err());
+        }
     }
 
     #[test]

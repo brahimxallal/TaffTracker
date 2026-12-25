@@ -5,6 +5,8 @@
 //! runs the GStreamer media path.
 #![allow(dead_code)]
 
+#[cfg(feature = "phone-rtc-ws")]
+pub mod announce;
 pub mod caps;
 pub mod frames;
 pub mod geometry;

@@ -62,6 +62,15 @@ cargo clippy --offline --locked -p taff-tracker --features phone-rtc-gst,phone-r
 Pass: `299 passed`; clippy prints `Finished`. Many of these tests run a real media connection over loopback.
 On a saturated PC one can run into its time limit: repeat it alone before you trust the failure.
 
+One more test is ignored by default because it opens UDP port 5353. It needs `LAN` from section 3:
+
+```bash
+TAFF_TEST_LAN="$LAN" cargo test --offline --locked -p taff-tracker --features phone-rtc-gst,phone-rtc-ws phone_rtc::announce -- --ignored --test-threads=1
+```
+
+Pass: `1 passed`. The test announces the service on that interface, finds it with a browser on the same PC, stops announcing
+and sees the service withdrawn.
+
 ## 3. Live same-host self-test (run the setup block first)
 
 The source needs the PC's LAN interface as `address/prefix`. Read it with `ipconfig`, keep it in a shell variable, and do not echo it.
@@ -173,6 +182,7 @@ For the real detector put the three folders from the top of `rust-test.bat` on P
 | Latency | the three lines under `phone latency split in ms:`, with a clock sync uncertainty of a few milliseconds |
 | Angles | `camera geometry from the phone's lens data: FOV ...`. `camera.fov is used: ...` names the reason when that is not possible |
 | Wi-Fi off and on, phone locked and unlocked, TaffCam in the background and back, PC program restarted | pictures return by themselves within seconds, with one line about the reason |
+| Give the PC another address, then restart the PC program with it | pictures return without a new QR payload |
 | One mode only: `--phone-rtc-mode 1280x720@30`, then `@60` | `camera mode ... (fixed)`; the delivered rate is in the report. A mode the phone does not offer ends the run with the list of offered ones |
 
 Then, each on its own request:
@@ -187,13 +197,16 @@ Then, each on its own request:
 
 - Anything about a real phone or real Wi-Fi. Loss, reordering and reconnection are simulated on loopback.
 - Capture-to-result latency: only a phone has a camera clock.
+- The DNS-SD announcement with a second machine or a phone. The browser in its test runs on the same PC.
 - Release-build speed: section 3 uses a debug build, so its preprocess time is not representative.
 - Rust 1.82: non-`onnx` dependencies declare compatibility, but nothing was compiled with a 1.82 compiler; `--features onnx` requires Rust 1.92+ (`ort = "=2.0.0-rc.15"`). The Unix branch of `private_file.rs` is not compiled on this PC either.
 
 ## Known open items
 
 - The phone sends sensor-oriented pixels. The angles are right in every position, but the detector sees a sideways picture when the phone is upright: mount it in landscape. The PC prints a notice.
-- The PC does not announce itself on the network, although TaffCam looks for it. After a change of the PC's address the phone needs a new QR payload.
+- The paired host announces `_taffrtc._tcp` on the LAN interface unless `--phone-rtc-no-announce` is given. A normal end withdraws
+  the service. Ctrl+C and a crash do not, so that stopping the program stays immediate. Phones then keep the old record until
+  it expires.
 - TaffCam takes the payload as text or by intent. A camera scanner needs a library.
 - There is no lens calibration tool; the camera model comes from the lens data the phone reports.
-- `.github/workflows/rust.yml` uses `--all-features`, which now needs GStreamer on the runner. CI was left unchanged.
+- CI runs the GStreamer tests on Windows with GStreamer 1.28.9. Nothing tests them on Ubuntu, whose GStreamer is older than the 1.28.5 that the host needs.

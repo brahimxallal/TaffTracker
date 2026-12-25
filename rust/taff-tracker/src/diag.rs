@@ -257,7 +257,7 @@ impl DiagRecorder {
         src_h: u32,
         imgsz: u32,
         lb: Letterbox,
-        pre_input: &[f32],
+        pre_input: impl FnOnce() -> Vec<f32>, // called only for a snapshot
         dets: &[Detection],
         subject_box: Option<[f32; 4]>,
         cam_err: Option<(f64, f64)>,
@@ -369,7 +369,7 @@ impl DiagRecorder {
                     src_w,
                     src_h,
                     lb,
-                    chw: pre_input.to_vec(),
+                    chw: pre_input(),
                     dets: dets.to_vec(),
                     subject_box,
                     out: *out,
@@ -418,7 +418,7 @@ impl DiagRecorder {
                         src_w,
                         src_h,
                         lb,
-                        chw: pre_input.to_vec(),
+                        chw: pre_input(),
                         dets: dets.to_vec(),
                         subject_box,
                         out: *out,
@@ -544,11 +544,10 @@ fn write_meta_jsonl(w: &mut BufWriter<File>, job: &SnapJob, video_idx: usize) ->
             "{{\"score\":{:.3},\"bbox\":[{:.1},{:.1},{:.1},{:.1}],\"kps\":[",
             d.score, d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3]
         )?;
-        for k in 0..d.num_keypoints {
+        for (k, &[kx, ky, kv]) in d.keypoints.iter().take(d.num_keypoints).enumerate() {
             if k > 0 {
                 write!(w, ",")?;
             }
-            let [kx, ky, kv] = d.keypoints[k];
             write!(w, "[{kx:.1},{ky:.1},{kv:.2}]")?;
         }
         write!(w, "]}}")?;
@@ -620,8 +619,7 @@ fn write_snap(dir: &Path, job: &SnapJob) -> Result<()> {
             "det={idx} score={:.4} bbox={:.2},{:.2},{:.2},{:.2} kps=",
             d.score, d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3]
         )?;
-        for k in 0..d.num_keypoints {
-            let [kx, ky, kv] = d.keypoints[k];
+        for (k, &[kx, ky, kv]) in d.keypoints.iter().take(d.num_keypoints).enumerate() {
             if k > 0 {
                 write!(m, ";")?;
             }
@@ -674,7 +672,7 @@ mod tests {
                     720,
                     imgsz,
                     lb,
-                    &chw,
+                    || chw.clone(),
                     &[],
                     Some([500.0, 200.0, 780.0, 600.0]),
                     Some((0.8, -0.3)),

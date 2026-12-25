@@ -214,6 +214,9 @@ struct RunArgs {
     /// It may be a high-speed mode the phone advertises.
     #[arg(long, value_parser = parse_phone_mode, conflicts_with = "phone_rtc_selftest")]
     phone_rtc_mode: Option<(u32, u32, u32)>,
+    /// phone-rtc: do not announce the paired host on the LAN (DNS-SD _taffrtc._tcp).
+    #[arg(long)]
+    phone_rtc_no_announce: bool,
 }
 
 /// `WIDTHxHEIGHT@FPS`.
@@ -304,6 +307,12 @@ fn check_phone_mode(a: &RunArgs) -> Result<()> {
         bail!("--phone-rtc-mode needs --source phone-rtc");
     }
     Ok(())
+}
+
+/// Only a paired phone host announces itself, unless told not to.
+#[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+fn phone_rtc_announces(a: &RunArgs) -> bool {
+    a.source == SourceKind::PhoneRtc && !a.phone_rtc_selftest && !a.phone_rtc_no_announce
 }
 
 /// Requested capture size: the command-line override, else config.yaml.
@@ -455,6 +464,7 @@ fn open_source(
                 .map(|(width, height, fps)| (phone_rtc::types::Size { width, height }, fps)),
             select: cfg.phone_rtc.select.clone(),
             counts,
+            announce: phone_rtc_announces(a),
         })
     } else {
         None
@@ -469,6 +479,7 @@ fn open_source(
         &a.phone_rtc_qr_out,
         a.phone_rtc_web,
         &a.phone_rtc_web_url_out,
+        a.phone_rtc_no_announce,
         counts,
     );
     Ok(CaptureThread::spawn_with_stop(move |stop| -> Result<Box<dyn Source>> {
@@ -819,7 +830,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
     let mut bg_flow = bg_flow::BgFlowEstimator::new();
     let mut dets = Detections::default();
     let mut dummy_dets = Detections::default();
-    let mut keepwarm_meta: Option<(Frame, taff_core::yolo::Letterbox)> = None;
+    let mut keepwarm_meta: Option<(Frame, taff_core::yolo::Letterbox, bool)> = None;
     let mut last_real_frame_ns = 0i64;
     let mut tracker: Option<TrackerCore> = None;
     let mut current_stream = None;
@@ -884,8 +895,9 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             if wait_timeout < Duration::from_secs(1) {
                 // Keep GTX 1650 SUPER clocks pinned in P0 (~4.6 ms vs 14-60 ms P5/P8 downshift)
                 // during 25-30 fps inter-frame idle gaps without touching tracking state.
-                if let Some((meta_frame, last_lb)) = &keepwarm_meta {
-                    let _ = det.detect(&pre.input, meta_frame, last_lb, &mut dummy_dets);
+                if let Some((meta_frame, last_lb, was_on_card)) = &keepwarm_meta {
+                    let kw_input = (!*was_on_card).then_some(&pre.input[..]);
+                    let _ = det.detect(kw_input, meta_frame, last_lb, &mut dummy_dets);
                 }
             } else if a.source != SourceKind::PhoneRtc {
                 eprintln!("no frame for 5 s; is the source running?");
@@ -913,21 +925,30 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             cap.slot.recycle(frame);
             continue;
         }
-        let lb = pre.run(&frame);
+        preprocess::check_frame(&frame)?;
+        let lb = pre.letterbox(&frame);
+        let on_card = det.convert(&pre, &frame);
+        if !on_card {
+            pre.run(&frame);
+        }
         if live_output && a.source == SourceKind::PhoneRtc && !frame.probing {
-            if keepwarm_meta.as_ref().is_none_or(|(m, _)| m.width != frame.width || m.height != frame.height)
+            if keepwarm_meta
+                .as_ref()
+                .is_none_or(|(m, _, _)| m.width != frame.width || m.height != frame.height)
             {
                 let mut stub = Frame::empty();
                 stub.width = frame.width;
                 stub.height = frame.height;
                 stub.format = frame.format;
-                keepwarm_meta = Some((stub, lb));
-            } else if let Some((_, ref mut saved_lb)) = keepwarm_meta {
+                keepwarm_meta = Some((stub, lb, on_card));
+            } else if let Some((_, ref mut saved_lb, ref mut saved_card)) = keepwarm_meta {
                 *saved_lb = lb;
+                *saved_card = on_card;
             }
         }
         let t_pre = now_ns();
-        let dt = det.detect(&pre.input, &frame, &lb, &mut dets)?;
+        let input = (!on_card).then_some(&pre.input[..]);
+        let dt = det.detect(input, &frame, &lb, &mut dets)?;
         let t_det = now_ns();
         counts.inferred.fetch_add(1, Relaxed);
         if too_old(frame.timing.exposure_mid_ns, t_det, budget_ns) {
@@ -1090,7 +1111,13 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                             frame.height,
                             imgsz,
                             lb,
-                            &pre.input,
+                            || {
+                                // Converted on the card: the recorder's copy is made only for a snapshot.
+                                if on_card {
+                                    pre.run(&frame);
+                                }
+                                pre.input.clone()
+                            },
                             dets.as_slice(),
                             core.subject_box(),
                             cam_err,
@@ -1291,6 +1318,21 @@ mod tests {
                 .phone_rtc_reset_identity
         );
         assert!(Cli::try_parse_from(["tracker", "run", "--phone-rtc-reset-identity"]).is_err());
+    }
+
+    #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+    #[test]
+    fn only_a_paired_phone_host_announces_itself() {
+        assert!(phone_rtc_announces(&run_args(&["--source", "phone-rtc"])));
+        for off in [
+            &["--source", "phone-rtc", "--phone-rtc-no-announce"][..],
+            &["--source", "phone-rtc", "--phone-rtc-selftest"],
+            &["--source", "synthetic"],
+            &["--source", "webcam"],
+            &["--source", "phone-yuv"],
+        ] {
+            assert!(!phone_rtc_announces(&run_args(off)), "{off:?}");
+        }
     }
 
     #[test]

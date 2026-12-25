@@ -1,7 +1,8 @@
 # TAFF Tracker in Rust: design, latency budget and how to run it
 
 This file was asked for with the rewrite, so it lives under `rust/` next to the code it
-describes (AGENTS.md otherwise asks for no new Markdown files).
+describes. "The Python host" below means the earlier implementation, which is no longer in this
+repository.
 
 Everything below marks numbers as **measured** (run here, with the command given) or
 **estimate** (not run on your hardware yet). Nothing estimated is presented as measured.
@@ -19,8 +20,9 @@ Two crates in one Cargo workspace:
 The firmware is unchanged. The Rust host speaks the exact v2 protocol: 200 packets are
 compared byte for byte against the Python `encode_packet_v2` in `tests/golden.rs`.
 
-Scope: the Rust host never sets the relay bit (auto-fire) or the laser bit. The firmware
-still lights the lamp from `FLAG_TARGET_ACQUIRED` when the tracker locks.
+Scope: the Rust host never sets the relay bit (auto-fire). The laser bit stays off unless you
+pass `--laser lock` or `--laser always`. The firmware still lights the lamp from
+`FLAG_TARGET_ACQUIRED` when the tracker locks.
 
 ## 2. What to expect on your PC
 
@@ -52,8 +54,7 @@ its end-to-end row are an assumption for the webcam until you run the LED test (
 2. Get the branch and run the tests:
    ```powershell
    cd C:\path\to\TaffTracker
-   git fetch origin
-   git checkout rust/rewrite-20261213
+   git pull
    cd rust
    cargo test
    ```
@@ -268,7 +269,7 @@ vision rate above), a host path in single milliseconds, and predicted aim.
 | item | state |
 |---|---|
 | Unit tests: protocol, geometry, aim point, IMM, gimbal estimator, association, decode, preprocess, clock mapping, phone wire formats, config loading | done, `cargo test` |
-| Golden tests against the Python code: packets, state flags, aim point, One Euro, TAFFYUV1 and TAFFIMU1 bytes | done, regenerate with `python3 rust/tools/gen_golden.py > rust/taff-core/tests/golden.json` |
+| Golden tests against the Python code: packets, state flags, aim point, One Euro, TAFFYUV1 and TAFFIMU1 bytes | done, `golden.json` is frozen (its generator needed the Python host) |
 | Benchmarks | done, `cargo bench -p taff-core` |
 | Closed-loop simulator with tuned defaults | done |
 | CI on Linux and Windows: fmt, clippy with warnings as errors, tests, bench build, GPU+webcam release build, latency smoke test | done, `.github/workflows/rust.yml` |

@@ -14,7 +14,7 @@ onnx = ["dep:ort", "dep:libloading"]
 webcam = ["dep:nokhwa"]
 # TaffCam H.264 over local WebRTC: negotiation, geometry and session logic. Camera-only.
 phone-rtc = ["dep:serde_json"]
-# The phone-rtc media receiver on GStreamer webrtcbin (needs GStreamer 1.22+ with dev files).
+# The phone-rtc media receiver on GStreamer webrtcbin (needs GStreamer 1.28.5+ with dev files).
 phone-rtc-gst = [
     "phone-rtc",
     "dep:gstreamer",
@@ -28,6 +28,7 @@ phone-rtc-ws = [
     "phone-rtc",
     "dep:base64",
     "dep:getrandom",
+    "dep:mdns-sd",
     "dep:mio",
     "dep:rcgen",
     "dep:ring",
@@ -57,6 +58,8 @@ gstreamer-video = { version = "0.23", optional = true }
 gstreamer-webrtc = { version = "0.23", optional = true }
 base64 = { version = "0.22", optional = true }
 getrandom = { version = "0.2", optional = true }
+# Announces the signalling port over DNS-SD (phone_rtc/announce.rs). 0.23.1 declares rust-version 1.71.
+mdns-sd = { version = "=0.23.1", optional = true, default-features = false }
 # Waits for a session's socket and its outbound queue together; std cannot (phone_rtc/signalling.rs).
 mio = { version = "1.2", optional = true, default-features = false, features = ["net", "os-poll"] }
 # Pinned for rust-version 1.82 and x86_64-pc-windows-gnu (ring, no aws-lc-rs/tokio).

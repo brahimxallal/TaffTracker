@@ -1,5 +1,5 @@
-//! Golden vectors from the Python host (`rust/tools/gen_golden.py`).
-//! Regenerate with: `python rust/tools/gen_golden.py > rust/taff-core/tests/golden.json`
+//! Golden vectors recorded from the earlier Python host. That host is no longer in the
+//! repository, so `golden.json` is the frozen reference.
 
 use serde_json::Value;
 use taff_core::one_euro::OneEuro2;
