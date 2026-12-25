@@ -1,22 +1,19 @@
-//! 100 Hz critically-damped C² trajectory generator and UDP/serial packet pacer.
+//! 100 Hz critically-damped C² trajectory generator, inverse-play backlash
+//! pre-charger, and UDP/serial packet pacer.
 //!
 //! Why this exists:
-//! * iPhone Safari WebRTC H.264 delivers frames in uneven ~22 ms / ~10 ms pairs
-//!   (plus occasional 40–60 ms Wi-Fi bursts). Sending raw 60 Hz commands directly
-//!   causes uneven per-frame angle steps and large ESP32 `vel * dt_since`
-//!   extrapolation overshoots followed by snap-back reversals.
-//! * The ESP32 firmware has speed-dependent EMA cliffs (5 / 30 / 60 / 90 dps)
-//!   and a 0.15 deg dead-zone that causes stick-slip stepping at slow speeds.
-//!
-//! This pacer decouples vision timing from servo timing:
-//! * The vision thread updates the desired `(goal_pan, goal_tilt)` and smoothed
-//!   target velocity whenever a frame completes.
-//! * A dedicated 100 Hz (10 ms) clockwork thread integrates a critically-damped
-//!   Type-2 spring-damper with bounded velocity and acceleration, emits `C²`-smooth
-//!   angles at 100 Hz with `pan_vel = tilt_vel = 0` and `FLAG_FAST_MOTION` set
-//!   (constant ESP32 `alpha = 0.70`, `dz = 0.0`, zero extrapolation overshoot,
-//!   zero cliff flips), and feeds the actual transmitted `(t_ns, pan, tilt)`
-//!   back into `TrackerCore`'s `GimbalEstimator` so the IMM sees zero unmodeled lag.
+//! * Phone WebRTC H.264 delivers frames at 25–60 fps with jitter. Decoupling
+//!   vision frames from a 100 Hz (10 ms) clockwork servo thread emits C²-smooth
+//!   angles with `pan_vel = tilt_vel = 0` and `FLAG_FAST_MOTION` set (constant
+//!   ESP32 `alpha = 0.70`, `dz = 0.0`, zero extrapolation overshoot, zero
+//!   speed-cliff flips).
+//! * Hobby MG996R brass gears + internal potentiometer deadband exhibit ~2.1 deg
+//!   pan reversal dead-play under payload weight. A persistent inverse-play
+//!   operator (`gear_bias ∈ [-half_play, +half_play]`) rides the active gear
+//!   tooth and slews smoothly across the dead-play in ~35 ms on genuine
+//!   reversals (>0.22 deg pocket), while feeding the true *optical* angle `pos`
+//!   (not `pos + gear_bias`) back to `GimbalEstimator` so the IMM never sees
+//!   phantom gear-takeup velocity.
 //! * Watchdog safety: if no vision update arrives for `WATCHDOG_STALE_NS` (250 ms),
 //!   transmission pauses so the ESP32 hardware watchdog holds/homes and cuts the laser.
 
@@ -43,8 +40,10 @@ pub struct PacerConfig {
     pub hz: u32,
     pub invert_pan: bool,
     pub invert_tilt: bool,
-    pub pan_limit_deg: f64,
-    pub tilt_limit_deg: f64,
+    pub pan_min_deg: f64,
+    pub pan_max_deg: f64,
+    pub tilt_min_deg: f64,
+    pub tilt_max_deg: f64,
     pub wn_pan: f64,
     pub wn_tilt: f64,
     pub max_acc_pan_dpss: f64,
@@ -52,6 +51,18 @@ pub struct PacerConfig {
     pub max_vel_pan_dps: f64,
     pub max_vel_tilt_dps: f64,
     pub vel_ff_gain: f64,
+    /// Cap on bounded inter-frame goal extrapolation (s). Keep 0.0 because
+    /// `TrackerCore` already predicts to actuation time.
+    pub max_extrap_s: f64,
+    /// Half-width of persistent inverse-play gear backlash pre-charge (deg).
+    /// Total dead-play taken up on full reversal is `2 * half_play`.
+    pub backlash_half_pan_deg: f64,
+    pub backlash_half_tilt_deg: f64,
+    /// Minimum optical reversal movement (deg) before slewing across the gear teeth
+    /// so stationary pose micro-noise never chatters the backlash bias.
+    pub backlash_pocket_deg: f64,
+    /// Maximum slew rate (dps) of the inverse-play gear bias itself.
+    pub backlash_slew_dps: f64,
 }
 
 impl PacerConfig {
@@ -59,22 +70,34 @@ impl PacerConfig {
         hz: u32,
         invert_pan: bool,
         invert_tilt: bool,
-        pan_limit_deg: f64,
-        tilt_limit_deg: f64,
+        pan_min_deg: f64,
+        pan_max_deg: f64,
+        tilt_min_deg: f64,
+        tilt_max_deg: f64,
     ) -> Self {
         Self {
             hz: hz.clamp(20, 200),
             invert_pan,
             invert_tilt,
-            pan_limit_deg,
-            tilt_limit_deg,
-            wn_pan: 16.0,
-            wn_tilt: 13.0,
-            max_acc_pan_dpss: 380.0,
-            max_acc_tilt_dpss: 220.0,
-            max_vel_pan_dps: 115.0,
-            max_vel_tilt_dps: 65.0,
-            vel_ff_gain: 0.80,
+            pan_min_deg,
+            pan_max_deg,
+            tilt_min_deg,
+            tilt_max_deg,
+            // Critically-damped responsive C² follower (~20 ms lag, zero 4 Hz chatter).
+            wn_pan: 32.0,
+            wn_tilt: 26.0,
+            max_acc_pan_dpss: 950.0,
+            max_acc_tilt_dpss: 650.0,
+            max_vel_pan_dps: 170.0,
+            max_vel_tilt_dps: 100.0,
+            vel_ff_gain: 0.75,
+            max_extrap_s: 0.0,
+            // Inverse-play backlash pre-charge calibrated against live MG996R hysteresis
+            // with a 0.45 deg anti-chatter pocket so micro-noise never flips gear bias.
+            backlash_half_pan_deg: 0.70,
+            backlash_half_tilt_deg: 0.30,
+            backlash_pocket_deg: 0.45,
+            backlash_slew_dps: 85.0,
         }
     }
 }
@@ -107,40 +130,111 @@ struct AxisParams {
     ff: f64,
     max_vel: f64,
     max_acc: f64,
-    limit: f64,
+    min_deg: f64,
+    max_deg: f64,
+    half_play: f64,
+    pocket_deg: f64,
+    bl_slew_dps: f64,
 }
 
-/// Critically-damped Type-2 2nd-order axis follower with velocity and acceleration caps.
+/// Critically-damped Type-2 2nd-order axis follower with persistent inverse-play
+/// backlash pre-charge.
+///
+/// `pos` is the smooth *optical* gimbal angle fed back to `GimbalEstimator`;
+/// `wire_pos()` adds the bounded persistent `gear_bias` sent to the servo.
 #[derive(Clone, Copy, Debug, Default)]
 struct AxisState {
     pos: f64,
     vel: f64,
     goal_vel_sm: f64,
+    /// Persistent gear-tooth contact bias in `[-half_play, +half_play]`.
+    gear_bias: f64,
+    /// Active engagement direction (`-1`, `0`, `+1`) and reversal pocket anchor.
+    contact_dir: i8,
+    pocket_anchor: f64,
 }
 
 impl AxisState {
     fn update_goal_vel(&mut self, raw_vel: f64, max_vel: f64) {
         let clamped = raw_vel.clamp(-max_vel, max_vel);
-        // Soft deadband below 5 dps so stationary pose noise never feeds forward.
-        let soft = if clamped.abs() < 5.0 { clamped * (clamped.abs() / 5.0) } else { clamped };
-        self.goal_vel_sm = 0.70 * self.goal_vel_sm + 0.30 * soft;
+        // Soft deadband below 3.5 dps so stationary pose noise never feeds forward,
+        // while slow intentional swaying (6-15 dps) gets immediate feedforward.
+        let soft = if clamped.abs() < 3.5 { clamped * (clamped.abs() / 3.5) } else { clamped };
+        self.goal_vel_sm = 0.45 * self.goal_vel_sm + 0.55 * soft;
     }
 
     fn step(&mut self, goal: f64, dt: f64, p: AxisParams) {
+        let prev_pos = self.pos;
         let err = goal - self.pos;
-        if err.abs() < 0.08 && self.vel.abs() < 0.35 && self.goal_vel_sm.abs() < 0.5 {
+        if err.abs() < 0.05 && self.vel.abs() < 0.30 && self.goal_vel_sm.abs() < 0.4 {
             self.vel = 0.0;
-            return;
+        } else {
+            // Zero-overshoot smooth braking envelope:
+            // responsive linear gain near target smoothly capped by the exact
+            // kinematic stopping curve `sqrt(2 * 0.72 * max_acc * |err|)` for large steps.
+            let kp = (p.wn * 0.85).min(0.38 / dt);
+            let linear_v = kp * err.abs();
+            let brake_v = (2.0 * 0.72 * p.max_acc * err.abs()).sqrt();
+            let v_track = err.signum() * linear_v.min(brake_v);
+            let v_des = (v_track + p.ff * self.goal_vel_sm).clamp(-p.max_vel, p.max_vel);
+            let braking = (v_des - self.vel) * self.vel < 0.0 || v_des.abs() < self.vel.abs();
+            let alpha = if braking { 1.0 } else { 1.0 - (-2.4 * p.wn * dt).exp() };
+            let dv_des = (v_des - self.vel) * alpha;
+            let max_dv = p.max_acc * dt;
+            self.vel = (self.vel + dv_des.clamp(-max_dv, max_dv)).clamp(-p.max_vel, p.max_vel);
+            self.pos = (self.pos + self.vel * dt).clamp(p.min_deg, p.max_deg);
         }
-        let acc = (p.wn * p.wn * err + 2.0 * p.wn * (p.ff * self.goal_vel_sm - self.vel))
-            .clamp(-p.max_acc, p.max_acc);
-        self.vel = (self.vel + acc * dt).clamp(-p.max_vel, p.max_vel);
-        self.pos = (self.pos + self.vel * dt).clamp(-p.limit, p.limit);
+
+        // Update persistent inverse-play gear bias ONLY after optical motion exits
+        // the anti-chatter reversal pocket, slewing smoothly onto the opposing tooth face.
+        if p.half_play > 0.0 {
+            let dpos = self.pos - prev_pos;
+            if self.contact_dir == 0 {
+                let disp = self.pos - self.pocket_anchor;
+                if disp.abs() >= p.pocket_deg {
+                    self.contact_dir = if disp > 0.0 { 1 } else { -1 };
+                    self.pocket_anchor = self.pos;
+                }
+            } else if self.contact_dir > 0 {
+                if self.pos > self.pocket_anchor {
+                    self.pocket_anchor = self.pos;
+                } else if self.pocket_anchor - self.pos >= p.pocket_deg {
+                    self.contact_dir = -1;
+                    self.pocket_anchor = self.pos;
+                }
+            } else if self.pos < self.pocket_anchor {
+                self.pocket_anchor = self.pos;
+            } else if self.pos - self.pocket_anchor >= p.pocket_deg {
+                self.contact_dir = 1;
+                self.pocket_anchor = self.pos;
+            }
+
+            if self.contact_dir != 0 {
+                let target_bias = f64::from(self.contact_dir) * p.half_play;
+                let diff = target_bias - self.gear_bias;
+                if diff.abs() > 1e-4 {
+                    // Drive across gear play smoothly at up to `bl_slew_dps` while
+                    // motion continues in the engaged direction (or finishing take-up).
+                    let max_step = p.bl_slew_dps * dt;
+                    let step = diff.clamp(-max_step, max_step);
+                    // Only slew if actively engaged (moving in contact_dir or already mid-takeup).
+                    if dpos * f64::from(self.contact_dir) >= -1e-4 {
+                        self.gear_bias = (self.gear_bias + step).clamp(-p.half_play, p.half_play);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn wire_pos(&self, min_deg: f64, max_deg: f64) -> f64 {
+        (self.pos + self.gear_bias).clamp(min_deg, max_deg)
     }
 }
 
 struct Shared {
     goal: Option<PacerGoal>,
+    limits: (f64, f64, f64, f64),
     sent: VecDeque<(i64, f64, f64)>,
     snap: PacerSnapshot,
 }
@@ -155,6 +249,7 @@ impl ServoPacer {
     pub fn spawn(cfg: PacerConfig, mut sink: Box<dyn Sink + Send>) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             goal: None,
+            limits: (cfg.pan_min_deg, cfg.pan_max_deg, cfg.tilt_min_deg, cfg.tilt_max_deg),
             sent: VecDeque::with_capacity(SENT_HISTORY_CAP),
             snap: PacerSnapshot::default(),
         }));
@@ -193,15 +288,16 @@ impl ServoPacer {
                     }
                     next_tick += period;
 
-                    let goal = {
+                    let (goal, lims) = {
                         let g = sh.lock().unwrap();
-                        g.goal
+                        (g.goal, g.limits)
                     };
                     let Some(g) = goal else {
                         continue;
                     };
                     let t_ns = now_ns();
-                    if t_ns.saturating_sub(g.updated_ns) > WATCHDOG_STALE_NS {
+                    let stale_ns = t_ns.saturating_sub(g.updated_ns);
+                    if stale_ns > WATCHDOG_STALE_NS {
                         // Vision stalled: decay internal velocity and stay silent so ESP32 watchdog acts.
                         pan.vel *= 0.8;
                         tilt.vel *= 0.8;
@@ -216,22 +312,37 @@ impl ServoPacer {
                         tilt.update_goal_vel(g.tilt_vel_dps, cfg.max_vel_tilt_dps);
                     }
 
+                    let extrap_s = (stale_ns.max(0) as f64 * 1e-9).min(cfg.max_extrap_s);
+                    let goal_pan = (g.pan_deg + pan.goal_vel_sm * extrap_s).clamp(lims.0, lims.1);
+                    let goal_tilt = (g.tilt_deg + tilt.goal_vel_sm * extrap_s).clamp(lims.2, lims.3);
+
                     let pan_p = AxisParams {
                         wn: cfg.wn_pan,
                         ff: cfg.vel_ff_gain,
                         max_vel: cfg.max_vel_pan_dps,
                         max_acc: cfg.max_acc_pan_dpss,
-                        limit: cfg.pan_limit_deg,
+                        min_deg: lims.0,
+                        max_deg: lims.1,
+                        half_play: cfg.backlash_half_pan_deg,
+                        pocket_deg: cfg.backlash_pocket_deg,
+                        bl_slew_dps: cfg.backlash_slew_dps,
                     };
                     let tilt_p = AxisParams {
                         wn: cfg.wn_tilt,
                         ff: cfg.vel_ff_gain,
                         max_vel: cfg.max_vel_tilt_dps,
                         max_acc: cfg.max_acc_tilt_dpss,
-                        limit: cfg.tilt_limit_deg,
+                        min_deg: lims.2,
+                        max_deg: lims.3,
+                        half_play: cfg.backlash_half_tilt_deg,
+                        pocket_deg: cfg.backlash_pocket_deg,
+                        bl_slew_dps: cfg.backlash_slew_dps,
                     };
-                    pan.step(g.pan_deg, dt, pan_p);
-                    tilt.step(g.tilt_deg, dt, tilt_p);
+                    pan.step(goal_pan, dt, pan_p);
+                    tilt.step(goal_tilt, dt, tilt_p);
+
+                    let wire_pan = pan.wire_pos(lims.0, lims.1);
+                    let wire_tilt = tilt.wire_pos(lims.2, lims.3);
 
                     seq = seq.wrapping_add(1);
                     let raw_ms = (t_ns.div_euclid(1_000_000) & 0xFFFF_FFFF) as u32;
@@ -250,8 +361,8 @@ impl ServoPacer {
                     let pkt = TrackingPacketV2 {
                         sequence: seq,
                         timestamp_ms: ts_ms,
-                        pan: clamp_i16(pan.pos * ps * 100.0),
-                        tilt: clamp_i16(tilt.pos * ts * 100.0),
+                        pan: clamp_i16(wire_pan * ps * 100.0),
+                        tilt: clamp_i16(wire_tilt * ts * 100.0),
                         pan_vel: 0,
                         tilt_vel: 0,
                         confidence: g.confidence,
@@ -266,6 +377,8 @@ impl ServoPacer {
                     if send_err {
                         lock.snap.send_errors += 1;
                     }
+                    // Expose true optical `pos` (not `wire_pos`) to GimbalEstimator so
+                    // gear-play take-up never injects phantom velocity into the IMM.
                     lock.snap.pan_deg = pan.pos;
                     lock.snap.tilt_deg = tilt.pos;
                     lock.snap.pan_vel_dps = pan.vel;
@@ -286,8 +399,14 @@ impl ServoPacer {
         lock.goal = Some(goal);
     }
 
-    /// Drain all `(t_ns, pan_deg, tilt_deg)` commands transmitted since the last call
-    /// so `TrackerCore`'s `GimbalEstimator` stays locked to the real smoothed trajectory.
+    /// Update asymmetric physical limits learned online by `OnlineMountCal`.
+    pub fn set_limits(&self, pan_min: f64, pan_max: f64, tilt_min: f64, tilt_max: f64) {
+        let mut lock = self.shared.lock().unwrap();
+        lock.limits = (pan_min, pan_max, tilt_min, tilt_max);
+    }
+
+    /// Drain all `(t_ns, pan_deg, tilt_deg)` optical commands transmitted since the last call
+    /// so `TrackerCore`'s `GimbalEstimator` stays locked to the real optical trajectory.
     pub fn drain_sent(&self, out: &mut Vec<(i64, f64, f64)>) {
         out.clear();
         let mut lock = self.shared.lock().unwrap();
@@ -322,18 +441,88 @@ mod tests {
         let dt = 0.01;
         let mut prev_v = 0.0;
         let mut max_pos = 0.0f64;
-        let p = AxisParams { wn: 16.0, ff: 0.80, max_vel: 115.0, max_acc: 380.0, limit: 110.0 };
-        for _ in 0..120 {
+        let p = AxisParams {
+            wn: 32.0,
+            ff: 0.75,
+            max_vel: 170.0,
+            max_acc: 950.0,
+            min_deg: -105.0,
+            max_deg: 60.0,
+            half_play: 0.70,
+            pocket_deg: 0.45,
+            bl_slew_dps: 85.0,
+        };
+        for _ in 0..85 {
             ax.step(20.0, dt, p);
             let acc = (ax.vel - prev_v) / dt;
-            assert!(acc.abs() <= 380.0 + 1e-6, "accel exceeded cap: {acc}");
-            assert!(ax.vel.abs() <= 115.0 + 1e-6, "vel exceeded cap: {}", ax.vel);
+            assert!(acc.abs() <= 950.0 + 1e-6, "accel exceeded cap: {acc}");
+            assert!(ax.vel.abs() <= 170.0 + 1e-6, "vel exceeded cap: {}", ax.vel);
             prev_v = ax.vel;
             max_pos = max_pos.max(ax.pos);
         }
-        assert!((ax.pos - 20.0).abs() < 0.1, "did not settle: {}", ax.pos);
-        assert!(max_pos <= 20.1, "overshot: {max_pos}");
+        assert!((ax.pos - 20.0).abs() < 0.08, "did not settle: {}", ax.pos);
+        assert!(max_pos <= 20.05, "overshot: {max_pos}");
         assert_eq!(ax.vel, 0.0, "settled velocity should snap cleanly to zero");
+        assert!((ax.gear_bias - 0.70).abs() < 1e-3, "gear bias engaged on + tooth: {}", ax.gear_bias);
+    }
+
+    #[test]
+    fn inverse_play_cancels_physical_gear_backlash_without_stationary_chatter() {
+        // Simulate a physical MG996R gear with +-1.05 deg dead-play (2.10 deg total).
+        let phys_half_play = 1.05;
+        let dt = 0.01;
+        let p = AxisParams {
+            wn: 32.0,
+            ff: 0.75,
+            max_vel: 170.0,
+            max_acc: 950.0,
+            min_deg: -105.0,
+            max_deg: 60.0,
+            half_play: 0.70,
+            pocket_deg: 0.45,
+            bl_slew_dps: 85.0,
+        };
+        let step_play = |shaft: f64, gear: &mut f64| {
+            if shaft - *gear > phys_half_play {
+                *gear = shaft - phys_half_play;
+            } else if *gear - shaft > phys_half_play {
+                *gear = shaft + phys_half_play;
+            }
+        };
+
+        // 1. Move right to +12 deg, hold with +-0.10 deg stationary pose jitter -> zero bias flips!
+        let mut ax = AxisState::default();
+        let mut gear = 0.0f64;
+        for _ in 0..80 {
+            ax.step(12.0, dt, p);
+            step_play(ax.wire_pos(-105.0, 60.0), &mut gear);
+        }
+        let bias_before_jitter = ax.gear_bias;
+        for k in 0..60 {
+            let jitter = if k % 4 < 2 { 0.10 } else { -0.10 };
+            ax.step(12.0 + jitter, dt, p);
+            step_play(ax.wire_pos(-105.0, 60.0), &mut gear);
+            assert!(
+                (ax.gear_bias - bias_before_jitter).abs() < 1e-6,
+                "stationary jitter must not flip backlash bias: {} vs {}",
+                ax.gear_bias,
+                bias_before_jitter
+            );
+        }
+
+        // 2. Now reverse left gently by 2.0 deg (to +10.0 deg) and check physical gear breakaway time!
+        let gear_start = gear;
+        let mut breakaway_ms = None;
+        for step in 1..=60 {
+            ax.step(10.0, dt, p);
+            step_play(ax.wire_pos(-105.0, 60.0), &mut gear);
+            if breakaway_ms.is_none() && (gear_start - gear) >= 0.30 {
+                breakaway_ms = Some(step * 10);
+            }
+        }
+        let ms = breakaway_ms.expect("physical gear should break away promptly on 2 deg reversal");
+        assert!(ms <= 110, "expected <=110 ms reversal breakaway, took {ms} ms");
+        assert!((gear - 10.0).abs() < 0.40, "physical gear settled close to 10.0 deg: {gear:.2}");
     }
 
     #[test]
@@ -349,7 +538,7 @@ mod tests {
             }
         }
         let log = Arc::new(Mutex::new(Vec::new()));
-        let cfg = PacerConfig::for_gimbal(100, true, true, 110.0, 73.0);
+        let cfg = PacerConfig::for_gimbal(100, true, true, -105.0, 60.0, -49.0, 73.0);
         let mut pacer = ServoPacer::spawn(cfg, Box::new(RecordSink(log.clone())));
         pacer.update(PacerGoal {
             pan_deg: 15.0,

@@ -18,6 +18,12 @@ pub struct AutoCtlConfig {
     pub tilt_sign: f64,
     pub pan_limit_deg: f64,
     pub tilt_limit_deg: f64,
+    /// Optional asymmetric physical pan bounds (deg, internal frame).
+    pub pan_min_deg: Option<f64>,
+    pub pan_max_deg: Option<f64>,
+    /// Optional asymmetric physical tilt bounds (deg, internal frame).
+    pub tilt_min_deg: Option<f64>,
+    pub tilt_max_deg: Option<f64>,
     pub kp_far: f64,
     pub kp_near: f64,
     pub kd: f64,
@@ -38,6 +44,10 @@ impl Default for AutoCtlConfig {
             tilt_sign: -1.0,
             pan_limit_deg: 110.0,
             tilt_limit_deg: 73.0,
+            pan_min_deg: None,
+            pan_max_deg: None,
+            tilt_min_deg: None,
+            tilt_max_deg: None,
             kp_far: 2.6,
             kp_near: 1.0,
             kd: 0.2,
@@ -89,6 +99,28 @@ pub struct AutoController {
 
 fn clampf(v: f64, lim: f64) -> f64 {
     v.clamp(-lim, lim)
+}
+
+fn axis_bounds_ctl(min_opt: Option<f64>, max_opt: Option<f64>, sym: f64, sign: f64) -> (f64, f64) {
+    let lo_i = min_opt.unwrap_or(-sym).max(-sym);
+    let hi_i = max_opt.unwrap_or(sym).min(sym);
+    let a = lo_i * sign;
+    let b = hi_i * sign;
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn clamp_pan_ctl(c: &AutoCtlConfig, v: f64) -> f64 {
+    let (lo, hi) = axis_bounds_ctl(c.pan_min_deg, c.pan_max_deg, c.pan_limit_deg, c.pan_sign);
+    v.clamp(lo, hi)
+}
+
+fn clamp_tilt_ctl(c: &AutoCtlConfig, v: f64) -> f64 {
+    let (lo, hi) = axis_bounds_ctl(c.tilt_min_deg, c.tilt_max_deg, c.tilt_limit_deg, c.tilt_sign);
+    v.clamp(lo, hi)
 }
 
 fn slew_toward(current: f64, desired: f64, max_delta: f64) -> f64 {
@@ -171,7 +203,7 @@ impl AutoController {
                 self.integral.1 *= decay;
             }
         }
-        self.integral = (clampf(self.integral.0, c.pan_limit_deg), clampf(self.integral.1, c.tilt_limit_deg));
+        self.integral = (clamp_pan_ctl(c, self.integral.0), clamp_tilt_ctl(c, self.integral.1));
         self.integral
     }
 
@@ -187,10 +219,8 @@ impl AutoController {
         let dt = self.dt(t_ns, fallback_dt_s);
         match input {
             AutoInput::Projected { pan_deg, tilt_deg } => {
-                let target = (
-                    clampf(pan_deg * c.pan_sign, c.pan_limit_deg),
-                    clampf(tilt_deg * c.tilt_sign, c.tilt_limit_deg),
-                );
+                let target =
+                    (clamp_pan_ctl(c, pan_deg * c.pan_sign), clamp_tilt_ctl(c, tilt_deg * c.tilt_sign));
                 let cur = self.command();
                 // Ease into the deadband and cap single-frame step fraction at ~30/s
                 // bandwidth instead of a 1-frame deadbeat jump, preserving phase margin
@@ -223,8 +253,7 @@ impl AutoController {
                 self.search_started_ns = None;
                 let cmd = self.track(c, ep, et, dt);
                 let cmd = self.limit(cmd, dt, c.command_slew_limit_dps);
-                self.last_known =
-                    Some((clampf(cmd.0 + ep, c.pan_limit_deg), clampf(cmd.1 + et, c.tilt_limit_deg)));
+                self.last_known = Some((clamp_pan_ctl(c, cmd.0 + ep), clamp_tilt_ctl(c, cmd.1 + et)));
                 (cmd, AutoPhase::Tracking)
             }
             AutoInput::Hold => {
@@ -267,7 +296,7 @@ impl AutoController {
                     dp += r * ph.sin();
                     dtl += r * s.tilt_amplitude_ratio * (ph * 0.5).sin();
                 }
-                let desired = (clampf(dp, c.pan_limit_deg), clampf(dtl, c.tilt_limit_deg));
+                let desired = (clamp_pan_ctl(c, dp), clamp_tilt_ctl(c, dtl));
                 let next =
                     (slew_toward(cur.0, desired.0, max_delta), slew_toward(cur.1, desired.1, max_delta));
                 (self.limit(next, dt, c.command_slew_limit_dps), AutoPhase::Searching)
