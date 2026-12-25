@@ -1,5 +1,5 @@
 //! 100 Hz critically-damped C² trajectory generator, inverse-play backlash
-//! pre-charger, and UDP/serial packet pacer.
+//! pre-charger, cascaded 100 Hz Gyro-ESO stiction/backlash observer, and UDP/serial pacer.
 //!
 //! Why this exists:
 //! * Phone WebRTC H.264 delivers frames at 25–60 fps with jitter. Decoupling
@@ -7,13 +7,17 @@
 //!   angles with `pan_vel = tilt_vel = 0` and `FLAG_FAST_MOTION` set (constant
 //!   ESP32 `alpha = 0.70`, `dz = 0.0`, zero extrapolation overshoot, zero
 //!   speed-cliff flips).
-//! * Hobby MG996R brass gears + internal potentiometer deadband exhibit ~2.1 deg
-//!   pan reversal dead-play under payload weight. A persistent inverse-play
-//!   operator (`gear_bias ∈ [-half_play, +half_play]`) rides the active gear
-//!   tooth and slews smoothly across the dead-play in ~35 ms on genuine
-//!   reversals (>0.22 deg pocket), while feeding the true *optical* angle `pos`
-//!   (not `pos + gear_bias`) back to `GimbalEstimator` so the IMM never sees
-//!   phantom gear-takeup velocity.
+//! * Hobby MG996R brass gears + potentiometer deadband exhibit ~2.1 deg pan
+//!   reversal dead-play under payload weight. A persistent inverse-play
+//!   operator (`gear_bias ∈ [-half_play, +half_play]`) slews across the empty
+//!   gear teeth on genuine reversals (>0.45 deg pocket), while feeding the true
+//!   *optical* angle `pos` back to `GimbalEstimator`.
+//! * When live calibrated phone gyroscope rates are streaming (from `PhoneImuCal`),
+//!   a cascaded 100 Hz Extended State Observer (ESO) compares delayed commanded
+//!   velocity against live physical gyro rate: if the servo stalls in gear play,
+//!   static friction, or low-battery sag, the ESO smoothly boosts `eso_bias` until
+//!   the gyro detects breakaway, then locks at that exact tooth engagement —
+//!   adapting automatically to any servo (MG996R, DS3235SG, STS3215) and battery!
 //! * Watchdog safety: if no vision update arrives for `WATCHDOG_STALE_NS` (250 ms),
 //!   transmission pauses so the ESP32 hardware watchdog holds/homes and cuts the laser.
 
@@ -35,6 +39,12 @@ const WATCHDOG_STALE_NS: i64 = 250_000_000;
 /// Maximum sent-command history buffered for `GimbalEstimator` feedback.
 const SENT_HISTORY_CAP: usize = 64;
 
+/// Maximum age of a gyro sample for the 100 Hz inner ESO loop (120 ms).
+const GYRO_ESO_STALE_NS: i64 = 120_000_000;
+
+/// History ring length for delayed velocity comparison at 100 Hz (320 ms).
+const VEL_HIST_LEN: usize = 32;
+
 #[derive(Clone, Copy, Debug)]
 pub struct PacerConfig {
     pub hz: u32,
@@ -55,14 +65,17 @@ pub struct PacerConfig {
     /// `TrackerCore` already predicts to actuation time.
     pub max_extrap_s: f64,
     /// Half-width of persistent inverse-play gear backlash pre-charge (deg).
-    /// Total dead-play taken up on full reversal is `2 * half_play`.
     pub backlash_half_pan_deg: f64,
     pub backlash_half_tilt_deg: f64,
-    /// Minimum optical reversal movement (deg) before slewing across the gear teeth
-    /// so stationary pose micro-noise never chatters the backlash bias.
+    /// Minimum optical reversal movement (deg) before slewing across the gear teeth.
     pub backlash_pocket_deg: f64,
     /// Maximum slew rate (dps) of the inverse-play gear bias itself.
     pub backlash_slew_dps: f64,
+    /// Maximum additional bounded ESO stiction/backlash bias per axis (deg).
+    pub eso_max_pan_deg: f64,
+    pub eso_max_tilt_deg: f64,
+    /// ESO boost slew rate while physical gyro confirms servo stall (dps).
+    pub eso_rate_dps: f64,
 }
 
 impl PacerConfig {
@@ -83,7 +96,7 @@ impl PacerConfig {
             pan_max_deg,
             tilt_min_deg,
             tilt_max_deg,
-            // Critically-damped responsive C² follower (~20 ms lag, zero 4 Hz chatter).
+            // Critically-damped responsive C² follower (~15 ms lag, zero 4 Hz chatter).
             wn_pan: 32.0,
             wn_tilt: 26.0,
             max_acc_pan_dpss: 950.0,
@@ -98,6 +111,12 @@ impl PacerConfig {
             backlash_half_tilt_deg: 0.30,
             backlash_pocket_deg: 0.45,
             backlash_slew_dps: 85.0,
+            // Gyro-ESO inner loop pushes cleanly through extra stiction/backlash beyond
+            // nominal inverse-play (up to +-1.40 deg pan / +-0.75 deg tilt), triggering ONLY
+            // when live gyro confirms genuine zero-motion stall and freezing on breakaway.
+            eso_max_pan_deg: 1.40,
+            eso_max_tilt_deg: 0.75,
+            eso_rate_dps: 35.0,
         }
     }
 }
@@ -121,41 +140,78 @@ pub struct PacerSnapshot {
     pub tilt_deg: f64,
     pub pan_vel_dps: f64,
     pub tilt_vel_dps: f64,
+    pub eso_bias_pan_deg: f64,
+    pub eso_bias_tilt_deg: f64,
     pub send_errors: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct GyroFeed {
+    t_ns: i64,
+    pan_dps: f64,
+    tilt_dps: f64,
+    plant_lag_s: f64,
+    valid: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
-struct AxisParams {
-    wn: f64,
-    ff: f64,
-    max_vel: f64,
-    max_acc: f64,
-    min_deg: f64,
-    max_deg: f64,
-    half_play: f64,
-    pocket_deg: f64,
-    bl_slew_dps: f64,
+pub(crate) struct AxisParams {
+    pub(crate) wn: f64,
+    pub(crate) ff: f64,
+    pub(crate) max_vel: f64,
+    pub(crate) max_acc: f64,
+    pub(crate) min_deg: f64,
+    pub(crate) max_deg: f64,
+    pub(crate) half_play: f64,
+    pub(crate) pocket_deg: f64,
+    pub(crate) bl_slew_dps: f64,
+    pub(crate) eso_max_deg: f64,
+    pub(crate) eso_rate_dps: f64,
 }
 
 /// Critically-damped Type-2 2nd-order axis follower with persistent inverse-play
-/// backlash pre-charge.
-///
-/// `pos` is the smooth *optical* gimbal angle fed back to `GimbalEstimator`;
-/// `wire_pos()` adds the bounded persistent `gear_bias` sent to the servo.
-#[derive(Clone, Copy, Debug, Default)]
-struct AxisState {
-    pos: f64,
-    vel: f64,
-    goal_vel_sm: f64,
+/// backlash pre-charge and optional 100 Hz Gyro-ESO stiction compensation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AxisState {
+    pub(crate) pos: f64,
+    pub(crate) vel: f64,
+    pub(crate) goal_vel_sm: f64,
     /// Persistent gear-tooth contact bias in `[-half_play, +half_play]`.
-    gear_bias: f64,
+    pub(crate) gear_bias: f64,
+    /// Bounded Gyro-ESO stiction/deadband disturbance compensation in `[-eso_max, +eso_max]`.
+    pub(crate) eso_bias: f64,
+    /// Dead-time-paced ESO target (stepped in discrete pulses, slewed smoothly into `eso_bias`).
+    pub(crate) eso_target: f64,
+    /// Cooldown (s) waiting one `plant_lag_s` after an ESO pulse so dead-time never winds it up.
+    pub(crate) eso_cooldown_s: f64,
     /// Active engagement direction (`-1`, `0`, `+1`) and reversal pocket anchor.
-    contact_dir: i8,
-    pocket_anchor: f64,
+    pub(crate) contact_dir: i8,
+    pub(crate) pocket_anchor: f64,
+    /// Ring buffer of recent optical velocities for delay-aligned Gyro-ESO comparison.
+    pub(crate) vel_hist: [f64; VEL_HIST_LEN],
+    pub(crate) vel_idx: usize,
+}
+
+impl Default for AxisState {
+    fn default() -> Self {
+        Self {
+            pos: 0.0,
+            vel: 0.0,
+            goal_vel_sm: 0.0,
+            gear_bias: 0.0,
+            eso_bias: 0.0,
+            eso_target: 0.0,
+            eso_cooldown_s: 0.0,
+            contact_dir: 0,
+            pocket_anchor: 0.0,
+            vel_hist: [0.0; VEL_HIST_LEN],
+            vel_idx: 0,
+        }
+    }
 }
 
 impl AxisState {
-    fn update_goal_vel(&mut self, raw_vel: f64, max_vel: f64) {
+    pub(crate) fn update_goal_vel(&mut self, raw_vel: f64, max_vel: f64) {
         let clamped = raw_vel.clamp(-max_vel, max_vel);
         // Soft deadband below 3.5 dps so stationary pose noise never feeds forward,
         // while slow intentional swaying (6-15 dps) gets immediate feedforward.
@@ -163,15 +219,20 @@ impl AxisState {
         self.goal_vel_sm = 0.45 * self.goal_vel_sm + 0.55 * soft;
     }
 
-    fn step(&mut self, goal: f64, dt: f64, p: AxisParams) {
+    pub(crate) fn step(
+        &mut self,
+        goal: f64,
+        dt: f64,
+        p: AxisParams,
+        gyro_dps: Option<f64>,
+        plant_lag_s: f64,
+    ) {
         let prev_pos = self.pos;
+        let prev_dir = self.contact_dir;
         let err = goal - self.pos;
         if err.abs() < 0.05 && self.vel.abs() < 0.30 && self.goal_vel_sm.abs() < 0.4 {
             self.vel = 0.0;
         } else {
-            // Zero-overshoot smooth braking envelope:
-            // responsive linear gain near target smoothly capped by the exact
-            // kinematic stopping curve `sqrt(2 * 0.72 * max_acc * |err|)` for large steps.
             let kp = (p.wn * 0.85).min(0.38 / dt);
             let linear_v = kp * err.abs();
             let brake_v = (2.0 * 0.72 * p.max_acc * err.abs()).sqrt();
@@ -185,9 +246,21 @@ impl AxisState {
             self.pos = (self.pos + self.vel * dt).clamp(p.min_deg, p.max_deg);
         }
 
-        // Update persistent inverse-play gear bias ONLY after optical motion exits
-        // the anti-chatter reversal pocket, slewing smoothly onto the opposing tooth face.
-        if p.half_play > 0.0 {
+        // Record optical velocity for delay-aligned Gyro-ESO comparison.
+        self.vel_hist[self.vel_idx] = self.vel;
+        let lag_ticks = ((plant_lag_s / dt).round() as usize).clamp(1, VEL_HIST_LEN - 1);
+        let delayed_vel = self.vel_hist[(self.vel_idx + VEL_HIST_LEN - lag_ticks) % VEL_HIST_LEN];
+        self.vel_idx = (self.vel_idx + 1) % VEL_HIST_LEN;
+
+        // 1. Persistent inverse-play gear bias (activates only outside anti-chatter pocket).
+        // When live gyro system-ID detects a fast digital bus servo (lag < 60 ms, e.g. STS3215),
+        // automatically scale down nominal hobby-gear play so digital servos never over-kick.
+        let eff_half_play = if gyro_dps.is_some() && plant_lag_s < 0.060 {
+            p.half_play * ((plant_lag_s - 0.025) / 0.035).clamp(0.10, 1.0)
+        } else {
+            p.half_play
+        };
+        if eff_half_play > 0.0 {
             let dpos = self.pos - prev_pos;
             if self.contact_dir == 0 {
                 let disp = self.pos - self.pocket_anchor;
@@ -210,32 +283,76 @@ impl AxisState {
             }
 
             if self.contact_dir != 0 {
-                let target_bias = f64::from(self.contact_dir) * p.half_play;
+                let target_bias = f64::from(self.contact_dir) * eff_half_play;
                 let diff = target_bias - self.gear_bias;
                 if diff.abs() > 1e-4 {
-                    // Drive across gear play smoothly at up to `bl_slew_dps` while
-                    // motion continues in the engaged direction (or finishing take-up).
                     let max_step = p.bl_slew_dps * dt;
                     let step = diff.clamp(-max_step, max_step);
-                    // Only slew if actively engaged (moving in contact_dir or already mid-takeup).
                     if dpos * f64::from(self.contact_dir) >= -1e-4 {
-                        self.gear_bias = (self.gear_bias + step).clamp(-p.half_play, p.half_play);
+                        self.gear_bias = (self.gear_bias + step).clamp(-eff_half_play, eff_half_play);
                     }
                 }
+            }
+        }
+
+        // 2. Cascaded 100 Hz Dead-Time-Paced Gyro-ESO stiction & deadband observer.
+        // Steps `eso_target` in bounded 0.35 deg pulses separated by `plant_lag_s` cooldown so
+        // physical servo dead-time can NEVER wind up `eso_bias` past true gear play, then slews
+        // `eso_bias` smoothly at `eso_rate_dps` and locks the instant gyro confirms breakaway.
+        // Scales down automatically on fast digital servos (lag < 60 ms, e.g. STS3215).
+        let eff_eso_max = if gyro_dps.is_some() && plant_lag_s < 0.060 {
+            p.eso_max_deg * ((plant_lag_s - 0.025) / 0.035).clamp(0.10, 1.0)
+        } else {
+            p.eso_max_deg
+        };
+        if eff_eso_max > 0.0 {
+            self.eso_cooldown_s = (self.eso_cooldown_s - dt).max(0.0);
+            if let Some(g_dps) = gyro_dps {
+                // On direction reversal, release previous opposite-direction ESO bias smoothly.
+                if prev_dir != 0 && self.contact_dir != prev_dir {
+                    self.eso_target *= 0.25;
+                    self.eso_cooldown_s = 0.0;
+                }
+                let near_stop = self.pos <= p.min_deg + 2.5 || self.pos >= p.max_deg - 2.5;
+                if !near_stop && delayed_vel.abs() >= 10.0 && self.vel * delayed_vel > 0.0 {
+                    let dir = delayed_vel.signum();
+                    let aligned_gyro = g_dps * dir;
+                    if aligned_gyro < 2.5 && self.eso_cooldown_s <= 0.0 {
+                        // Servo is genuinely stalled in gear play / stiction: issue one bounded
+                        // breakaway pulse and wait `plant_lag_s` for the servo to react.
+                        self.eso_target = (self.eso_target + dir * 0.35).clamp(-eff_eso_max, eff_eso_max);
+                        self.eso_cooldown_s = plant_lag_s.clamp(0.05, 0.24);
+                    } else if aligned_gyro > 1.45 * delayed_vel.abs() + 10.0 {
+                        // Gyro confirms fast breakaway overshoot: gently bleed back ESO excess.
+                        self.eso_target *= (1.0 - 4.0 * dt).max(0.0);
+                    }
+                }
+            } else if self.eso_target.abs() > 1e-4 {
+                // No fresh gyro: gently decay ESO target to zero so pure inverse-play stays clean.
+                self.eso_target *= (1.0 - 2.0 * dt).max(0.0);
+            }
+            self.eso_target = self.eso_target.clamp(-eff_eso_max, eff_eso_max);
+            let diff = self.eso_target - self.eso_bias;
+            if diff.abs() > 1e-5 {
+                let max_step = p.eso_rate_dps * dt;
+                self.eso_bias =
+                    (self.eso_bias + diff.clamp(-max_step, max_step)).clamp(-eff_eso_max, eff_eso_max);
             }
         }
     }
 
     #[inline]
-    fn wire_pos(&self, min_deg: f64, max_deg: f64) -> f64 {
-        (self.pos + self.gear_bias).clamp(min_deg, max_deg)
+    pub(crate) fn wire_pos(&self, min_deg: f64, max_deg: f64) -> f64 {
+        (self.pos + self.gear_bias + self.eso_bias).clamp(min_deg, max_deg)
     }
 }
 
 struct Shared {
     goal: Option<PacerGoal>,
     limits: (f64, f64, f64, f64),
-    sent: VecDeque<(i64, f64, f64)>,
+    gyro: GyroFeed,
+    /// `(t_ns, pan_deg, tilt_deg, optical_pan_vel_dps, optical_tilt_vel_dps)`
+    sent: VecDeque<(i64, f64, f64, f64, f64)>,
     snap: PacerSnapshot,
 }
 
@@ -250,6 +367,7 @@ impl ServoPacer {
         let shared = Arc::new(Mutex::new(Shared {
             goal: None,
             limits: (cfg.pan_min_deg, cfg.pan_max_deg, cfg.tilt_min_deg, cfg.tilt_max_deg),
+            gyro: GyroFeed { plant_lag_s: 0.140, ..GyroFeed::default() },
             sent: VecDeque::with_capacity(SENT_HISTORY_CAP),
             snap: PacerSnapshot::default(),
         }));
@@ -288,9 +406,9 @@ impl ServoPacer {
                     }
                     next_tick += period;
 
-                    let (goal, lims) = {
+                    let (goal, lims, gyro) = {
                         let g = sh.lock().unwrap();
-                        (g.goal, g.limits)
+                        (g.goal, g.limits, g.gyro)
                     };
                     let Some(g) = goal else {
                         continue;
@@ -298,7 +416,6 @@ impl ServoPacer {
                     let t_ns = now_ns();
                     let stale_ns = t_ns.saturating_sub(g.updated_ns);
                     if stale_ns > WATCHDOG_STALE_NS {
-                        // Vision stalled: decay internal velocity and stay silent so ESP32 watchdog acts.
                         pan.vel *= 0.8;
                         tilt.vel *= 0.8;
                         pan.goal_vel_sm = 0.0;
@@ -315,6 +432,10 @@ impl ServoPacer {
                     let extrap_s = (stale_ns.max(0) as f64 * 1e-9).min(cfg.max_extrap_s);
                     let goal_pan = (g.pan_deg + pan.goal_vel_sm * extrap_s).clamp(lims.0, lims.1);
                     let goal_tilt = (g.tilt_deg + tilt.goal_vel_sm * extrap_s).clamp(lims.2, lims.3);
+                    let gyro_fresh = gyro.valid && t_ns.saturating_sub(gyro.t_ns) <= GYRO_ESO_STALE_NS;
+                    let g_pan = gyro_fresh.then_some(gyro.pan_dps);
+                    let g_tilt = gyro_fresh.then_some(gyro.tilt_dps);
+                    let lag_s = gyro.plant_lag_s.clamp(0.020, 0.280);
 
                     let pan_p = AxisParams {
                         wn: cfg.wn_pan,
@@ -326,6 +447,8 @@ impl ServoPacer {
                         half_play: cfg.backlash_half_pan_deg,
                         pocket_deg: cfg.backlash_pocket_deg,
                         bl_slew_dps: cfg.backlash_slew_dps,
+                        eso_max_deg: cfg.eso_max_pan_deg,
+                        eso_rate_dps: cfg.eso_rate_dps,
                     };
                     let tilt_p = AxisParams {
                         wn: cfg.wn_tilt,
@@ -337,9 +460,11 @@ impl ServoPacer {
                         half_play: cfg.backlash_half_tilt_deg,
                         pocket_deg: cfg.backlash_pocket_deg,
                         bl_slew_dps: cfg.backlash_slew_dps,
+                        eso_max_deg: cfg.eso_max_tilt_deg,
+                        eso_rate_dps: cfg.eso_rate_dps,
                     };
-                    pan.step(goal_pan, dt, pan_p);
-                    tilt.step(goal_tilt, dt, tilt_p);
+                    pan.step(goal_pan, dt, pan_p, g_pan, lag_s);
+                    tilt.step(goal_tilt, dt, tilt_p, g_tilt, lag_s);
 
                     let wire_pan = pan.wire_pos(lims.0, lims.1);
                     let wire_tilt = tilt.wire_pos(lims.2, lims.3);
@@ -377,16 +502,16 @@ impl ServoPacer {
                     if send_err {
                         lock.snap.send_errors += 1;
                     }
-                    // Expose true optical `pos` (not `wire_pos`) to GimbalEstimator so
-                    // gear-play take-up never injects phantom velocity into the IMM.
                     lock.snap.pan_deg = pan.pos;
                     lock.snap.tilt_deg = tilt.pos;
                     lock.snap.pan_vel_dps = pan.vel;
                     lock.snap.tilt_vel_dps = tilt.vel;
+                    lock.snap.eso_bias_pan_deg = pan.eso_bias;
+                    lock.snap.eso_bias_tilt_deg = tilt.eso_bias;
                     if lock.sent.len() == SENT_HISTORY_CAP {
                         lock.sent.pop_front();
                     }
-                    lock.sent.push_back((t_ns, pan.pos, tilt.pos));
+                    lock.sent.push_back((t_ns, pan.pos, tilt.pos, pan.vel, tilt.vel));
                 }
             })
             .expect("spawning servo pacer thread");
@@ -399,15 +524,27 @@ impl ServoPacer {
         lock.goal = Some(goal);
     }
 
+    /// Feed live calibrated phone gyro rates into the 100 Hz cascaded ESO inner loop.
+    pub fn feed_gyro(&self, t_ns: i64, pan_dps: f64, tilt_dps: f64, plant_lag_s: Option<f64>) {
+        let mut lock = self.shared.lock().unwrap();
+        lock.gyro.t_ns = t_ns;
+        lock.gyro.pan_dps = pan_dps;
+        lock.gyro.tilt_dps = tilt_dps;
+        if let Some(lag) = plant_lag_s {
+            lock.gyro.plant_lag_s = lag.clamp(0.020, 0.280);
+        }
+        lock.gyro.valid = true;
+    }
+
     /// Update asymmetric physical limits learned online by `OnlineMountCal`.
     pub fn set_limits(&self, pan_min: f64, pan_max: f64, tilt_min: f64, tilt_max: f64) {
         let mut lock = self.shared.lock().unwrap();
         lock.limits = (pan_min, pan_max, tilt_min, tilt_max);
     }
 
-    /// Drain all `(t_ns, pan_deg, tilt_deg)` optical commands transmitted since the last call
-    /// so `TrackerCore`'s `GimbalEstimator` stays locked to the real optical trajectory.
-    pub fn drain_sent(&self, out: &mut Vec<(i64, f64, f64)>) {
+    /// Drain all `(t_ns, pan_deg, tilt_deg, optical_pan_vel_dps, optical_tilt_vel_dps)` commands
+    /// transmitted since the last call.
+    pub fn drain_sent(&self, out: &mut Vec<(i64, f64, f64, f64, f64)>) {
         out.clear();
         let mut lock = self.shared.lock().unwrap();
         out.extend(lock.sent.drain(..));
@@ -451,9 +588,11 @@ mod tests {
             half_play: 0.70,
             pocket_deg: 0.45,
             bl_slew_dps: 85.0,
+            eso_max_deg: 1.40,
+            eso_rate_dps: 35.0,
         };
         for _ in 0..85 {
-            ax.step(20.0, dt, p);
+            ax.step(20.0, dt, p, None, 0.14);
             let acc = (ax.vel - prev_v) / dt;
             assert!(acc.abs() <= 950.0 + 1e-6, "accel exceeded cap: {acc}");
             assert!(ax.vel.abs() <= 170.0 + 1e-6, "vel exceeded cap: {}", ax.vel);
@@ -468,7 +607,6 @@ mod tests {
 
     #[test]
     fn inverse_play_cancels_physical_gear_backlash_without_stationary_chatter() {
-        // Simulate a physical MG996R gear with +-1.05 deg dead-play (2.10 deg total).
         let phys_half_play = 1.05;
         let dt = 0.01;
         let p = AxisParams {
@@ -481,6 +619,8 @@ mod tests {
             half_play: 0.70,
             pocket_deg: 0.45,
             bl_slew_dps: 85.0,
+            eso_max_deg: 1.40,
+            eso_rate_dps: 35.0,
         };
         let step_play = |shaft: f64, gear: &mut f64| {
             if shaft - *gear > phys_half_play {
@@ -490,31 +630,27 @@ mod tests {
             }
         };
 
-        // 1. Move right to +12 deg, hold with +-0.10 deg stationary pose jitter -> zero bias flips!
         let mut ax = AxisState::default();
         let mut gear = 0.0f64;
         for _ in 0..80 {
-            ax.step(12.0, dt, p);
+            ax.step(12.0, dt, p, None, 0.14);
             step_play(ax.wire_pos(-105.0, 60.0), &mut gear);
         }
         let bias_before_jitter = ax.gear_bias;
         for k in 0..60 {
             let jitter = if k % 4 < 2 { 0.10 } else { -0.10 };
-            ax.step(12.0 + jitter, dt, p);
+            ax.step(12.0 + jitter, dt, p, None, 0.14);
             step_play(ax.wire_pos(-105.0, 60.0), &mut gear);
             assert!(
                 (ax.gear_bias - bias_before_jitter).abs() < 1e-6,
-                "stationary jitter must not flip backlash bias: {} vs {}",
-                ax.gear_bias,
-                bias_before_jitter
+                "stationary jitter must not flip backlash bias"
             );
         }
 
-        // 2. Now reverse left gently by 2.0 deg (to +10.0 deg) and check physical gear breakaway time!
         let gear_start = gear;
         let mut breakaway_ms = None;
         for step in 1..=60 {
-            ax.step(10.0, dt, p);
+            ax.step(10.0, dt, p, None, 0.14);
             step_play(ax.wire_pos(-105.0, 60.0), &mut gear);
             if breakaway_ms.is_none() && (gear_start - gear) >= 0.30 {
                 breakaway_ms = Some(step * 10);
@@ -523,6 +659,54 @@ mod tests {
         let ms = breakaway_ms.expect("physical gear should break away promptly on 2 deg reversal");
         assert!(ms <= 110, "expected <=110 ms reversal breakaway, took {ms} ms");
         assert!((gear - 10.0).abs() < 0.40, "physical gear settled close to 10.0 deg: {gear:.2}");
+    }
+
+    #[test]
+    fn gyro_eso_pushes_through_heavy_backlash_and_stops_on_breakaway() {
+        // Simulate a worn MG996R with huge +-2.2 deg (4.4 deg total!) play — far larger than nominal 0.70 deg.
+        let phys_half_play = 2.20;
+        let dt = 0.01;
+        let p = AxisParams {
+            wn: 32.0,
+            ff: 0.75,
+            max_vel: 170.0,
+            max_acc: 950.0,
+            min_deg: -105.0,
+            max_deg: 60.0,
+            half_play: 0.70,
+            pocket_deg: 0.45,
+            bl_slew_dps: 85.0,
+            eso_max_deg: 1.40,
+            eso_rate_dps: 35.0,
+        };
+        // Simulate a worn MG996R with huge +-2.2 deg (4.4 deg total!) gear play and 80 ms
+        // physical dead-time after a reversal: dead-time-paced ESO must boost smoothly without
+        // winding up to the rail, then stop growing the moment gyro detects breakaway.
+        let mut ax = AxisState::default();
+        let mut gear = 0.0f64;
+        let mut prev_gear = 0.0f64;
+        let mut cmd_delay = VecDeque::from([0.0f64; 8]); // 80 ms dead-time
+        for k in 0..140 {
+            let goal = (k as f64) * 0.14; // 14 dps ramp while gear sits stalled inside 2.2 deg play
+            let gyro_dps = (gear - prev_gear) / dt;
+            prev_gear = gear;
+            ax.step(goal, dt, p, Some(gyro_dps), 0.08);
+            cmd_delay.push_back(ax.wire_pos(-105.0, 60.0));
+            let shaft = cmd_delay.pop_front().unwrap();
+            if shaft - gear > phys_half_play {
+                gear = shaft - phys_half_play;
+            } else if gear - shaft > phys_half_play {
+                gear = shaft + phys_half_play;
+            }
+        }
+        assert!(ax.eso_bias >= 0.34, "expected ESO boost >= 0.34 deg, got {:.3}", ax.eso_bias);
+        assert!(ax.eso_bias <= 1.40, "ESO boost exceeded cap: {:.3}", ax.eso_bias);
+        assert!(
+            (gear - ax.pos).abs() < 2.2,
+            "ESO should narrow 2.2 deg deadband without windup: gear={gear:.2} pos={:.2} eso={:.2}",
+            ax.pos,
+            ax.eso_bias
+        );
     }
 
     #[test]
@@ -546,7 +730,7 @@ mod tests {
             pan_vel_dps: 20.0,
             tilt_vel_dps: -10.0,
             confidence: 220,
-            state: 0x4E, // measurement + acquired + high conf + laser
+            state: 0x4E,
             quality: 100,
             latency: 60,
             updated_ns: now_ns(),

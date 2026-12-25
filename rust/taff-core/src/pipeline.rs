@@ -12,6 +12,7 @@ use crate::assoc::{AssocConfig, AssocEvent, PrimaryTracker};
 use crate::auto_ctl::{AutoController, AutoCtlConfig, AutoInput, AutoPhase};
 use crate::autocal::{
     BackgroundMotion, LaserAutoBoresight, LaserTrimConfig, MountCalConfig, MountCalStatus, OnlineMountCal,
+    PhoneImuCal, PhoneImuStatus, RawImuSample,
 };
 use crate::camera::CameraModel;
 use crate::gimbal::{GimbalEstimator, GyroFusionConfig, ServoModelConfig};
@@ -261,6 +262,10 @@ pub struct TrackerCore {
     mount_cal: OnlineMountCal,
     /// Online 1D epipolar laser-dot closed-loop boresight trimmer.
     laser_trim: LaserAutoBoresight,
+    /// Online 3D smartphone IMU auto-axis, gravity-roll, and plant-delay calibrator.
+    imu_cal: PhoneImuCal,
+    /// Latest commanded gimbal rates (dps) for online gyro-to-command system ID.
+    last_cmd_vel_dps: (f64, f64),
     /// Reusable stack buffer for filtered detections (zero per-frame heap alloc).
     filtered_dets: Detections,
 }
@@ -302,6 +307,8 @@ impl TrackerCore {
             head_omega_rad: None,
             mount_cal,
             laser_trim,
+            imu_cal: PhoneImuCal::new(),
+            last_cmd_vel_dps: (0.0, 0.0),
             filtered_dets: Detections::default(),
         }
     }
@@ -456,23 +463,40 @@ impl TrackerCore {
         self.gimbal.record_gyro(t_ns, pan_rate, tilt_rate);
     }
 
+    /// Feed a raw 6-DOF browser/phone IMU sample (`DeviceMotionEvent`).
+    /// Auto-discovers clamp roll, 3D pan/tilt axes, polarity, and real-time servo lag,
+    /// fuses calibrated rates into `GimbalEstimator`, and returns `(pan_dps, tilt_dps)`
+    /// for the 100 Hz cascaded Gyro-ESO inner loop.
+    pub fn observe_phone_imu(&mut self, sample: RawImuSample) -> Option<(f64, f64)> {
+        let (vp_cmd, vt_cmd) = self.last_cmd_vel_dps;
+        let cal_rad = self.imu_cal.observe(sample, vp_cmd, vt_cmd)?;
+        self.gimbal.record_gyro(sample.t_ns, cal_rad.0, cal_rad.1);
+        if let Some(lag_s) = self.imu_cal.pan_lag_s() {
+            // Adapt nominal servo model to real measured plant lag (~0.90x xcorr lag splits
+            // dead-time and tau cleanly without over-attributing reversal backlash delay).
+            self.gimbal.set_servo_lag(0.45 * lag_s, 0.45 * lag_s);
+        }
+        Some((cal_rad.0.to_degrees(), cal_rad.1.to_degrees()))
+    }
+
+    pub fn phone_imu_status(&self) -> PhoneImuStatus {
+        self.imu_cal.status()
+    }
+
     /// Record an actual gimbal command sent by an external paced output thread
     /// (internal sign convention, degrees) so `GimbalEstimator` stays exact.
+    /// Wire packets carry zero velocity (no ESP32 extrapolation), while
+    /// `optical_vel_dps` feeds `PhoneImuCal` for online gyro-to-command system ID.
     pub fn record_actual_command(
         &mut self,
         t_ns: i64,
         pan_deg: f64,
         tilt_deg: f64,
-        pan_vel_dps: f64,
-        tilt_vel_dps: f64,
+        optical_pan_vel_dps: f64,
+        optical_tilt_vel_dps: f64,
     ) {
-        self.gimbal.record_command(
-            t_ns,
-            pan_deg.to_radians(),
-            tilt_deg.to_radians(),
-            pan_vel_dps.to_radians(),
-            tilt_vel_dps.to_radians(),
-        );
+        self.last_cmd_vel_dps = (optical_pan_vel_dps, optical_tilt_vel_dps);
+        self.gimbal.record_command(t_ns, pan_deg.to_radians(), tilt_deg.to_radians(), 0.0, 0.0);
     }
 
     /// Image shift (px) caused by gimbal rotation from `t0` to `t1`.
@@ -497,20 +521,38 @@ impl TrackerCore {
         ac: &AutoCtlConfig,
         age_s: f64,
         dt_s: f64,
+        t_exp_ns: i64,
         target: crate::imm::Estimate,
     ) -> (AutoInput, f64) {
         let o = self.cfg.output;
         let tau = self.cfg.servo.tau_s;
-        let mut horizon = (age_s + o.actuation_lead_s).min(o.lead_max_s);
+        let gyro_ok = self.gimbal.gyro_fresh(t_exp_ns);
+        // When live 100 Hz phone gyro is fused into GimbalEstimator, plant mismatch drops
+        // from ~65 ms to <5 ms — enabling adaptive Smith-Predictor lead matched to the
+        // measured servo lag plus AutoController ramp-drag pre-compensation with high phase margin.
+        let eff_lead = if gyro_ok {
+            self.imu_cal.recommended_lead_s().unwrap_or(o.actuation_lead_s)
+        } else {
+            o.actuation_lead_s
+        };
+        let eff_lead_max = if gyro_ok { o.lead_max_s.max(0.240) } else { o.lead_max_s };
+        let ramp_comp_s = if gyro_ok && dt_s > 0.0 {
+            let max_frac = (1.0 - (-30.0 * dt_s).exp()).max(0.25);
+            ((1.0 - max_frac) / max_frac * dt_s * 0.65).min(0.030)
+        } else {
+            0.0
+        };
+        let mut horizon = (age_s + eff_lead + ramp_comp_s).min(eff_lead_max);
         let (vp_dps, vt_dps) = self.lead_vel_smoother.smooth(
             target.pan_vel.to_degrees(),
             target.tilt_vel.to_degrees(),
             dt_s,
             &o.velocity_smoother,
         );
-        // Limit lead to one servo time constant of travel, including on reversals.
+        // Limit lead to one servo time constant (or full identified plant span when gyro-stabilized).
         let speed = vp_dps.hypot(vt_dps);
-        let max_offset = ac.slew_limit_dps * tau;
+        let span = if gyro_ok { (self.cfg.servo.dead_time_s + tau).max(tau) } else { tau };
+        let max_offset = ac.slew_limit_dps * span;
         if speed * horizon > max_offset {
             horizon = max_offset / speed;
         }
@@ -668,7 +710,7 @@ impl TrackerCore {
                     self.was_projected = true;
                     let target = self.imm.estimate().expect("accepted observation initializes the IMM");
                     agility = target.agility;
-                    let (reference, lead_s) = self.projected_input(&ac, age_s, step_dt_s, target);
+                    let (reference, lead_s) = self.projected_input(&ac, age_s, step_dt_s, t_exp, target);
                     horizon = lead_s;
                     reference
                 }

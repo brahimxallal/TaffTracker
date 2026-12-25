@@ -31,6 +31,11 @@ pub struct DiagExtras {
     pub cal_scale_pan: f64,
     pub cal_scale_tilt: f64,
     pub cal_updates: u32,
+    pub imu_samples: u64,
+    pub gyro_pan_dps: f64,
+    pub gyro_tilt_dps: f64,
+    pub imu_lag_ms: f64,
+    pub eso_bias_pan_deg: f64,
 }
 
 impl Default for DiagExtras {
@@ -46,6 +51,11 @@ impl Default for DiagExtras {
             cal_scale_pan: 1.0,
             cal_scale_tilt: 1.0,
             cal_updates: 0,
+            imu_samples: 0,
+            gyro_pan_dps: 0.0,
+            gyro_tilt_dps: 0.0,
+            imu_lag_ms: 0.0,
+            eso_bias_pan_deg: 0.0,
         }
     }
 }
@@ -192,7 +202,7 @@ impl DiagRecorder {
         let mut csv = BufWriter::new(File::create(&csv_path).context("creating trace.csv")?);
         writeln!(
             csv,
-            "frame,t_exp_ms,t_recv_ms,t_det_ms,age_ms,dt_exp_ms,infer_ms,replaced,n_dets,top_score,aim_x,aim_y,cam_err_pan_deg,cam_err_tilt_deg,gimbal_pan_deg,gimbal_tilt_deg,mode,horizon_ms,agility,phase,event,imm,pan_deg,tilt_deg,pan_vel_dps,tilt_vel_dps,pkt_pan_cd,pkt_tilt_cd,pkt_vel_pan_cdps,pkt_vel_tilt_cdps,pkt_state,pkt_latency_ms,raw_pan_deg,raw_tilt_deg,raw_pan_vel_dps,raw_tilt_vel_dps,laser_spot_x,laser_spot_y,laser_conf,laser_trim_pan_deg,laser_trim_tilt_deg,cal_roll_deg,cal_scale_pan,cal_scale_tilt,cal_updates"
+            "frame,t_exp_ms,t_recv_ms,t_det_ms,age_ms,dt_exp_ms,infer_ms,replaced,n_dets,top_score,aim_x,aim_y,cam_err_pan_deg,cam_err_tilt_deg,gimbal_pan_deg,gimbal_tilt_deg,mode,horizon_ms,agility,phase,event,imm,pan_deg,tilt_deg,pan_vel_dps,tilt_vel_dps,pkt_pan_cd,pkt_tilt_cd,pkt_vel_pan_cdps,pkt_vel_tilt_cdps,pkt_state,pkt_latency_ms,raw_pan_deg,raw_tilt_deg,raw_pan_vel_dps,raw_tilt_vel_dps,laser_spot_x,laser_spot_y,laser_conf,laser_trim_pan_deg,laser_trim_tilt_deg,cal_roll_deg,cal_scale_pan,cal_scale_tilt,cal_updates,imu_samples,gyro_pan_dps,gyro_tilt_dps,imu_lag_ms,eso_bias_pan_deg"
         )?;
 
         let out_dir = dir.to_path_buf();
@@ -289,7 +299,7 @@ impl DiagRecorder {
 
         let _ = writeln!(
             self.csv,
-            "{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.4},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{},{:.3},{:.4},{:?},{:?},{},{:.4},{:.4},{:.3},{:.3},{},{},{},{},{:#04x},{},{:.4},{:.4},{:.3},{:.3},{:.2},{:.2},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{}",
+            "{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.4},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{},{:.3},{:.4},{:?},{:?},{},{:.4},{:.4},{:.3},{:.3},{},{},{},{},{:#04x},{},{:.4},{:.4},{:.3},{:.3},{:.2},{:.2},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{:.2},{:.2},{:.1},{:.3}",
             self.frame_idx,
             t_exp_ms,
             t_recv_ms,
@@ -335,6 +345,11 @@ impl DiagRecorder {
             extras.cal_scale_pan,
             extras.cal_scale_tilt,
             extras.cal_updates,
+            extras.imu_samples,
+            extras.gyro_pan_dps,
+            extras.gyro_tilt_dps,
+            extras.imu_lag_ms,
+            extras.eso_bias_pan_deg,
         );
 
         let mode_flip = self.last_mode != "init"
@@ -455,7 +470,7 @@ fn json_f64(v: f64, prec: usize) -> String {
 fn write_meta_jsonl(w: &mut BufWriter<File>, job: &SnapJob, video_idx: usize) -> Result<()> {
     write!(
         w,
-        "{{\"video_idx\":{},\"frame\":{},\"t_exp_ms\":{},\"t_det_ms\":{},\"age_ms\":{},\"infer_ms\":{},\"mode\":\"{}\",\"phase\":\"{:?}\",\"horizon_ms\":{},\"pan\":{},\"tilt\":{},\"vp\":{},\"vt\":{},\"raw_pan\":{},\"raw_tilt\":{},\"raw_vp\":{},\"raw_vt\":{},\"gimbal_est\":[{},{}],\"boresight\":[{},{}],\"boresight_px\":[{},{}],\"pkt_state\":{},\"laser_trim\":[{},{}],\"cal\":[{},{},{},{}]",
+        "{{\"video_idx\":{},\"frame\":{},\"t_exp_ms\":{},\"t_det_ms\":{},\"age_ms\":{},\"infer_ms\":{},\"mode\":\"{}\",\"phase\":\"{:?}\",\"horizon_ms\":{},\"pan\":{},\"tilt\":{},\"vp\":{},\"vt\":{},\"raw_pan\":{},\"raw_tilt\":{},\"raw_vp\":{},\"raw_vt\":{},\"gimbal_est\":[{},{}],\"boresight\":[{},{}],\"boresight_px\":[{},{}],\"pkt_state\":{},\"laser_trim\":[{},{}],\"cal\":[{},{},{},{}],\"imu\":[{},{},{},{},{}]",
         video_idx,
         job.frame_idx,
         json_f64(job.t_exp_ms, 2),
@@ -486,6 +501,11 @@ fn write_meta_jsonl(w: &mut BufWriter<File>, job: &SnapJob, video_idx: usize) ->
         json_f64(job.extras.cal_scale_pan, 4),
         json_f64(job.extras.cal_scale_tilt, 4),
         job.extras.cal_updates,
+        job.extras.imu_samples,
+        json_f64(job.extras.gyro_pan_dps, 2),
+        json_f64(job.extras.gyro_tilt_dps, 2),
+        json_f64(job.extras.imu_lag_ms, 1),
+        json_f64(job.extras.eso_bias_pan_deg, 3),
     )?;
     if let Some((ax, ay)) = job.out.aim_px {
         write!(w, ",\"aim\":[{},{}]", json_f64(ax as f64, 2), json_f64(ay as f64, 2))?;

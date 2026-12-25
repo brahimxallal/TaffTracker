@@ -23,6 +23,8 @@ mod stats;
 
 #[cfg(test)]
 mod golden_tests;
+#[cfg(test)]
+mod hil_tests;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -419,7 +421,14 @@ fn too_old(exposure_ns: i64, now: i64, budget_ns: Option<i64>) -> bool {
     budget_ns.is_some_and(|limit| now.saturating_sub(exposure_ns) > limit)
 }
 
-fn open_source(a: &RunArgs, cfg: &FileConfig, counts: Arc<InferenceCounts>) -> Result<CaptureThread> {
+fn open_source(
+    a: &RunArgs,
+    cfg: &FileConfig,
+    counts: Arc<InferenceCounts>,
+    #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))] web_imu_tx: Option<
+        mpsc::SyncSender<phone_rtc::signalling::WebImuSample>,
+    >,
+) -> Result<CaptureThread> {
     let src = a.source;
     let pc = cfg.phone_camera.clone();
     let ((cw, ch), fps) = (capture_size(a, cfg), a.fps);
@@ -440,6 +449,7 @@ fn open_source(a: &RunArgs, cfg: &FileConfig, counts: Arc<InferenceCounts>) -> R
             qr_out_path: a.phone_rtc_qr_out.clone(),
             web_ui: a.phone_rtc_web,
             web_url_out: a.phone_rtc_web_url_out.clone(),
+            web_imu_tx,
             mode: a
                 .phone_rtc_mode
                 .map(|(width, height, fps)| (phone_rtc::types::Size { width, height }, fps)),
@@ -718,7 +728,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
     } else {
         (Some(sink_raw), None)
     };
-    let mut paced_sent_buf: Vec<(i64, f64, f64)> = Vec::with_capacity(64);
+    let mut paced_sent_buf: Vec<(i64, f64, f64, f64, f64)> = Vec::with_capacity(64);
 
     let (gyro_tx, gyro_rx) = mpsc::channel::<imu::GyroMsg>();
     if let Some(spec) = &a.gyro {
@@ -731,7 +741,17 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         drop(gyro_tx);
     }
 
+    #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+    let (web_imu_tx, web_imu_rx) = mpsc::sync_channel::<phone_rtc::signalling::WebImuSample>(512);
+    #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+    let mut web_imu_clock = clock::OffsetEstimator::with(5_000_000_000, 2_000_000);
+    #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+    let mut web_imu_logged = false;
+
     let counts = Arc::new(InferenceCounts::default());
+    #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+    let mut cap = open_source(&a, &cfg, counts.clone(), a.phone_rtc_web.then_some(web_imu_tx))?;
+    #[cfg(not(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws")))]
     let mut cap = open_source(&a, &cfg, counts.clone())?;
     let frames_limit = a.frames.or(if latency_test { Some(1800) } else { None });
 
@@ -837,6 +857,30 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             Duration::from_secs(5)
         };
         let Some(frame) = cap.slot.take(wait_timeout)? else {
+            #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+            if let Some(core) = &mut tracker {
+                if let Some(p) = &pacer {
+                    p.drain_sent(&mut paced_sent_buf);
+                    for &(t_s, sp, st, vp, vt) in &paced_sent_buf {
+                        core.record_actual_command(t_s, sp, st, vp, vt);
+                    }
+                }
+                while let Ok(s) = web_imu_rx.try_recv() {
+                    let t_host = web_imu_clock.map_to_host((s.phone_ms * 1e6) as i64, s.arrived_ns);
+                    let raw = taff_core::autocal::RawImuSample {
+                        t_ns: t_host,
+                        gyro_dps: s.gyro_dps,
+                        accel_mps2: s.accel_mps2,
+                    };
+                    if let Some((gp_dps, gt_dps)) = core.observe_phone_imu(raw) {
+                        if let Some(p) = &pacer {
+                            let st = core.phone_imu_status();
+                            let lag = (st.pan_lag_ms > 0.0).then_some(st.pan_lag_ms * 1e-3);
+                            p.feed_gyro(t_host, gp_dps, gt_dps, lag);
+                        }
+                    }
+                }
+            }
             if wait_timeout < Duration::from_secs(1) {
                 // Keep GTX 1650 SUPER clocks pinned in P0 (~4.6 ms vs 14-60 ms P5/P8 downshift)
                 // during 25-30 fps inter-frame idle gaps without touching tracking state.
@@ -909,12 +953,38 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                 let core = core_for_frame(&mut tracker, &mut current_stream, &frame, &tcfg, &cfg);
                 if let Some(p) = &pacer {
                     p.drain_sent(&mut paced_sent_buf);
-                    for &(t_s, sp, st) in &paced_sent_buf {
-                        core.record_actual_command(t_s, sp, st, 0.0, 0.0);
+                    for &(t_s, sp, st, vp, vt) in &paced_sent_buf {
+                        core.record_actual_command(t_s, sp, st, vp, vt);
                     }
                 }
                 while let Ok((t, p, ti)) = gyro_rx.try_recv() {
                     core.on_gyro(t, p, ti);
+                    if let Some(pc) = &pacer {
+                        pc.feed_gyro(t, p.to_degrees(), ti.to_degrees(), None);
+                    }
+                }
+                #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+                while let Ok(s) = web_imu_rx.try_recv() {
+                    let t_host = web_imu_clock.map_to_host((s.phone_ms * 1e6) as i64, s.arrived_ns);
+                    let raw = taff_core::autocal::RawImuSample {
+                        t_ns: t_host,
+                        gyro_dps: s.gyro_dps,
+                        accel_mps2: s.accel_mps2,
+                    };
+                    if let Some((gp_dps, gt_dps)) = core.observe_phone_imu(raw) {
+                        let st = core.phone_imu_status();
+                        if !web_imu_logged {
+                            web_imu_logged = true;
+                            eprintln!(
+                                "phone-imu: auto-locked (pan_sign={}, tilt_sign={}, clamp_roll={:+.1} deg, lag={:.0} ms, scale={:.2})",
+                                st.pan_sign, st.tilt_sign, st.clamp_roll_deg, st.pan_lag_ms, st.gyro_scale
+                            );
+                        }
+                        if let Some(p) = &pacer {
+                            let lag = (st.pan_lag_ms > 0.0).then_some(st.pan_lag_ms * 1e-3);
+                            p.feed_gyro(t_host, gp_dps, gt_dps, lag);
+                        }
+                    }
                 }
                 // Online universal self-calibration (works on any phone, crooked clamp, even without laser).
                 let mut detected_laser: Option<(f64, f64, f64)> = None;
@@ -981,7 +1051,18 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                         let boresight_px = core.boresight_pixel();
                         let gimbal_est = core.gimbal_angle_deg_at(frame.timing.exposure_mid_ns);
                         let mc = core.mount_cal_status();
+                        let imu_st = core.phone_imu_status();
                         let laser_trim_deg = core.laser_trim_deg();
+                        let mut logged_out = out;
+                        let mut eso_bias_pan_deg = 0.0;
+                        if let Some(p) = &pacer {
+                            let snap = p.snapshot();
+                            logged_out.pan_deg = snap.pan_deg;
+                            logged_out.tilt_deg = snap.tilt_deg;
+                            logged_out.pan_vel_dps = snap.pan_vel_dps;
+                            logged_out.tilt_vel_dps = snap.tilt_vel_dps;
+                            eso_bias_pan_deg = snap.eso_bias_pan_deg;
+                        }
                         let extras = diag::DiagExtras {
                             raw_pan_deg: out.pan_deg,
                             raw_tilt_deg: out.tilt_deg,
@@ -993,15 +1074,12 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                             cal_scale_pan: mc.scale_pan,
                             cal_scale_tilt: mc.scale_tilt,
                             cal_updates: mc.updates,
+                            imu_samples: imu_st.samples,
+                            gyro_pan_dps: imu_st.pan_rate_dps,
+                            gyro_tilt_dps: imu_st.tilt_rate_dps,
+                            imu_lag_ms: imu_st.pan_lag_ms,
+                            eso_bias_pan_deg,
                         };
-                        let mut logged_out = out;
-                        if let Some(p) = &pacer {
-                            let snap = p.snapshot();
-                            logged_out.pan_deg = snap.pan_deg;
-                            logged_out.tilt_deg = snap.tilt_deg;
-                            logged_out.pan_vel_dps = snap.pan_vel_dps;
-                            logged_out.tilt_vel_dps = snap.tilt_vel_dps;
-                        }
                         rec.record(
                             frame.timing.exposure_mid_ns,
                             frame.timing.received_ns,
@@ -1093,12 +1171,26 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         println!("captured {produced}, replaced {dropped}, expired {expired}, tracked {locked_frames}, send errors {send_errors}");
         if let Some(core) = &tracker {
             let mc = core.mount_cal_status();
+            let imu_st = core.phone_imu_status();
             let (ltp, ltt) = core.laser_trim_deg();
             println!(
                 "autocal: roll={:+.2} deg, scale=({:.3}, {:.3}) ({} updates), limits pan=[{:+.0},{:+.0}] tilt=[{:+.0},{:+.0}] | laser_trim=({:+.2},{:+.2}) deg",
                 mc.roll_deg, mc.scale_pan, mc.scale_tilt, mc.updates,
                 mc.pan_min_deg, mc.pan_max_deg, mc.tilt_min_deg, mc.tilt_max_deg,
                 ltp, ltt,
+            );
+            println!(
+                "phone-imu: {} samples | gravity={} clamp_roll={:+.1} deg | locked(p/t)={}/{} sign=({},{}) | lag=({:.0},{:.0}) ms | scale={:.2}",
+                imu_st.samples,
+                imu_st.gravity_ready,
+                imu_st.clamp_roll_deg,
+                imu_st.pan_locked,
+                imu_st.tilt_locked,
+                imu_st.pan_sign,
+                imu_st.tilt_sign,
+                imu_st.pan_lag_ms,
+                imu_st.tilt_lag_ms,
+                imu_st.gyro_scale,
             );
         }
         println!(

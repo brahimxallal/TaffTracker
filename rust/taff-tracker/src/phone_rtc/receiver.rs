@@ -3831,6 +3831,7 @@ pub(super) mod tests {
                     qr_out_path: None,
                     web_ui: false,
                     web_url_out: None,
+                    web_imu_tx: None,
                     mode: None,
                     select: any_mode_will_do(),
                     counts: counts.clone(),

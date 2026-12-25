@@ -55,7 +55,7 @@ pub struct GyroFusionConfig {
 
 impl Default for GyroFusionConfig {
     fn default() -> Self {
-        Self { pull_tau_s: 5.0, stale_s: 0.05, still_rate: 0.5f64.to_radians(), bias_tau_s: 0.5 }
+        Self { pull_tau_s: 0.90, stale_s: 0.06, still_rate: 1.0f64.to_radians(), bias_tau_s: 0.35 }
     }
 }
 
@@ -140,6 +140,15 @@ impl GimbalEstimator {
         self.head_gyro = 0;
     }
 
+    /// Update the nominal servo model lag `(dead_time_s, tau_s)` online from
+    /// live gyro-to-command system identification (adapts across battery voltages and servos).
+    pub fn set_servo_lag(&mut self, dead_time_s: f64, tau_s: f64) {
+        if dead_time_s.is_finite() && tau_s.is_finite() {
+            self.cfg.dead_time_s = dead_time_s.clamp(0.005, 0.200);
+            self.cfg.tau_s = tau_s.clamp(0.010, 0.200);
+        }
+    }
+
     /// Record a command as sent to the firmware (angles and rates in rad, rad/s).
     pub fn record_command(&mut self, t_ns: i64, pan: f64, tilt: f64, pan_vel: f64, tilt_vel: f64) {
         self.advance_to(t_ns);
@@ -211,27 +220,42 @@ impl GimbalEstimator {
             self.fusion[i] = Fusion { active: false, ..prev };
             return;
         };
-        let pull = dt / self.gyro_cfg.pull_tau_s;
         let (m, mp) = (self.model[i], self.model[ip]);
         let model_rate = ((m.0 - mp.0) / dt, (m.1 - mp.1) / dt);
         let mut f = prev;
-        // Gyro bias: learned only while the servo model says the gimbal is
-        // still and the gyro agrees (zero-velocity update). Learning it from
-        // the model during motion would absorb the model's own errors.
+        // Gyro bias & complementary fusion (critically-damped Mahony PI observer):
+        // Because the physical servo stays bounded to the servo model over multi-second
+        // horizons, any persistent small DC offset `f.offset` between integrated gyro and
+        // model angle is residual smartphone MEMS turn-on/thermal bias. Driving `f.bias`
+        // with `ki = 0.25 / tau^2` (damping ratio zeta = 1.0) eliminates DC bias error
+        // completely (`offset_ss == 0`) even during continuous motion, while an anti-windup
+        // gate (`|offset| < 4 deg`, `|bias| <= 3 dps`) guarantees an unpowered servo or
+        // hand bump can never corrupt gyro bias.
         let still = self.gyro_cfg.still_rate;
-        if model_rate.0.hypot(model_rate.1) < still
-            && (rate.0 - f.bias.0).hypot(rate.1 - f.bias.1) < 4.0 * still
-        {
+        let is_still = model_rate.0.hypot(model_rate.1) < still
+            && (rate.0.hypot(rate.1) < 5.0f64.to_radians()
+                || (rate.0 - f.bias.0).hypot(rate.1 - f.bias.1) < 4.0 * still);
+        let eff_tau = if is_still { self.gyro_cfg.pull_tau_s.min(0.40) } else { self.gyro_cfg.pull_tau_s };
+        let kp = 1.0 / eff_tau.max(0.05);
+        let ki = 0.25 * kp * kp;
+        let max_bias = 3.0f64.to_radians();
+        let anti_windup_rad = 4.0f64.to_radians();
+        if is_still {
             let k = dt / self.gyro_cfg.bias_tau_s;
-            f.bias.0 += (rate.0 - f.bias.0) * k;
-            f.bias.1 += (rate.1 - f.bias.1) * k;
+            f.bias.0 = (f.bias.0 + (rate.0 - f.bias.0) * k).clamp(-max_bias, max_bias);
+            f.bias.1 = (f.bias.1 + (rate.1 - f.bias.1) * k).clamp(-max_bias, max_bias);
+        } else {
+            if f.offset.0.abs() < anti_windup_rad {
+                f.bias.0 = (f.bias.0 + f.offset.0 * ki * dt).clamp(-max_bias, max_bias);
+            }
+            if f.offset.1.abs() < anti_windup_rad {
+                f.bias.1 = (f.bias.1 + f.offset.1 * ki * dt).clamp(-max_bias, max_bias);
+            }
         }
-        // Complementary filter: gyro for everything faster than pull_tau,
-        // the servo model (which cannot drift) for slower.
         f.offset.0 += (rate.0 - f.bias.0 - model_rate.0) * dt;
         f.offset.1 += (rate.1 - f.bias.1 - model_rate.1) * dt;
-        f.offset.0 -= f.offset.0 * pull;
-        f.offset.1 -= f.offset.1 * pull;
+        f.offset.0 -= f.offset.0 * kp * dt;
+        f.offset.1 -= f.offset.1 * kp * dt;
         f.active = true;
         self.fusion[i] = f;
     }

@@ -596,6 +596,423 @@ impl LaserAutoBoresight {
     }
 }
 
+/// Raw 6-DOF smartphone IMU sample streamed over local WebRTC/HTTPS (`DeviceMotionEvent`).
+///
+/// Units follow W3C `DeviceMotionEvent`: `gyro_dps` in deg/s (auto-normalized if a browser
+/// quirk emits rad/s), `accel_mps2` in m/s² (`accelerationIncludingGravity`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RawImuSample {
+    pub t_ns: i64,
+    pub gyro_dps: [f64; 3],
+    pub accel_mps2: [f64; 3],
+}
+
+/// Telemetry snapshot of the online 3D smartphone IMU auto-calibrator.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhoneImuStatus {
+    pub samples: u64,
+    pub gravity_ready: bool,
+    pub pan_locked: bool,
+    pub tilt_locked: bool,
+    pub pan_sign: i8,
+    pub tilt_sign: i8,
+    pub clamp_roll_deg: f64,
+    pub pan_lag_ms: f64,
+    pub tilt_lag_ms: f64,
+    pub gyro_scale: f64,
+    pub pan_rate_dps: f64,
+    pub tilt_rate_dps: f64,
+}
+
+const IMU_BIN_NS: i64 = 20_000_000; // 50 Hz correlation bins (20 ms)
+const IMU_RING_LEN: usize = 80; // 1.6 s sliding system-ID window
+const IMU_MAX_LAG_BINS: usize = 15; // up to 300 ms plant delay identification
+
+/// Universal targetless 3D phone-IMU to gimbal auto-calibrator & plant-delay identifier.
+///
+/// Works for *any* phone mounted in *any* orientation (portrait, landscape-left/right,
+/// upside-down, or crooked clamp) across both iOS Safari and Android Chrome without
+/// any manual `--gyro` axis string:
+///
+/// 1. Uses the phone's gravity vector (`accel_mps2`) to establish the exact vertical pan
+///    axis `u_pan = normalize(g)` and horizontal camera-plane tilt axis
+///    `u_tilt = normalize(g x z)` at `t ~ 0.1 s`, automatically cancelling crooked clamp roll.
+/// 2. Cross-correlates projected gyro rates against commanded gimbal rates over a 1.6 s
+///    50 Hz ring buffer to lock exact axis signs (`±1`, handling iOS/Android sign differences),
+///    auto-detect buggy rad/s browsers, and measure real-time servo plant lag (`dead_time + tau`)
+///    for whatever servo & battery voltage is currently attached.
+#[derive(Clone, Debug)]
+pub struct PhoneImuCal {
+    samples: u64,
+    accel_lpf: [f64; 3],
+    accel_init: bool,
+    accel_count: u32,
+    u_pan: [f64; 3],
+    u_tilt: [f64; 3],
+    clamp_roll_deg: f64,
+    bias_dps: [f64; 3],
+    pan_sign: i8,
+    tilt_sign: i8,
+    pan_corr_best: f64,
+    tilt_corr_best: f64,
+    pan_lag_s: Option<f64>,
+    tilt_lag_s: Option<f64>,
+    gyro_scale: f64,
+    last_pan_rate_dps: f64,
+    last_tilt_rate_dps: f64,
+    last_t_ns: Option<i64>,
+    // 50 Hz ring buffer of (cmd_pan_dps, cmd_tilt_dps, proj_pan_dps, proj_tilt_dps)
+    ring: [[f64; 4]; IMU_RING_LEN],
+    ring_head: usize,
+    ring_len: usize,
+    cur_bin: Option<i64>,
+    cur_acc: [f64; 4],
+    cur_n: u32,
+    bins_since_id: u32,
+}
+
+impl Default for PhoneImuCal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn norm3(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = norm3(v);
+    if n > 1e-6 && n.is_finite() {
+        Some([v[0] / n, v[1] / n, v[2] / n])
+    } else {
+        None
+    }
+}
+
+impl PhoneImuCal {
+    pub fn new() -> Self {
+        Self {
+            samples: 0,
+            accel_lpf: [0.0, 9.81, 0.0],
+            accel_init: false,
+            accel_count: 0,
+            u_pan: [0.0, 1.0, 0.0],
+            u_tilt: [1.0, 0.0, 0.0],
+            clamp_roll_deg: 0.0,
+            bias_dps: [0.0; 3],
+            pan_sign: 0,
+            tilt_sign: 0,
+            pan_corr_best: 0.0,
+            tilt_corr_best: 0.0,
+            pan_lag_s: None,
+            tilt_lag_s: None,
+            gyro_scale: 1.0,
+            last_pan_rate_dps: 0.0,
+            last_tilt_rate_dps: 0.0,
+            last_t_ns: None,
+            ring: [[0.0; 4]; IMU_RING_LEN],
+            ring_head: 0,
+            ring_len: 0,
+            cur_bin: None,
+            cur_acc: [0.0; 4],
+            cur_n: 0,
+            bins_since_id: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn status(&self) -> PhoneImuStatus {
+        PhoneImuStatus {
+            samples: self.samples,
+            gravity_ready: self.accel_count >= 5,
+            pan_locked: self.pan_sign != 0,
+            tilt_locked: self.tilt_sign != 0,
+            pan_sign: self.pan_sign,
+            tilt_sign: self.tilt_sign,
+            clamp_roll_deg: self.clamp_roll_deg,
+            pan_lag_ms: self.pan_lag_s.unwrap_or(0.0) * 1e3,
+            tilt_lag_ms: self.tilt_lag_s.unwrap_or(0.0) * 1e3,
+            gyro_scale: self.gyro_scale,
+            pan_rate_dps: self.last_pan_rate_dps,
+            tilt_rate_dps: self.last_tilt_rate_dps,
+        }
+    }
+
+    pub fn pan_lag_s(&self) -> Option<f64> {
+        self.pan_lag_s
+    }
+
+    /// Adaptive actuation lead (s) derived from the live gyro-measured plant delay.
+    /// Targets ~65% of true `cmd -> gyro` lag (crisp moving response with high phase margin).
+    pub fn recommended_lead_s(&self) -> Option<f64> {
+        self.pan_lag_s.map(|lag| (lag * 0.65).clamp(0.020, 0.135))
+    }
+
+    /// Process one raw 6-DOF phone IMU sample alongside the host's current commanded
+    /// gimbal rate `(cmd_pan_dps, cmd_tilt_dps)`.
+    ///
+    /// Returns `Some((pan_rate_rad_s, tilt_rate_rad_s))` once at least pan (or tilt) axis
+    /// sign has been verified by cross-correlation.
+    pub fn observe(
+        &mut self,
+        sample: RawImuSample,
+        cmd_pan_dps: f64,
+        cmd_tilt_dps: f64,
+    ) -> Option<(f64, f64)> {
+        if !sample.gyro_dps.iter().all(|v| v.is_finite()) || !sample.accel_mps2.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        if let Some(prev) = self.last_t_ns {
+            if sample.t_ns <= prev {
+                return None;
+            }
+        }
+        let dt_s = self.last_t_ns.map_or(0.016, |p| ((sample.t_ns - p) as f64 * 1e-9).clamp(0.002, 0.10));
+        self.last_t_ns = Some(sample.t_ns);
+        self.samples = self.samples.saturating_add(1);
+
+        // 1. Update gravity estimate when accelerometer magnitude is near 1 g and gimbal isn't whipping.
+        let g_raw_norm = norm3(sample.gyro_dps) * self.gyro_scale;
+        let a_norm = norm3(sample.accel_mps2);
+        if (6.5..=13.5).contains(&a_norm) && g_raw_norm < 25.0 {
+            if !self.accel_init {
+                self.accel_lpf = sample.accel_mps2;
+                self.accel_init = true;
+            } else {
+                let a = (dt_s / 0.30).clamp(0.02, 0.35);
+                for k in 0..3 {
+                    self.accel_lpf[k] += a * (sample.accel_mps2[k] - self.accel_lpf[k]);
+                }
+            }
+            self.accel_count = self.accel_count.saturating_add(1);
+            if let Some(gh) = normalize3(self.accel_lpf) {
+                self.u_pan = gh;
+                // Tilt axis is horizontal in the camera plane: orthogonal to both gravity and optical axis z.
+                let ref_z = if gh[2].abs() < 0.92 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                if let Some(ut) = normalize3(cross3(gh, ref_z)) {
+                    self.u_tilt = ut;
+                }
+                // Crooked clamp roll relative to nearest 90 deg cardinal screen orientation.
+                let xy_norm = gh[0].hypot(gh[1]);
+                if xy_norm > 0.35 {
+                    let ang_deg = gh[0].atan2(gh[1]).to_degrees();
+                    let nearest_cardinal = (ang_deg / 90.0).round() * 90.0;
+                    let mut roll = ang_deg - nearest_cardinal;
+                    if roll > 45.0 {
+                        roll -= 90.0;
+                    } else if roll < -45.0 {
+                        roll += 90.0;
+                    }
+                    self.clamp_roll_deg = roll.clamp(-30.0, 30.0);
+                }
+            }
+        }
+
+        // 2. Learn 3-axis gyro zero-rate bias whenever commanded motion and gyro agree gimbal is still.
+        let cmd_speed = cmd_pan_dps.hypot(cmd_tilt_dps);
+        let dev = [
+            sample.gyro_dps[0] - self.bias_dps[0],
+            sample.gyro_dps[1] - self.bias_dps[1],
+            sample.gyro_dps[2] - self.bias_dps[2],
+        ];
+        if cmd_speed < 2.5 && norm3(dev) * self.gyro_scale < 6.0 {
+            let tau = if self.samples < 120 { 0.22 } else { 0.45 };
+            let kb = (dt_s / tau).clamp(0.02, 0.25);
+            for k in 0..3 {
+                self.bias_dps[k] += kb * dev[k];
+            }
+        }
+        let g_corr = [
+            sample.gyro_dps[0] - self.bias_dps[0],
+            sample.gyro_dps[1] - self.bias_dps[1],
+            sample.gyro_dps[2] - self.bias_dps[2],
+        ];
+
+        // 3. Project de-biased 3D gyro onto gravity-anchored pan and tilt unit vectors.
+        let proj_pan = dot3(self.u_pan, g_corr);
+        let proj_tilt = dot3(self.u_tilt, g_corr);
+
+        // 4. Bucket into 50 Hz (20 ms) bins for online sign, unit-scale, and plant-delay ID.
+        if self.accel_count >= 5 {
+            let bin = sample.t_ns.div_euclid(IMU_BIN_NS);
+            match self.cur_bin {
+                Some(prev_bin) if bin != prev_bin => {
+                    self.flush_bin();
+                    // Fill tiny gaps with zeros so lag bin index stays time-accurate.
+                    let gap = (bin - prev_bin).clamp(1, 6) as usize;
+                    for _ in 1..gap {
+                        self.push_ring([0.0; 4]);
+                    }
+                    self.cur_bin = Some(bin);
+                    self.cur_acc = [cmd_pan_dps, cmd_tilt_dps, proj_pan, proj_tilt];
+                    self.cur_n = 1;
+                }
+                Some(_) => {
+                    self.cur_acc[0] += cmd_pan_dps;
+                    self.cur_acc[1] += cmd_tilt_dps;
+                    self.cur_acc[2] += proj_pan;
+                    self.cur_acc[3] += proj_tilt;
+                    self.cur_n += 1;
+                }
+                None => {
+                    self.cur_bin = Some(bin);
+                    self.cur_acc = [cmd_pan_dps, cmd_tilt_dps, proj_pan, proj_tilt];
+                    self.cur_n = 1;
+                }
+            }
+        }
+
+        if self.pan_sign == 0 && self.tilt_sign == 0 {
+            return None;
+        }
+        let pan_dps =
+            if self.pan_sign != 0 { f64::from(self.pan_sign) * proj_pan * self.gyro_scale } else { 0.0 };
+        let tilt_dps =
+            if self.tilt_sign != 0 { f64::from(self.tilt_sign) * proj_tilt * self.gyro_scale } else { 0.0 };
+        self.last_pan_rate_dps = pan_dps;
+        self.last_tilt_rate_dps = tilt_dps;
+        Some((pan_dps.to_radians(), tilt_dps.to_radians()))
+    }
+
+    fn flush_bin(&mut self) {
+        if self.cur_n == 0 {
+            return;
+        }
+        let inv = 1.0 / f64::from(self.cur_n);
+        let v = [self.cur_acc[0] * inv, self.cur_acc[1] * inv, self.cur_acc[2] * inv, self.cur_acc[3] * inv];
+        self.push_ring(v);
+        self.cur_n = 0;
+        self.bins_since_id += 1;
+        if self.ring_len >= 28 && self.bins_since_id >= 10 {
+            self.bins_since_id = 0;
+            self.run_axis_and_lag_id();
+        }
+    }
+
+    fn push_ring(&mut self, v: [f64; 4]) {
+        let idx = (self.ring_head + self.ring_len) % IMU_RING_LEN;
+        if self.ring_len == IMU_RING_LEN {
+            self.ring[self.ring_head] = v;
+            self.ring_head = (self.ring_head + 1) % IMU_RING_LEN;
+        } else {
+            self.ring[idx] = v;
+            self.ring_len += 1;
+        }
+    }
+
+    fn ring_at(&self, i: usize) -> [f64; 4] {
+        self.ring[(self.ring_head + i) % IMU_RING_LEN]
+    }
+
+    fn xcorr_axis(&self, cmd_col: usize, gyro_col: usize) -> Option<(f64, f64, f64)> {
+        let n = self.ring_len;
+        let max_lag = IMU_MAX_LAG_BINS.min(n.saturating_sub(16));
+        let mut best_lag = 0usize;
+        let mut best_r = 0.0f64;
+        let mut best_ratio = 1.0f64;
+        let mut r_at = [0.0f64; IMU_MAX_LAG_BINS + 1];
+
+        for lag in 0..=max_lag {
+            let m = n - lag;
+            let (mut sx, mut sy) = (0.0, 0.0);
+            for i in 0..m {
+                sx += self.ring_at(i)[cmd_col];
+                sy += self.ring_at(i + lag)[gyro_col];
+            }
+            let mx = sx / m as f64;
+            let my = sy / m as f64;
+            let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+            for i in 0..m {
+                let dx = self.ring_at(i)[cmd_col] - mx;
+                let dy = self.ring_at(i + lag)[gyro_col] - my;
+                sxx += dx * dx;
+                syy += dy * dy;
+                sxy += dx * dy;
+            }
+            let std_x = (sxx / m as f64).sqrt();
+            let std_y = (syy / m as f64).sqrt();
+            if std_x < 3.5 || std_y < 0.04 {
+                continue;
+            }
+            let r = sxy / (sxx * syy).sqrt().max(1e-12);
+            r_at[lag] = r;
+            if r.abs() > best_r.abs() {
+                best_r = r;
+                best_lag = lag;
+                best_ratio = std_y / std_x;
+            }
+        }
+        if best_r.abs() < 0.58 {
+            return None;
+        }
+        // Parabolic sub-bin refinement around peak |r|.
+        let mut frac = best_lag as f64;
+        if best_lag > 0 && best_lag < max_lag {
+            let y0 = r_at[best_lag - 1].abs();
+            let y1 = r_at[best_lag].abs();
+            let y2 = r_at[best_lag + 1].abs();
+            let denom = y0 - 2.0 * y1 + y2;
+            if denom < -1e-6 {
+                frac += (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+            }
+        }
+        let lag_s = (frac * (IMU_BIN_NS as f64 * 1e-9)).clamp(0.015, 0.280);
+        Some((best_r, lag_s, best_ratio))
+    }
+
+    fn run_axis_and_lag_id(&mut self) {
+        if let Some((r, lag_s, ratio)) = self.xcorr_axis(0, 2) {
+            let sgn = if r > 0.0 { 1 } else { -1 };
+            if self.pan_sign == 0 || (sgn != self.pan_sign && r.abs() > 0.85 && r.abs() > self.pan_corr_best)
+            {
+                self.pan_sign = sgn;
+                self.pan_corr_best = r.abs();
+            } else if sgn == self.pan_sign {
+                self.pan_corr_best = self.pan_corr_best.max(r.abs());
+            }
+            // Auto-detect browsers that erroneously emit rad/s instead of deg/s (~0.0175 ratio).
+            if (0.008..=0.040).contains(&ratio) && (self.gyro_scale - 1.0).abs() < 0.1 {
+                self.gyro_scale = 180.0 / std::f64::consts::PI;
+            }
+            self.pan_lag_s = Some(match self.pan_lag_s {
+                Some(prev) => 0.65 * prev + 0.35 * lag_s,
+                None => lag_s,
+            });
+        }
+        if let Some((r, lag_s, ratio)) = self.xcorr_axis(1, 3) {
+            let sgn = if r > 0.0 { 1 } else { -1 };
+            if self.tilt_sign == 0
+                || (sgn != self.tilt_sign && r.abs() > 0.85 && r.abs() > self.tilt_corr_best)
+            {
+                self.tilt_sign = sgn;
+                self.tilt_corr_best = r.abs();
+            } else if sgn == self.tilt_sign {
+                self.tilt_corr_best = self.tilt_corr_best.max(r.abs());
+            }
+            if (0.008..=0.040).contains(&ratio) && (self.gyro_scale - 1.0).abs() < 0.1 {
+                self.gyro_scale = 180.0 / std::f64::consts::PI;
+            }
+            self.tilt_lag_s = Some(match self.tilt_lag_s {
+                Some(prev) => 0.65 * prev + 0.35 * lag_s,
+                None => lag_s,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,5 +1174,76 @@ mod tests {
         let ok = lb.observe(3.2, 2.2, base_p + tp, base_t + tt, 0.95);
         assert!(!ok, "out-of-epipolar red clutter must be rejected");
         assert!(lb.rejected_count() >= 1);
+    }
+
+    #[test]
+    fn phone_imu_cal_locks_crooked_phone_inverted_sign_and_exact_plant_lag() {
+        // Simulate a phone clamped 22 deg crooked in landscape with inverted gyro polarity
+        // and a real 160 ms servo plant lag (like 4.8 V MG996R).
+        let roll = 22.0f64.to_radians();
+        let (sr, cr) = roll.sin_cos();
+        // True gravity in phone body frame (landscape rotated 22 deg)
+        let g_true = [sr * 9.81, cr * 9.81, 0.0];
+        let u_pan_true = [sr, cr, 0.0];
+        let u_tilt_true = [cr, -sr, 0.0]; // g x [0,0,1]
+
+        let mut cal = PhoneImuCal::new();
+        let mut cmd_hist = [0.0f64; 200];
+        let mut cmd_t_hist = [0.0f64; 200];
+        let lag_steps = 8usize; // 8 * 20 ms = 160 ms lag!
+        let mut last_out = None;
+        for k in 0..110 {
+            let t_ns = (k as i64) * 20_000_000;
+            let t_s = t_ns as f64 * 1e-9;
+            // Smooth multi-frequency pan & tilt excitation
+            let cmd_p = 35.0 * (2.5 * t_s).sin() + 18.0 * (5.2 * t_s).cos();
+            let cmd_t = 22.0 * (3.1 * t_s + 0.4).sin();
+            cmd_hist[k] = cmd_p;
+            cmd_t_hist[k] = cmd_t;
+            let phys_p = if k >= lag_steps { cmd_hist[k - lag_steps] } else { 0.0 };
+            let phys_t = if k >= lag_steps { cmd_t_hist[k - lag_steps] } else { 0.0 };
+            // Inverted Safari/Android sign: pan=-phys_p, tilt=+phys_t along crooked 3D axes
+            let gyro_dps = [
+                -phys_p * u_pan_true[0] + phys_t * u_tilt_true[0] + 0.15,
+                -phys_p * u_pan_true[1] + phys_t * u_tilt_true[1] - 0.10,
+                0.05,
+            ];
+            last_out = cal.observe(RawImuSample { t_ns, gyro_dps, accel_mps2: g_true }, cmd_p, cmd_t);
+        }
+        let st = cal.status();
+        assert!(st.gravity_ready);
+        assert!(st.pan_locked && st.tilt_locked, "status={st:?}");
+        assert_eq!(st.pan_sign, -1, "must recover inverted pan gyro sign");
+        assert_eq!(st.tilt_sign, 1, "must recover tilt gyro sign");
+        assert!((st.clamp_roll_deg - 22.0).abs() < 1.0, "roll={:.2}", st.clamp_roll_deg);
+        assert!((st.pan_lag_ms - 160.0).abs() < 25.0, "lag={:.1} ms", st.pan_lag_ms);
+        let (pr, tr) = last_out.expect("calibrated gyro output");
+        let exp_p = cmd_hist[109 - lag_steps];
+        let exp_t = cmd_t_hist[109 - lag_steps];
+        assert!((pr.to_degrees() - exp_p).abs() < 1.5, "pan rate {:.2} vs {:.2}", pr.to_degrees(), exp_p);
+        assert!((tr.to_degrees() - exp_t).abs() < 1.5, "tilt rate {:.2} vs {:.2}", tr.to_degrees(), exp_t);
+    }
+
+    #[test]
+    fn phone_imu_cal_auto_fixes_rad_per_sec_browser_quirk() {
+        let mut cal = PhoneImuCal::new();
+        let mut cmd_hist = [0.0f64; 100];
+        let lag_steps = 4usize; // 80 ms
+        for k in 0..80 {
+            let t_ns = (k as i64) * 20_000_000;
+            let t_s = t_ns as f64 * 1e-9;
+            let cmd_p = 40.0 * (3.0 * t_s).sin();
+            cmd_hist[k] = cmd_p;
+            let phys_p_rad = if k >= lag_steps { cmd_hist[k - lag_steps].to_radians() } else { 0.0 };
+            // Buggy browser emits rad/s instead of deg/s!
+            cal.observe(
+                RawImuSample { t_ns, gyro_dps: [0.0, phys_p_rad, 0.0], accel_mps2: [0.0, 9.81, 0.0] },
+                cmd_p,
+                0.0,
+            );
+        }
+        let st = cal.status();
+        assert!(st.pan_locked, "status={st:?}");
+        assert!((st.gyro_scale - (180.0 / std::f64::consts::PI)).abs() < 1.0, "scale={}", st.gyro_scale);
     }
 }

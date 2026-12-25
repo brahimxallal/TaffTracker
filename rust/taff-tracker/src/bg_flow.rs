@@ -237,7 +237,7 @@ fn best_textured_center(img: &[u8], sw: usize, cx: isize, cy: isize, rad: isize)
             let x = (cx + dx) as usize;
             let gx = (i32::from(img[y * sw + x + 1]) - i32::from(img[y * sw + x - 1])).abs();
             let gy = (i32::from(img[(y + 1) * sw + x]) - i32::from(img[(y - 1) * sw + x])).abs();
-            let g = gx.min(gy) + (gx + gy) / 4; // favors 2D corners over 1D edges
+            let g = gx.max(gy) + gx.min(gy) / 2; // tracks door frames/wall edges as well as 2D corners
             if g > best.2 {
                 best = (cx + dx, cy + dy, g);
             }

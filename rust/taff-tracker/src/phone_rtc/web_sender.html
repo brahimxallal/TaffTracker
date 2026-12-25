@@ -52,7 +52,7 @@
     <div class="grid">
       <div class="stat"><div class="k">Camera</div><div id="stCam" class="v">--</div></div>
       <div class="stat"><div class="k">PC Delivered</div><div id="stFps" class="v">--</div></div>
-      <div class="stat"><div class="k">Frame Timing</div><div id="stMap" class="v">--</div></div>
+      <div class="stat"><div class="k">Timing / IMU</div><div id="stMap" class="v">--</div></div>
       <div class="stat"><div class="k">ICE / Wake</div><div id="stIce" class="v">--</div></div>
     </div>
   </div>
@@ -60,7 +60,8 @@
   <div class="card">
     <div class="row">
       <select id="modeSel">
-        <option value="1280x720@60" selected>1280x720 @ 60 fps (Recommended)</option>
+        <option value="auto" selected>Auto (Best FPS · Any Phone)</option>
+        <option value="1280x720@60">1280x720 @ 60 fps</option>
         <option value="1280x720@30">1280x720 @ 30 fps</option>
         <option value="640x480@60">640x480 @ 60 fps (Fast)</option>
         <option value="1920x1080@60">1920x1080 @ 60 fps</option>
@@ -75,7 +76,7 @@
       <button id="btnToggle" class="btn-go" type="button">Start Tracking Camera</button>
     </div>
     <p class="hint" style="margin:8px 0 0;">
-      Mount iPhone in <b>landscape</b> on the gimbal with screen awake. First connection needs the one-time invite URL/token and <code>y</code> on the PC console; future runs reconnect automatically.
+      Works on <b>any iPhone or Android</b> in landscape or crooked clamp (auto-calibrates gyro, roll &amp; laser boresight). Keep screen awake.
     </p>
   </div>
 
@@ -136,6 +137,15 @@
   let senderRef = null;
   let currentBitrate = 6000000;
   let transformActive = false;
+  let imuListener = null;
+  let imuQueue = [];
+  let imuSending = false;
+  let imuTimer = null;
+  let imuCount = 0;
+  let imuRateHz = 0;
+  let imuLastRateT = 0;
+  let imuLastRateCount = 0;
+  let statsTimer = null;
 
   function setStatus(text, cls) {
     badge.textContent = text;
@@ -516,10 +526,115 @@
         timebase: "realtime"
       }, currentGen);
       if (frameTimeCount === 1 || frameTimeCount % 30 === 0) {
-        stMap.textContent = `Mapped (${frameTimeCount})`;
+        stMap.textContent = `Map ${frameTimeCount} · IMU ${imuRateHz}Hz`;
       }
     };
     return w;
+  }
+
+  function flushImuQueue() {
+    if (imuTimer) { clearTimeout(imuTimer); imuTimer = null; }
+    if (imuSending || !running || !sessionId || imuQueue.length === 0) return;
+    imuSending = true;
+    const batch = imuQueue.splice(0, 16);
+    const buf = new ArrayBuffer(batch.length * 32);
+    const dv = new DataView(buf);
+    for (let i = 0; i < batch.length; i++) {
+      const s = batch[i];
+      const o = i * 32;
+      dv.setFloat64(o, s[0], true);
+      dv.setFloat32(o + 8, s[1], true);
+      dv.setFloat32(o + 12, s[2], true);
+      dv.setFloat32(o + 16, s[3], true);
+      dv.setFloat32(o + 20, s[4], true);
+      dv.setFloat32(o + 24, s[5], true);
+      dv.setFloat32(o + 28, s[6], true);
+    }
+    fetch(`/rtc/imu?session=${encodeURIComponent(sessionId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: buf,
+      cache: "no-store"
+    }).then((r) => {
+      if (r.status === 410) {
+        imuQueue = [];
+      } else if (!r.ok) {
+        if (running && !imuTimer) imuTimer = setTimeout(flushImuQueue, 40);
+      }
+    }).catch(() => {
+      if (running && !imuTimer) imuTimer = setTimeout(flushImuQueue, 40);
+    }).finally(() => {
+      imuSending = false;
+      if (running && !imuTimer && imuQueue.length >= 3) flushImuQueue();
+      else if (running && !imuTimer && imuQueue.length > 0) imuTimer = setTimeout(flushImuQueue, 20);
+    });
+  }
+
+  async function startImuStream() {
+    stopImuStream();
+    if (typeof window.DeviceMotionEvent === "undefined") {
+      log("IMU unavailable on this browser (video-only fallback)");
+      return;
+    }
+    if (typeof DeviceMotionEvent.requestPermission === "function") {
+      try {
+        const res = await DeviceMotionEvent.requestPermission();
+        if (res !== "granted") {
+          log("Motion permission declined (video-only fallback)");
+          return;
+        }
+      } catch (e) {
+        log("Motion permission note: " + (e && e.message ? e.message : String(e)));
+        return;
+      }
+    }
+    imuCount = 0;
+    imuRateHz = 0;
+    imuLastRateT = performance.now();
+    imuLastRateCount = 0;
+    imuListener = (ev) => {
+      if (!running) return;
+      const r = ev.rotationRate;
+      const a = ev.accelerationIncludingGravity;
+      if (!r && !a) return;
+      const gx = r && Number.isFinite(r.beta) ? r.beta : 0;
+      const gy = r && Number.isFinite(r.gamma) ? r.gamma : 0;
+      const gz = r && Number.isFinite(r.alpha) ? r.alpha : 0;
+      const ax = a && Number.isFinite(a.x) ? a.x : 0;
+      const ay = a && Number.isFinite(a.y) ? a.y : 0;
+      const az = a && Number.isFinite(a.z) ? a.z : 0;
+      const now = performance.now();
+      imuCount += 1;
+      if (now - imuLastRateT >= 1000) {
+        imuRateHz = Math.round(((imuCount - imuLastRateCount) * 1000) / (now - imuLastRateT));
+        imuLastRateT = now;
+        imuLastRateCount = imuCount;
+        if (!transformActive) {
+          stMap.textContent = `IMU ${imuRateHz}Hz`;
+        }
+      }
+      if (!sessionId) return;
+      if (imuQueue.length >= 24) imuQueue.splice(0, imuQueue.length - 16);
+      imuQueue.push([now, gx, gy, gz, ax, ay, az]);
+      if (imuQueue.length >= 3) {
+        flushImuQueue();
+      } else if (!imuTimer) {
+        imuTimer = setTimeout(flushImuQueue, 20);
+      }
+    };
+    window.addEventListener("devicemotion", imuListener, { passive: true });
+    log("6-DOF hardware IMU listener active (60-100 Hz binary stream)");
+  }
+
+  function stopImuStream() {
+    if (imuListener) {
+      window.removeEventListener("devicemotion", imuListener);
+      imuListener = null;
+    }
+    if (imuTimer) { clearTimeout(imuTimer); imuTimer = null; }
+    imuQueue = [];
+    imuSending = false;
+    imuRateHz = 0;
   }
 
   async function requestWakeLock() {
@@ -534,28 +649,62 @@
   }
 
   async function openCamera() {
-    const [sizePart, fpsPart] = modeSel.value.split("@");
-    const [reqW, reqH] = sizePart.split("x").map(Number);
-    const reqFps = Number(fpsPart);
-    const tryConstraints = async (fpsConstraint) => navigator.mediaDevices.getUserMedia({
+    const modeVal = modeSel.value;
+    const tryGum = async (w, h, fpsC) => navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
         facingMode: { ideal: "environment" },
-        width: { ideal: reqW },
-        height: { ideal: reqH },
-        frameRate: fpsConstraint
+        width: { ideal: w },
+        height: { ideal: h },
+        frameRate: fpsC
       }
     });
-    if (reqFps >= 50) {
+    let reqW = 1280, reqH = 720, reqFps = 60;
+    if (modeVal === "auto") {
+      // Universal phone-agnostic probe:
+      // 1) Try 720p @ 60 (min 50) for iPhone & flagship Androids
+      // 2) Try 720p @ 60 (min 30) to block Android Camera2's 24-25 fps indoor AE fallback
+      // 3) Check sensor caps; if 720p is stuck <29 fps but sensor allows >=50 fps, try 640x480@60
       try {
-        // Request strict high-fps first so Android Chrome doesn't silently settle at 25/30 fps
-        // when the rear sensor actually supports 60 fps.
-        stream = await tryConstraints({ ideal: reqFps, min: 50 });
+        stream = await tryGum(1280, 720, { ideal: 60, min: 50 });
       } catch (_) {
-        stream = await tryConstraints({ ideal: reqFps, min: 24 });
+        try {
+          stream = await tryGum(1280, 720, { ideal: 60, min: 30 });
+        } catch (_) {
+          stream = await tryGum(1280, 720, { ideal: 60, min: 24 });
+        }
+      }
+      const probeTrack = stream.getVideoTracks()[0];
+      const probeCaps = probeTrack && probeTrack.getCapabilities ? probeTrack.getCapabilities() : null;
+      const probeSet = probeTrack && probeTrack.getSettings ? probeTrack.getSettings() : {};
+      const capMaxFps = probeCaps && probeCaps.frameRate && probeCaps.frameRate.max ? probeCaps.frameRate.max : 0;
+      if ((probeSet.frameRate || 0) < 29 && capMaxFps >= 50) {
+        try {
+          for (const t of stream.getTracks()) t.stop();
+          stream = await tryGum(640, 480, { ideal: 60, min: 50 });
+          reqW = 640; reqH = 480; reqFps = 60;
+          log("Auto mode switched to 640x480@60 (unlocked sensor 60fps)");
+        } catch (_) {
+          stream = await tryGum(1280, 720, { ideal: 60, min: 24 });
+        }
       }
     } else {
-      stream = await tryConstraints({ ideal: reqFps, min: 24 });
+      const [sizePart, fpsPart] = modeVal.split("@");
+      [reqW, reqH] = sizePart.split("x").map(Number);
+      reqFps = Number(fpsPart);
+      if (reqFps >= 50) {
+        try {
+          stream = await tryGum(reqW, reqH, { ideal: reqFps, min: 50 });
+        } catch (_) {
+          try {
+            stream = await tryGum(reqW, reqH, { ideal: reqFps, min: 30 });
+          } catch (_) {
+            stream = await tryGum(reqW, reqH, { ideal: reqFps, min: 24 });
+          }
+        }
+      } else {
+        stream = await tryGum(reqW, reqH, { ideal: reqFps, min: 24 });
+      }
     }
     track = stream.getVideoTracks()[0];
     if (track && "contentHint" in track) {
@@ -636,6 +785,7 @@
     senderRef = null;
     fallbackSsrc = 0;
     transformActive = false;
+    if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
     if (transformWorker) { try { transformWorker.terminate(); } catch (_) {} transformWorker = null; }
     if (workerUrl) { try { URL.revokeObjectURL(workerUrl); } catch (_) {} workerUrl = null; }
     if (pc) { try { pc.close(); } catch (_) {} pc = null; }
@@ -674,7 +824,11 @@
     }
 
     cleanupPeer();
-    pc = new RTCPeerConnection({ iceServers: [] });
+    try {
+      pc = new RTCPeerConnection({ iceServers: [], enableCpuOveruseDetection: false });
+    } catch (_) {
+      pc = new RTCPeerConnection({ iceServers: [] });
+    }
     pc.oniceconnectionstatechange = () => {
       if (!pc) return;
       const s = pc.iceConnectionState;
@@ -754,6 +908,25 @@
       params.degradationPreference = "maintain-framerate";
       await senderRef.setParameters(params);
     } catch (_) {}
+
+    // Monitor outbound encoder fps and qualityLimitationReason for any phone diagnosis.
+    if (pc && pc.getStats) {
+      statsTimer = setInterval(async () => {
+        if (!pc || !running) return;
+        try {
+          const stats = await pc.getStats();
+          stats.forEach((r) => {
+            if (r.type === "outbound-rtp" && r.kind === "video") {
+              const efps = r.framesPerSecond !== undefined ? Math.round(r.framesPerSecond) : "?";
+              const lim = r.qualityLimitationReason || "none";
+              if (r.framesPerSecond !== undefined) {
+                stCam.textContent = `${lastCapWidth}x${lastCapHeight} @ ${efps}fps (${lim})`;
+              }
+            }
+          });
+        } catch (_) {}
+      }, 2000);
+    }
   }
 
   async function handleAnswer(msg) {
@@ -941,6 +1114,8 @@
     btnToggle.className = "btn-stop";
     setStatus("Starting...", "warn");
     try {
+      // Request motion/gyro permission inside the click user-gesture (required on iOS Safari; auto on Android Chrome).
+      await startImuStream();
       await requestWakeLock();
       await openCamera();
       log("Opening HTTPS signalling session...");
@@ -969,6 +1144,7 @@
       try { fetch(`/rtc/close?session=${encodeURIComponent(oldSid)}`, { method: "POST", keepalive: true }); } catch (_) {}
     }
     cleanupPeer();
+    stopImuStream();
     if (stream) {
       for (const t of stream.getTracks()) { try { t.stop(); } catch (_) {} }
       stream = null;

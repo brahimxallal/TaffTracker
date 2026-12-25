@@ -21,7 +21,7 @@ use super::proto::{self, Body, Envelope, Peer};
 use super::receiver::{decoder, Modes, Options, Receiver, SessionInput, MAX_QUEUED_INPUTS};
 use super::signalling::{
     unix_now_ns, AcceptedSession, PairingState, PairingStore, QrPayload, ServerIdentity, SessionSender,
-    SignallingServer, FAREWELL_TIMEOUT,
+    SignallingServer, WebImuSample, FAREWELL_TIMEOUT,
 };
 use super::types::Size;
 use crate::capture::{Frame, InferenceCounts, Source};
@@ -50,6 +50,8 @@ pub struct HostOptions {
     pub web_ui: bool,
     /// Optional local private file path to write the browser pairing URL (`https://<lan>:<port>/?invite=...`).
     pub web_url_out: Option<PathBuf>,
+    /// Optional channel receiving authenticated 6-DOF browser IMU samples (`POST /rtc/imu`).
+    pub web_imu_tx: Option<mpsc::SyncSender<WebImuSample>>,
     /// A fixed camera mode, as size and rate, instead of a probe.
     pub mode: Option<(Size, u32)>,
     pub select: SelectPolicy,
@@ -126,7 +128,7 @@ impl PairedSource {
         let server = if opts.web_ui {
             let html =
                 Arc::new(WEB_SENDER_HTML.replace("__TAFF_CERT_SHA256_B64__", &cert_sha256_b64).into_bytes());
-            SignallingServer::bind_with_web(
+            SignallingServer::bind_with_web_and_imu(
                 bind_addr,
                 opts.port,
                 opts.receiver.policy,
@@ -134,6 +136,7 @@ impl PairedSource {
                 Arc::clone(&pairing),
                 Arc::clone(&stop),
                 html,
+                opts.web_imu_tx.clone(),
             )
             .map_err(|e| anyhow::anyhow!("signalling server bind failed: {e}"))?
         } else {
@@ -772,6 +775,7 @@ mod tests {
             qr_out_path: None,
             web_ui: false,
             web_url_out: None,
+            web_imu_tx: None,
             mode: None,
             select: SelectPolicy::default(),
             counts: Arc::default(),
