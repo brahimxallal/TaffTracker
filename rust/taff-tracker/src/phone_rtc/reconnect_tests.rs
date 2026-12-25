@@ -221,6 +221,7 @@ impl Host {
             qr_out_path: Some(qr_path.clone()),
             web_ui: false,
             web_url_out: None,
+            web_imu_tx: None,
             mode: None,
             select: SelectPolicy {
                 warmup_s: 0.2,

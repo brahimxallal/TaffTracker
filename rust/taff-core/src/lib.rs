@@ -11,6 +11,7 @@
 
 pub mod assoc;
 pub mod auto_ctl;
+pub mod autocal;
 pub mod camera;
 pub mod gimbal;
 pub mod imm;

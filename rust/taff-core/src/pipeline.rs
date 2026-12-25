@@ -10,6 +10,10 @@
 
 use crate::assoc::{AssocConfig, AssocEvent, PrimaryTracker};
 use crate::auto_ctl::{AutoController, AutoCtlConfig, AutoInput, AutoPhase};
+use crate::autocal::{
+    BackgroundMotion, LaserAutoBoresight, LaserTrimConfig, MountCalConfig, MountCalStatus, OnlineMountCal,
+    PhoneImuCal, PhoneImuStatus, RawImuSample,
+};
 use crate::camera::CameraModel;
 use crate::gimbal::{GimbalEstimator, GyroFusionConfig, ServoModelConfig};
 use crate::imm::{Imm, ImmConfig, UpdateOutcome};
@@ -75,6 +79,12 @@ pub struct OutputConfig {
     pub invert_tilt: bool,
     pub pan_limit_deg: f64,
     pub tilt_limit_deg: f64,
+    /// Optional asymmetric physical servo bounds (deg, internal frame).
+    /// When `None`, falls back to symmetric `[-limit, +limit]`.
+    pub pan_min_deg: Option<f64>,
+    pub pan_max_deg: Option<f64>,
+    pub tilt_min_deg: Option<f64>,
+    pub tilt_max_deg: Option<f64>,
     /// Residual delay from packet send to the servo reaching the command (s).
     pub actuation_lead_s: f64,
     /// Cap on the whole prediction horizon from exposure (s).
@@ -121,6 +131,10 @@ impl Default for OutputConfig {
             invert_tilt: true,
             pan_limit_deg: 110.0,
             tilt_limit_deg: 73.0,
+            pan_min_deg: None,
+            pan_max_deg: None,
+            tilt_min_deg: None,
+            tilt_max_deg: None,
             actuation_lead_s: 0.048,
             lead_max_s: 0.15,
             max_project_age_s: 0.15,
@@ -161,6 +175,10 @@ pub struct TrackerConfig {
     /// Camera-on-gimbal controller. Uses a bounded IMM reference on fresh,
     /// reliable poses and incremental feedback otherwise.
     pub auto_ctl: Option<AutoCtlConfig>,
+    /// Online camera-to-gimbal roll/FOV/endstop self-calibrator (works without laser).
+    pub mount_cal: MountCalConfig,
+    /// Online 1D epipolar laser-dot closed-loop boresight trimmer (active when laser is on).
+    pub laser_trim: LaserTrimConfig,
 }
 
 impl Default for TrackerConfig {
@@ -179,6 +197,8 @@ impl Default for TrackerConfig {
             gimbal_timing_sigma_s: 0.006,
             gimbal_timing_sigma_gyro_s: 0.0015,
             auto_ctl: None,
+            mount_cal: MountCalConfig::default(),
+            laser_trim: LaserTrimConfig::default(),
         }
     }
 }
@@ -238,6 +258,14 @@ pub struct TrackerCore {
     aim_to_box: (f32, f32),
     /// EMA-smoothed apparent ear-to-ear angular width (rad) for dynamic parallax boresight.
     head_omega_rad: Option<f64>,
+    /// Online crooked-mount roll/FOV/endstop self-calibrator.
+    mount_cal: OnlineMountCal,
+    /// Online 1D epipolar laser-dot closed-loop boresight trimmer.
+    laser_trim: LaserAutoBoresight,
+    /// Online 3D smartphone IMU auto-axis, gravity-roll, and plant-delay calibrator.
+    imu_cal: PhoneImuCal,
+    /// Latest commanded gimbal rates (dps) for online gyro-to-command system ID.
+    last_cmd_vel_dps: (f64, f64),
     /// Reusable stack buffer for filtered detections (zero per-frame heap alloc).
     filtered_dets: Detections,
 }
@@ -246,6 +274,13 @@ impl TrackerCore {
     pub fn new(mut cfg: TrackerConfig, cam: CameraModel) -> Self {
         cfg.imm.r_sigma = cam.pixel_sigma_to_rad(cfg.aim_sigma_px).max(1e-5);
         let euro = cfg.output.one_euro.map(|(m, b, d)| OneEuro2::new(m, b, d));
+        let o = cfg.output;
+        let pan_min = o.pan_min_deg.unwrap_or(-o.pan_limit_deg).max(-o.pan_limit_deg);
+        let pan_max = o.pan_max_deg.unwrap_or(o.pan_limit_deg).min(o.pan_limit_deg);
+        let tilt_min = o.tilt_min_deg.unwrap_or(-o.tilt_limit_deg).max(-o.tilt_limit_deg);
+        let tilt_max = o.tilt_max_deg.unwrap_or(o.tilt_limit_deg).min(o.tilt_limit_deg);
+        let mount_cal = OnlineMountCal::new(cfg.mount_cal, pan_min, pan_max, tilt_min, tilt_max);
+        let laser_trim = LaserAutoBoresight::new(cfg.laser_trim);
         Self {
             assoc: PrimaryTracker::new(cfg.assoc, cam.width as f32, cam.height as f32),
             stabilizer: KeypointStabilizer::new(cfg.postprocess.conf_ema_alpha),
@@ -270,6 +305,10 @@ impl TrackerCore {
             micro_relock: MicroRelock::default(),
             aim_to_box: (0.0, 0.0),
             head_omega_rad: None,
+            mount_cal,
+            laser_trim,
+            imu_cal: PhoneImuCal::new(),
+            last_cmd_vel_dps: (0.0, 0.0),
             filtered_dets: Detections::default(),
         }
     }
@@ -290,18 +329,75 @@ impl TrackerCore {
     }
 
     /// Active laser/tube boresight offset (deg, internal sign), incorporating
-    /// monocular depth parallax when `parallax_*_deg_per_rad` is configured.
+    /// monocular depth parallax and online 1D epipolar laser trim.
     pub fn active_boresight_deg(&self) -> (f64, f64) {
         let o = self.cfg.output;
-        if o.parallax_pan_deg_per_rad == 0.0 && o.parallax_tilt_deg_per_rad == 0.0 {
-            return (o.boresight_pan_deg, o.boresight_tilt_deg);
+        let (tp, tt) = self.laser_trim.trim_deg();
+        let (base_p, base_t) = if o.parallax_pan_deg_per_rad == 0.0 && o.parallax_tilt_deg_per_rad == 0.0 {
+            (o.boresight_pan_deg, o.boresight_tilt_deg)
+        } else {
+            let omega = self.head_omega_rad.unwrap_or(o.parallax_ref_omega_rad).clamp(0.03, 0.35);
+            let d_om = omega - o.parallax_ref_omega_rad;
+            (
+                o.boresight_pan_deg + o.parallax_pan_deg_per_rad * d_om,
+                o.boresight_tilt_deg + o.parallax_tilt_deg_per_rad * d_om,
+            )
+        };
+        ((base_p + tp).clamp(-20.0, 20.0), (base_t + tt).clamp(-20.0, 20.0))
+    }
+
+    /// Map a pixel coordinate through the pinhole model plus online mount roll/FOV correction.
+    #[inline]
+    pub fn pixel_to_gimbal_angle(&self, u: f64, v: f64) -> (f64, f64) {
+        let (pp_nom, pt_nom) = self.cam.pixel_to_angle(u, v);
+        self.mount_cal.correct_ray(pp_nom, pt_nom)
+    }
+
+    /// Pixel location of the active laser/tube boresight crosshair.
+    pub fn boresight_pixel(&self) -> (f64, f64) {
+        let (bp, bt) = self.active_boresight_deg();
+        let (np, nt) = self.mount_cal.gimbal_to_nominal_ray(-bp.to_radians(), -bt.to_radians());
+        self.cam.angle_to_pixel(np, nt)
+    }
+
+    /// Feed static-background optical rotation into the online roll/FOV/endstop self-calibrator.
+    pub fn observe_background_motion(&mut self, bg: BackgroundMotion) {
+        if bg.t_curr_ns <= bg.t_prev_ns {
+            return;
         }
-        let omega = self.head_omega_rad.unwrap_or(o.parallax_ref_omega_rad).clamp(0.03, 0.35);
-        let d_om = omega - o.parallax_ref_omega_rad;
-        (
-            (o.boresight_pan_deg + o.parallax_pan_deg_per_rad * d_om).clamp(-20.0, 20.0),
-            (o.boresight_tilt_deg + o.parallax_tilt_deg_per_rad * d_om).clamp(-20.0, 20.0),
-        )
+        let (gp0, gt0) = self.gimbal.angle_at(bg.t_prev_ns);
+        let (gp1, gt1) = self.gimbal.angle_at(bg.t_curr_ns);
+        self.mount_cal.observe(bg, gp1 - gp0, gt1 - gt0, gp1.to_degrees(), gt1.to_degrees());
+    }
+
+    /// Feed a detected red laser spot `(u_px, v_px)` into the online 1D epipolar trimmer.
+    pub fn observe_laser_dot(&mut self, u_px: f64, v_px: f64, confidence: f64) -> bool {
+        if self.cfg.output.laser == LaserMode::Off {
+            return false;
+        }
+        // Skip laser boresight updates during fast slews (>35 dps) where rolling shutter
+        // and motion blur smear the laser centroid.
+        if let Some(t_exp) = self.last_exposure_ns {
+            let (rp, rt) = self.gimbal.rate_at(t_exp);
+            if rp.hypot(rt).to_degrees() > 35.0 {
+                return false;
+            }
+        }
+        let (lp_rad, lt_rad) = self.pixel_to_gimbal_angle(u_px, v_px);
+        let (bp, bt) = self.active_boresight_deg();
+        self.laser_trim.observe(lp_rad.to_degrees(), lt_rad.to_degrees(), bp, bt, confidence)
+    }
+
+    pub fn mount_cal_status(&self) -> MountCalStatus {
+        self.mount_cal.status()
+    }
+
+    pub fn laser_trim_deg(&self) -> (f64, f64) {
+        self.laser_trim.trim_deg()
+    }
+
+    pub fn active_limits_deg(&self) -> (f64, f64, f64, f64) {
+        self.mount_cal.limits_deg()
     }
 
     fn update_head_omega(&mut self, d: &Detection) {
@@ -367,23 +463,40 @@ impl TrackerCore {
         self.gimbal.record_gyro(t_ns, pan_rate, tilt_rate);
     }
 
+    /// Feed a raw 6-DOF browser/phone IMU sample (`DeviceMotionEvent`).
+    /// Auto-discovers clamp roll, 3D pan/tilt axes, polarity, and real-time servo lag,
+    /// fuses calibrated rates into `GimbalEstimator`, and returns `(pan_dps, tilt_dps)`
+    /// for the 100 Hz cascaded Gyro-ESO inner loop.
+    pub fn observe_phone_imu(&mut self, sample: RawImuSample) -> Option<(f64, f64)> {
+        let (vp_cmd, vt_cmd) = self.last_cmd_vel_dps;
+        let cal_rad = self.imu_cal.observe(sample, vp_cmd, vt_cmd)?;
+        self.gimbal.record_gyro(sample.t_ns, cal_rad.0, cal_rad.1);
+        if let Some(lag_s) = self.imu_cal.pan_lag_s() {
+            // Adapt nominal servo model to real measured plant lag (~0.90x xcorr lag splits
+            // dead-time and tau cleanly without over-attributing reversal backlash delay).
+            self.gimbal.set_servo_lag(0.45 * lag_s, 0.45 * lag_s);
+        }
+        Some((cal_rad.0.to_degrees(), cal_rad.1.to_degrees()))
+    }
+
+    pub fn phone_imu_status(&self) -> PhoneImuStatus {
+        self.imu_cal.status()
+    }
+
     /// Record an actual gimbal command sent by an external paced output thread
     /// (internal sign convention, degrees) so `GimbalEstimator` stays exact.
+    /// Wire packets carry zero velocity (no ESP32 extrapolation), while
+    /// `optical_vel_dps` feeds `PhoneImuCal` for online gyro-to-command system ID.
     pub fn record_actual_command(
         &mut self,
         t_ns: i64,
         pan_deg: f64,
         tilt_deg: f64,
-        pan_vel_dps: f64,
-        tilt_vel_dps: f64,
+        optical_pan_vel_dps: f64,
+        optical_tilt_vel_dps: f64,
     ) {
-        self.gimbal.record_command(
-            t_ns,
-            pan_deg.to_radians(),
-            tilt_deg.to_radians(),
-            pan_vel_dps.to_radians(),
-            tilt_vel_dps.to_radians(),
-        );
+        self.last_cmd_vel_dps = (optical_pan_vel_dps, optical_tilt_vel_dps);
+        self.gimbal.record_command(t_ns, pan_deg.to_radians(), tilt_deg.to_radians(), 0.0, 0.0);
     }
 
     /// Image shift (px) caused by gimbal rotation from `t0` to `t1`.
@@ -408,26 +521,45 @@ impl TrackerCore {
         ac: &AutoCtlConfig,
         age_s: f64,
         dt_s: f64,
+        t_exp_ns: i64,
         target: crate::imm::Estimate,
     ) -> (AutoInput, f64) {
         let o = self.cfg.output;
         let tau = self.cfg.servo.tau_s;
-        let mut horizon = (age_s + o.actuation_lead_s).min(o.lead_max_s);
+        let gyro_ok = self.gimbal.gyro_fresh(t_exp_ns);
+        // When live 100 Hz phone gyro is fused into GimbalEstimator, plant mismatch drops
+        // from ~65 ms to <5 ms — enabling adaptive Smith-Predictor lead matched to the
+        // measured servo lag plus AutoController ramp-drag pre-compensation with high phase margin.
+        let eff_lead = if gyro_ok {
+            self.imu_cal.recommended_lead_s().unwrap_or(o.actuation_lead_s)
+        } else {
+            o.actuation_lead_s
+        };
+        let eff_lead_max = if gyro_ok { o.lead_max_s.max(0.240) } else { o.lead_max_s };
+        let ramp_comp_s = if gyro_ok && dt_s > 0.0 {
+            let max_frac = (1.0 - (-30.0 * dt_s).exp()).max(0.25);
+            ((1.0 - max_frac) / max_frac * dt_s * 0.65).min(0.030)
+        } else {
+            0.0
+        };
+        let mut horizon = (age_s + eff_lead + ramp_comp_s).min(eff_lead_max);
         let (vp_dps, vt_dps) = self.lead_vel_smoother.smooth(
             target.pan_vel.to_degrees(),
             target.tilt_vel.to_degrees(),
             dt_s,
             &o.velocity_smoother,
         );
-        // Limit lead to one servo time constant of travel, including on reversals.
+        // Limit lead to one servo time constant (or full identified plant span when gyro-stabilized).
         let speed = vp_dps.hypot(vt_dps);
-        let max_offset = ac.slew_limit_dps * tau;
+        let span = if gyro_ok { (self.cfg.servo.dead_time_s + tau).max(tau) } else { tau };
+        let max_offset = ac.slew_limit_dps * span;
         if speed * horizon > max_offset {
             horizon = max_offset / speed;
         }
-        // Scale back corrections when the observation is older than the
-        // model's response time. Full corrections can amplify servo lag.
-        let gain = if age_s > tau { tau / age_s } else { 1.0 };
+        // Scale back corrections only when observation age exceeds ~2*tau (or 95 ms),
+        // keeping full responsiveness at normal wireless capture ages while damping lag spikes.
+        let tau_ref = (2.0 * tau).max(0.095);
+        let gain = if age_s > tau_ref { (tau_ref / age_s).max(0.45) } else { 1.0 };
         let (bp, bt) = self.active_boresight_deg();
         let approach = |prev: f64, pos: f64, boresight_deg: f64, v_dps: f64| {
             let mut lead = v_dps * horizon;
@@ -481,7 +613,8 @@ impl TrackerCore {
         // Where the predictor expects the subject in this frame (px).
         let expected = self.imm.predict_at(t_exp).map(|e| {
             let (gp, gt) = self.gimbal.angle_at(t_exp);
-            let (u, v) = self.cam.angle_to_pixel(e.pan - gp, e.tilt - gt);
+            let (np, nt) = self.mount_cal.gimbal_to_nominal_ray(e.pan - gp, e.tilt - gt);
+            let (u, v) = self.cam.angle_to_pixel(np, nt);
             (u as f32 + self.aim_to_box.0, v as f32 + self.aim_to_box.1)
         });
         self.filtered_dets.clear();
@@ -522,7 +655,7 @@ impl TrackerCore {
             // Commit the confidence history only if the motion filter accepts this pose.
             let mut stabilizer = self.stabilizer.clone();
             let a = aim_point(&d, &self.cfg.schema, Some(&mut stabilizer), &self.cfg.postprocess);
-            let (pp, pt) = self.cam.pixel_to_angle(a.x as f64, a.y as f64);
+            let (pp, pt) = self.pixel_to_gimbal_angle(a.x as f64, a.y as f64);
             let (gp, gt) = self.gimbal.angle_at(t_exp);
             let (rp, rt) = self.gimbal.rate_at(t_exp);
             let ts = if self.gimbal.gyro_fresh(t_exp) {
@@ -562,7 +695,12 @@ impl TrackerCore {
 
         let unseen_s = self.last_seen_ns.map_or(f64::INFINITY, |t| (t_exp - t) as f64 * 1e-9);
         let locked = self.assoc.is_locked();
-        let (phase, source, pan, tilt, vp, vt) = if let Some(ac) = self.cfg.auto_ctl {
+        let (pmin, pmax, tmin, tmax) = self.mount_cal.limits_deg();
+        let (phase, source, pan, tilt, vp, vt) = if let Some(mut ac) = self.cfg.auto_ctl {
+            ac.pan_min_deg = Some(pmin);
+            ac.pan_max_deg = Some(pmax);
+            ac.tilt_min_deg = Some(tmin);
+            ac.tilt_max_deg = Some(tmax);
             let age_ok = (0.0..o.max_project_age_s).contains(&age_s);
             let pose_ok =
                 reliable_pose || (o.project_hysteresis && self.was_projected && head_pose && locked);
@@ -572,7 +710,7 @@ impl TrackerCore {
                     self.was_projected = true;
                     let target = self.imm.estimate().expect("accepted observation initializes the IMM");
                     agility = target.agility;
-                    let (reference, lead_s) = self.projected_input(&ac, age_s, step_dt_s, target);
+                    let (reference, lead_s) = self.projected_input(&ac, age_s, step_dt_s, t_exp, target);
                     horizon = lead_s;
                     reference
                 }
@@ -649,8 +787,9 @@ impl TrackerCore {
         } else if phase == Phase::Idle {
             self.backlash.reset();
         }
-        pan = pan.clamp(-o.pan_limit_deg, o.pan_limit_deg);
-        tilt = tilt.clamp(-o.tilt_limit_deg, o.tilt_limit_deg);
+        let (pmin, pmax, tmin, tmax) = self.mount_cal.limits_deg();
+        pan = pan.clamp(pmin, pmax);
+        tilt = tilt.clamp(tmin, tmax);
         let (raw_vp, raw_vt) = if self.cfg.auto_ctl.is_some()
             && (o.one_euro.is_some() || o.backlash.enabled || relock_gain < 1.0)
         {

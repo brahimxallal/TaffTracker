@@ -1903,7 +1903,7 @@ impl SignallingServer {
         pairing: Arc<Mutex<PairingState>>,
         stop: Arc<AtomicBool>,
     ) -> Result<Self, SignallingError> {
-        Self::bind_inner(addr, port, policy, identity, pairing, stop, HANDSHAKE_TIMEOUT, None)
+        Self::bind_inner(addr, port, policy, identity, pairing, stop, HANDSHAKE_TIMEOUT, None, None)
     }
 
     /// Binds on `addr:port` serving `web_html` on HTTPS `GET /` and WebSocket signalling on `WSS /rtc`.
@@ -1916,7 +1916,32 @@ impl SignallingServer {
         stop: Arc<AtomicBool>,
         web_html: Arc<Vec<u8>>,
     ) -> Result<Self, SignallingError> {
-        Self::bind_inner(addr, port, policy, identity, pairing, stop, HANDSHAKE_TIMEOUT, Some(web_html))
+        Self::bind_inner(addr, port, policy, identity, pairing, stop, HANDSHAKE_TIMEOUT, Some(web_html), None)
+    }
+
+    /// Binds on `addr:port` serving `web_html` plus the authenticated binary `POST /rtc/imu` telemetry path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_with_web_and_imu(
+        addr: Ipv4Addr,
+        port: u16,
+        policy: LanPolicy,
+        identity: ServerIdentity,
+        pairing: Arc<Mutex<PairingState>>,
+        stop: Arc<AtomicBool>,
+        web_html: Arc<Vec<u8>>,
+        imu_tx: Option<mpsc::SyncSender<WebImuSample>>,
+    ) -> Result<Self, SignallingError> {
+        Self::bind_inner(
+            addr,
+            port,
+            policy,
+            identity,
+            pairing,
+            stop,
+            HANDSHAKE_TIMEOUT,
+            Some(web_html),
+            imu_tx,
+        )
     }
 
     fn bind_with_handshake_timeout(
@@ -1928,7 +1953,7 @@ impl SignallingServer {
         stop: Arc<AtomicBool>,
         handshake_timeout: Duration,
     ) -> Result<Self, SignallingError> {
-        Self::bind_inner(addr, port, policy, identity, pairing, stop, handshake_timeout, None)
+        Self::bind_inner(addr, port, policy, identity, pairing, stop, handshake_timeout, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1941,6 +1966,7 @@ impl SignallingServer {
         stop: Arc<AtomicBool>,
         handshake_timeout: Duration,
         web_html: Option<Arc<Vec<u8>>>,
+        imu_tx: Option<mpsc::SyncSender<WebImuSample>>,
     ) -> Result<Self, SignallingError> {
         if addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast() {
             return Err(SignallingError::InvalidBindAddress);
@@ -1957,7 +1983,8 @@ impl SignallingServer {
         let stop_clone = Arc::clone(&stop);
         let budget_clone = Arc::clone(&budget);
 
-        let web_hub = web_html.as_ref().map(|_| Arc::new(Mutex::new(WebSessionHub::default())));
+        let web_hub =
+            web_html.as_ref().map(|_| Arc::new(Mutex::new(WebSessionHub { imu_tx, ..Default::default() })));
 
         let listener_thread = thread::Builder::new()
             .name("phone-rtc-wss".to_string())
@@ -2178,12 +2205,26 @@ struct WebActiveSession {
     _poll: Poll,
 }
 
+/// One 6-DOF browser IMU sample received over authenticated HTTPS `POST /rtc/imu`.
+/// Binary wire format per record: 32 bytes LE (`[f64 phone_ms, f32 gx, gy, gz (deg/s), f32 ax, ay, az (m/s²)]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WebImuSample {
+    pub arrived_ns: i64,
+    pub phone_ms: f64,
+    pub gyro_dps: [f64; 3],
+    pub accel_mps2: [f64; 3],
+}
+
+const WEB_IMU_RECORD_BYTES: usize = 32;
+const WEB_IMU_MAX_BATCH: usize = 32;
+
 /// Same-origin HTTPS fetch signalling sessions for iOS Safari (whose WebSocket stack does not
 /// inherit click-through self-signed TLS trust from the page load).
 #[derive(Default)]
 struct WebSessionHub {
     pending: BTreeMap<String, WebPendingEntry>,
     active: BTreeMap<String, Arc<Mutex<WebActiveSession>>>,
+    imu_tx: Option<mpsc::SyncSender<WebImuSample>>,
 }
 
 impl WebSessionHub {
@@ -2523,6 +2564,19 @@ fn serve_web_http_loop(
                     req_deadline,
                 )
             }
+            ("POST", "/rtc/imu") => {
+                let sid = query_param(query, "session").unwrap_or("");
+                let status = handle_web_imu(sid, &body, hub, pairing);
+                write_http_response(
+                    stream,
+                    status,
+                    "application/json",
+                    b"{}",
+                    keep_alive && status.starts_with("200"),
+                    stop,
+                    req_deadline,
+                )
+            }
             ("POST", "/rtc/close") => {
                 if let Some(sid) = query_param(query, "session") {
                     close_web_session(sid, hub, pairing);
@@ -2715,6 +2769,68 @@ fn handle_web_poll(
         }
     }
     ("200 OK", format!("[{}]", out.join(",")))
+}
+
+fn parse_web_imu_batch(body: &[u8], arrived_ns: i64) -> Option<Vec<WebImuSample>> {
+    if body.is_empty()
+        || body.len() % WEB_IMU_RECORD_BYTES != 0
+        || body.len() > WEB_IMU_RECORD_BYTES * WEB_IMU_MAX_BATCH
+    {
+        return None;
+    }
+    let count = body.len() / WEB_IMU_RECORD_BYTES;
+    let mut out = Vec::with_capacity(count);
+    for chunk in body.chunks_exact(WEB_IMU_RECORD_BYTES) {
+        let phone_ms = f64::from_le_bytes(chunk[0..8].try_into().ok()?);
+        let f = |off: usize| f32::from_le_bytes(chunk[off..off + 4].try_into().unwrap()) as f64;
+        let gyro_dps = [f(8), f(12), f(16)];
+        let accel_mps2 = [f(20), f(24), f(28)];
+        if !phone_ms.is_finite()
+            || !(0.0..=1e14).contains(&phone_ms)
+            || !gyro_dps.iter().all(|v| v.is_finite() && v.abs() <= 2000.0)
+            || !accel_mps2.iter().all(|v| v.is_finite() && v.abs() <= 200.0)
+        {
+            continue;
+        }
+        out.push(WebImuSample { arrived_ns, phone_ms, gyro_dps, accel_mps2 });
+    }
+    Some(out)
+}
+
+fn handle_web_imu(
+    sid: &str,
+    body: &[u8],
+    hub: &Arc<Mutex<WebSessionHub>>,
+    pairing: &Arc<Mutex<PairingState>>,
+) -> &'static str {
+    if sid.is_empty() {
+        return "400 Bad Request";
+    }
+    let (active_arc, imu_tx) = match hub.lock() {
+        Ok(h) => (h.active.get(sid).cloned(), h.imu_tx.clone()),
+        Err(_) => return "500 Internal Server Error",
+    };
+    let Some(active) = active_arc else {
+        return "410 Gone";
+    };
+    let (device_id, key) = match active.lock() {
+        Ok(g) => (g.device_id.clone(), g.key),
+        Err(_) => return "500 Internal Server Error",
+    };
+    if !pairing.lock().is_ok_and(|g| g.is_session_authorized(&device_id, sid, &key)) {
+        close_web_session(sid, hub, pairing);
+        return "410 Gone";
+    }
+    let arrived_ns = now_ns();
+    let Some(samples) = parse_web_imu_batch(body, arrived_ns) else {
+        return "400 Bad Request";
+    };
+    if let Some(tx) = imu_tx {
+        for s in samples {
+            let _ = tx.try_send(s);
+        }
+    }
+    "200 OK"
 }
 
 fn handle_web_send(
@@ -4776,5 +4892,43 @@ pub(super) mod tests {
         assert_eq!(received, pong_json);
 
         stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn parse_web_imu_batch_decodes_binary_records_and_rejects_malformed() {
+        assert!(parse_web_imu_batch(&[], 100).is_none());
+        assert!(parse_web_imu_batch(&[0u8; 31], 100).is_none());
+        assert!(
+            parse_web_imu_batch(&vec![0u8; WEB_IMU_RECORD_BYTES * (WEB_IMU_MAX_BATCH + 1)], 100).is_none()
+        );
+
+        let mut buf = Vec::new();
+        for k in 0..2 {
+            let t_ms = 1234.5 + k as f64 * 10.0;
+            buf.extend_from_slice(&t_ms.to_le_bytes());
+            for v in [1.5f32, -2.5, 3.5, 0.1, 9.81, -0.2] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let batch = parse_web_imu_batch(&buf, 9_999_000).expect("valid batch");
+        assert_eq!(batch.len(), 2);
+        assert!((batch[0].phone_ms - 1234.5).abs() < 1e-6);
+        assert!((batch[1].phone_ms - 1244.5).abs() < 1e-6);
+        assert!((batch[0].gyro_dps[0] - 1.5).abs() < 1e-5);
+        assert!((batch[0].accel_mps2[1] - 9.81).abs() < 1e-4);
+        assert_eq!(batch[0].arrived_ns, 9_999_000);
+
+        // NaN, negative phone_ms, and extreme out-of-range timestamps must be filtered out safely.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&(-5.0f64).to_le_bytes());
+        for v in [0.0f32, 0.0, 0.0, 0.0, 9.81, 0.0] {
+            bad.extend_from_slice(&v.to_le_bytes());
+        }
+        bad.extend_from_slice(&1e18f64.to_le_bytes());
+        for v in [0.0f32, 0.0, 0.0, 0.0, 9.81, 0.0] {
+            bad.extend_from_slice(&v.to_le_bytes());
+        }
+        let filtered = parse_web_imu_batch(&bad, 9_999_000).expect("valid framing");
+        assert!(filtered.is_empty(), "out-of-range timestamps must be dropped");
     }
 }

@@ -21,7 +21,7 @@ def main() -> int:
         return 2
     url_path = Path(sys.argv[1])
     since = float(sys.argv[2]) if len(sys.argv) >= 3 else 0.0
-    deadline = time.monotonic() + 20.0
+    deadline = time.monotonic() + 60.0
     url = ""
     while time.monotonic() < deadline:
         if url_path.exists():
@@ -52,7 +52,7 @@ def main() -> int:
     canvas[:size, :size] = bgr
     cv2.putText(
         canvas,
-        "Scan with iPhone Camera -> Safari",
+        "Scan with Phone Camera -> Browser",
         (24, size + 28),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.65,
@@ -62,7 +62,7 @@ def main() -> int:
     )
     cv2.putText(
         canvas,
-        "Press any key or close window after opening",
+        "Press Q / Esc or close X after opening",
         (36, size + 54),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.48,
@@ -70,12 +70,14 @@ def main() -> int:
         1,
         cv2.LINE_AA,
     )
-    win = "TAFF iPhone Safari Pairing QR"
+    win = "TAFF Phone WebRTC Pairing QR"
     cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
+    cv2.setWindowProperty(win, cv2.WND_PROP_TOPMOST, 1)
     cv2.imshow(win, canvas)
-    t_end = time.monotonic() + 120.0
+    t_end = time.monotonic() + 300.0
     while time.monotonic() < t_end:
-        if cv2.waitKey(100) != -1:
+        k = cv2.waitKey(100) & 0xFF
+        if k in (27, ord("q"), ord("Q")):
             break
         if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
             break
