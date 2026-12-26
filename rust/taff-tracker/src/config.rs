@@ -39,6 +39,7 @@ pub enum Target {
     #[default]
     Human,
     Dog,
+    Object,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,11 +52,22 @@ pub struct CameraCfg {
     pub fov: f64,
     pub capture_width: u32,
     pub capture_height: u32,
+    /// Optional rolling-shutter full-frame readout duration (ms). `None` uses source default
+    /// (8 ms for smartphone rolling-shutter sources, 0 ms for global-shutter/synthetic).
+    pub rolling_shutter_ms: Option<f64>,
 }
 
 impl Default for CameraCfg {
     fn default() -> Self {
-        Self { width: 640, height: 640, fps: 60, fov: 66.2, capture_width: 640, capture_height: 480 }
+        Self {
+            width: 640,
+            height: 640,
+            fps: 60,
+            fov: 66.2,
+            capture_width: 640,
+            capture_height: 480,
+            rolling_shutter_ms: None,
+        }
     }
 }
 
@@ -417,6 +429,7 @@ impl FileConfig {
         let schema = match self.target {
             Target::Human => PoseSchema::human(),
             Target::Dog => PoseSchema::dog(),
+            Target::Object => PoseSchema::object(),
         };
         let mut c = TrackerConfig { schema, ..TrackerConfig::default() };
         c.output.invert_pan = self.gimbal.invert_pan;
@@ -453,6 +466,11 @@ impl FileConfig {
         if let Some(tau) = self.gimbal.servo_tau_s {
             if tau.is_finite() && tau > 0.0 {
                 c.servo.tau_s = tau;
+            }
+        }
+        if let Some(rs_ms) = self.camera.rolling_shutter_ms {
+            if rs_ms.is_finite() && rs_ms >= 0.0 {
+                c.rolling_shutter_readout_s = (rs_ms * 1e-3).min(0.033);
             }
         }
         // Decouple wireless projection validity (up to 250 ms) from the 150 ms lead cap

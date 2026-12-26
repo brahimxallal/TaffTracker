@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use taff_core::autocal::{BacklashId, HarmonicPpec};
 use taff_core::protocol::{clamp_i16, TrackingPacketV2, FLAG_FAST_MOTION, FLAG_RELAY_ON, PACKET_V2_SIZE};
 
 use crate::clock::now_ns;
@@ -187,13 +188,28 @@ pub(crate) struct AxisState {
     /// Active engagement direction (`-1`, `0`, `+1`) and reversal pocket anchor.
     pub(crate) contact_dir: i8,
     pub(crate) pocket_anchor: f64,
-    /// Ring buffer of recent optical velocities for delay-aligned Gyro-ESO comparison.
+    /// Ring buffer of recent `(optical_pos, optical_vel, wire_pos)` for delay-aligned Gyro-ESO,
+    /// BacklashId, and HarmonicPpec learning.
     pub(crate) vel_hist: [f64; VEL_HIST_LEN],
+    pub(crate) pos_hist: [f64; VEL_HIST_LEN],
+    pub(crate) wire_hist: [f64; VEL_HIST_LEN],
     pub(crate) vel_idx: usize,
+    /// Online reversal dead-play identifier (adapts inverse-play automatically to any servo).
+    pub(crate) backlash_id: BacklashId,
+    /// Online PHD2-inspired harmonic gear-ripple + gravity-sag feedforward learner.
+    pub(crate) ppec: HarmonicPpec,
+    /// Cooldown (s) blanking PPEC updates right after a direction reversal.
+    pub(crate) ppec_rev_blank_s: f64,
 }
 
 impl Default for AxisState {
     fn default() -> Self {
+        Self::new(false, 1.50, 2.0)
+    }
+}
+
+impl AxisState {
+    pub(crate) fn new(enable_gravity_sag: bool, max_half_play_deg: f64, ppec_max_deg: f64) -> Self {
         Self {
             pos: 0.0,
             vel: 0.0,
@@ -205,12 +221,14 @@ impl Default for AxisState {
             contact_dir: 0,
             pocket_anchor: 0.0,
             vel_hist: [0.0; VEL_HIST_LEN],
+            pos_hist: [0.0; VEL_HIST_LEN],
+            wire_hist: [0.0; VEL_HIST_LEN],
             vel_idx: 0,
+            backlash_id: BacklashId::new(max_half_play_deg),
+            ppec: HarmonicPpec::new(ppec_max_deg, enable_gravity_sag),
+            ppec_rev_blank_s: 0.0,
         }
     }
-}
-
-impl AxisState {
     pub(crate) fn update_goal_vel(&mut self, raw_vel: f64, max_vel: f64) {
         let clamped = raw_vel.clamp(-max_vel, max_vel);
         // Soft deadband below 3.5 dps so stationary pose noise never feeds forward,
@@ -246,17 +264,48 @@ impl AxisState {
             self.pos = (self.pos + self.vel * dt).clamp(p.min_deg, p.max_deg);
         }
 
-        // Record optical velocity for delay-aligned Gyro-ESO comparison.
+        // Record optical pos/vel and current wire angle for delay-aligned Gyro-ESO, BacklashId & PPEC.
+        let cur_wire = self.wire_pos(p.min_deg, p.max_deg);
         self.vel_hist[self.vel_idx] = self.vel;
-        let lag_ticks = ((plant_lag_s / dt).round() as usize).clamp(1, VEL_HIST_LEN - 1);
-        let delayed_vel = self.vel_hist[(self.vel_idx + VEL_HIST_LEN - lag_ticks) % VEL_HIST_LEN];
+        self.pos_hist[self.vel_idx] = self.pos;
+        self.wire_hist[self.vel_idx] = cur_wire;
+        let lag_ticks = ((plant_lag_s / dt).round() as usize).clamp(1, VEL_HIST_LEN - 2);
+        let d_idx = (self.vel_idx + VEL_HIST_LEN - lag_ticks) % VEL_HIST_LEN;
+        let d_prev_idx = (d_idx + VEL_HIST_LEN - 1) % VEL_HIST_LEN;
+        let delayed_vel = self.vel_hist[d_idx];
+        let delayed_accel = (delayed_vel - self.vel_hist[d_prev_idx]) / dt;
+        let delayed_pos = self.pos_hist[d_idx];
+        let delayed_wire = self.wire_hist[d_idx];
         self.vel_idx = (self.vel_idx + 1) % VEL_HIST_LEN;
 
+        let near_stop = self.pos <= p.min_deg + 2.5 || self.pos >= p.max_deg - 2.5;
+        self.ppec_rev_blank_s = (self.ppec_rev_blank_s - dt).max(0.0);
+        if let Some(g_dps) = gyro_dps {
+            self.backlash_id.observe(delayed_wire, delayed_vel, g_dps, dt, near_stop);
+            self.ppec.observe_rate(
+                delayed_pos,
+                delayed_vel,
+                delayed_accel,
+                g_dps,
+                dt,
+                near_stop,
+                self.ppec_rev_blank_s > 0.0,
+            );
+        }
+
         // 1. Persistent inverse-play gear bias (activates only outside anti-chatter pocket).
-        // When live gyro system-ID detects a fast digital bus servo (lag < 60 ms, e.g. STS3215),
-        // automatically scale down nominal hobby-gear play so digital servos never over-kick.
-        let eff_half_play = if gyro_dps.is_some() && plant_lag_s < 0.060 {
+        // Fast digital bus servos (`plant_lag_s < 60 ms`, e.g. STS3215) stay tightly bounded
+        // so 1st-order acceleration lag never inflates backlash kicks; hobby servos use
+        // online-measured `BacklashId` once >=3 reversals calibrate the attached gearbox.
+        let digital_cap = if gyro_dps.is_some() && plant_lag_s < 0.060 {
             p.half_play * ((plant_lag_s - 0.025) / 0.035).clamp(0.10, 1.0)
+        } else {
+            p.half_play.max(1.50)
+        };
+        let eff_half_play = if let Some(learned) = self.backlash_id.learned_half_play_deg() {
+            (learned * 0.70).clamp(0.0, digital_cap)
+        } else if gyro_dps.is_some() && plant_lag_s < 0.060 {
+            digital_cap
         } else {
             p.half_play
         };
@@ -308,12 +357,13 @@ impl AxisState {
         if eff_eso_max > 0.0 {
             self.eso_cooldown_s = (self.eso_cooldown_s - dt).max(0.0);
             if let Some(g_dps) = gyro_dps {
-                // On direction reversal, release previous opposite-direction ESO bias smoothly.
+                // On direction reversal, release previous opposite-direction ESO bias smoothly
+                // and blank PPEC learning across the reversal dead-zone.
                 if prev_dir != 0 && self.contact_dir != prev_dir {
                     self.eso_target *= 0.25;
                     self.eso_cooldown_s = 0.0;
+                    self.ppec_rev_blank_s = (plant_lag_s + 0.14).clamp(0.16, 0.40);
                 }
-                let near_stop = self.pos <= p.min_deg + 2.5 || self.pos >= p.max_deg - 2.5;
                 if !near_stop && delayed_vel.abs() >= 10.0 && self.vel * delayed_vel > 0.0 {
                     let dir = delayed_vel.signum();
                     let aligned_gyro = g_dps * dir;
@@ -343,7 +393,8 @@ impl AxisState {
 
     #[inline]
     pub(crate) fn wire_pos(&self, min_deg: f64, max_deg: f64) -> f64 {
-        (self.pos + self.gear_bias + self.eso_bias).clamp(min_deg, max_deg)
+        (self.pos + self.gear_bias + self.eso_bias + self.ppec.feedforward_deg(self.pos))
+            .clamp(min_deg, max_deg)
     }
 }
 
@@ -383,8 +434,8 @@ impl ServoPacer {
                 let ps = if cfg.invert_pan { -1.0 } else { 1.0 };
                 let ts = if cfg.invert_tilt { -1.0 } else { 1.0 };
 
-                let mut pan = AxisState::default();
-                let mut tilt = AxisState::default();
+                let mut pan = AxisState::new(false, 1.60, 2.0);
+                let mut tilt = AxisState::new(true, 1.00, 3.5);
                 let mut last_goal_ns = 0i64;
                 let mut seq = 0u16;
                 let mut last_ts_ms = 0u32;

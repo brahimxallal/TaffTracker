@@ -116,17 +116,20 @@ mod onnx {
         size: usize,
         decoder: Decoder,
         provider: String,
+        rfdetr_swapped: bool,
     }
 
     impl OnnxDetector {
         /// `engine_dir` holds the TensorRT engine cache (first run builds it,
         /// which takes minutes; later runs load it in seconds).
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             model: &std::path::Path,
             ort_dylib: Option<&std::path::Path>,
             size: u32,
             num_keypoints: usize,
             conf: f32,
+            class_filter: Option<u16>,
             engine_dir: &str,
             provider: &str,
         ) -> Result<Self> {
@@ -141,12 +144,22 @@ mod onnx {
                 bail!("unknown provider {provider:?}, expected auto, tensorrt, cuda or cpu");
             }
             if matches!(provider, "auto" | "tensorrt") {
-                match Self::open(&env, model, size, num_keypoints, conf, engine_dir, provider, true) {
+                match Self::open(
+                    &env,
+                    model,
+                    size,
+                    num_keypoints,
+                    conf,
+                    class_filter,
+                    engine_dir,
+                    provider,
+                    true,
+                ) {
                     Ok(detector) => return Ok(detector),
                     Err(e) => eprintln!("detector: ordinary calls instead of a CUDA graph: {e:#}"),
                 }
             }
-            Self::open(&env, model, size, num_keypoints, conf, engine_dir, provider, false)
+            Self::open(&env, model, size, num_keypoints, conf, class_filter, engine_dir, provider, false)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -156,6 +169,7 @@ mod onnx {
             size: u32,
             num_keypoints: usize,
             conf: f32,
+            class_filter: Option<u16>,
             engine_dir: &str,
             provider: &str,
             graph: bool,
@@ -200,19 +214,56 @@ mod onnx {
             if dims.len() != 4 || dims.iter().zip(expected).any(|(&dim, want)| dim > 0 && dim != want) {
                 bail!("model input {dims:?} does not match {expected:?}, check --imgsz or models.image_size");
             }
-            // Work out the output layout from its shape.
-            let shape: Vec<i64> = match session.outputs()[0].dtype().tensor_shape() {
-                Some(s) => s.iter().copied().collect(),
-                None => bail!("model output is not a tensor"),
-            };
+            // Work out the output layout from model output shape(s):
+            //   - 1 output `[1, 5+3K, N]`      -> Raw single-class pose
+            //   - 1 output `[1, 4+C, N]` (K=0) -> RawMultiClass (YOLO26/YOLOE box detection)
+            //   - 1 output `[1, N, 6+3K]`      -> EndToEnd NMS-free (YOLO26/YOLOE pose or box)
+            //   - 2 outputs `[1, Q, 4]` + `[1, Q, C]` -> RfDetr (Apache-2.0 RF-DETR)
+            let out_shapes: Vec<Vec<i64>> = session
+                .outputs()
+                .iter()
+                .map(|o| {
+                    o.dtype()
+                        .tensor_shape()
+                        .map(|s| s.iter().copied().collect())
+                        .context("model output is not a tensor")
+                })
+                .collect::<Result<_>>()?;
+            ensure!(!out_shapes.is_empty(), "model has no outputs");
             let k3 = (num_keypoints * 3) as i64;
-            let layout = match shape.as_slice() {
-                [_, c, n] if *c == 5 + k3 && *n > 0 => Layout::Raw { anchors: *n as usize },
-                [_, n, c] if *c == 6 + k3 && *n > 0 => Layout::EndToEnd { rows: *n as usize },
-                _ => bail!("unexpected output shape {shape:?} for {num_keypoints} keypoints (export with a fixed imgsz)"),
+            let (layout, out_shapes_bind): (Layout, Vec<[i64; 3]>) = if num_keypoints == 0
+                && out_shapes.len() >= 2
+                && out_shapes[0].len() == 3
+                && out_shapes[1].len() == 3
+                && out_shapes[0][1] == out_shapes[1][1]
+                && out_shapes[0][1] > 0
+                && ((out_shapes[0][2] == 4 && out_shapes[1][2] > 0)
+                    || (out_shapes[1][2] == 4 && out_shapes[0][2] > 0))
+            {
+                let (b_idx, l_idx) = if out_shapes[0][2] == 4 { (0, 1) } else { (1, 0) };
+                let q = out_shapes[b_idx][1] as usize;
+                let c = out_shapes[l_idx][2] as usize;
+                (
+                    Layout::RfDetr { queries: q, classes: c },
+                    vec![[1, out_shapes[0][1], out_shapes[0][2]], [1, out_shapes[1][1], out_shapes[1][2]]],
+                )
+            } else {
+                let shape = &out_shapes[0];
+                let layout = match shape.as_slice() {
+                    [_, c, n] if *c == 5 + k3 && *n > 0 => Layout::Raw { anchors: *n as usize },
+                    [_, n, c] if *c == 6 + k3 && *n > 0 => Layout::EndToEnd { rows: *n as usize },
+                    [_, c, n] if num_keypoints == 0 && *c >= 5 && *n > 0 => {
+                        Layout::RawMultiClass { classes: (*c - 4) as usize, anchors: *n as usize }
+                    }
+                    _ => bail!(
+                        "unexpected output shape {shape:?} for {num_keypoints} keypoints (export with a fixed imgsz; use --target object for box-only YOLO/YOLOE/RF-DETR models)"
+                    ),
+                };
+                (layout, vec![[1, shape[1], shape[2]]])
             };
+            let rfdetr_swapped = matches!(layout, Layout::RfDetr { .. }) && out_shapes[0][2] != 4;
             let graph = match graph {
-                true => Some(CudaGraph::new(&mut session, size as usize, [1, shape[1], shape[2]])?),
+                true => Some(CudaGraph::new(&mut session, size as usize, &out_shapes_bind)?),
                 false => None,
             };
             Ok(Self {
@@ -220,8 +271,9 @@ mod onnx {
                 session,
                 input_name,
                 size: size as usize,
-                decoder: Decoder::new(layout, num_keypoints, conf, 0.45),
+                decoder: Decoder::new(layout, num_keypoints, conf, 0.45).with_class_filter(class_filter),
                 provider: provider.to_string(),
+                rfdetr_swapped,
             })
         }
     }
@@ -233,8 +285,8 @@ mod onnx {
     struct CudaGraph {
         binding: IoBinding,
         input: Tensor<f32>,
-        output: Tensor<f32>,
-        host_output: Vec<f32>,
+        outputs: Vec<Tensor<f32>>,
+        host_outputs: Vec<Vec<f32>>,
         cuda: Cuda,
         /// Writes `input` from the raw frame. None: the CPU converts the frames.
         converter: Option<CardConverter>,
@@ -242,18 +294,23 @@ mod onnx {
 
     impl CudaGraph {
         /// Fails unless the graph gives the results of ordinary calls.
-        fn new(session: &mut Session, size: usize, output_shape: [i64; 3]) -> Result<Self> {
+        fn new(session: &mut Session, size: usize, output_shapes: &[[i64; 3]]) -> Result<Self> {
             let card =
                 MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?;
             let card = Allocator::new(session, card)?;
             let input = Tensor::<f32>::new(&card, [1, 3, size, size])?;
-            let mut output = Tensor::<f32>::new(&card, output_shape)?;
+            let mut outputs = Vec::with_capacity(output_shapes.len());
+            let mut host_outputs = Vec::with_capacity(output_shapes.len());
             let mut binding = session.create_binding()?;
             binding.bind_input(session.inputs()[0].name(), &input)?;
-            binding.bind_output(session.outputs()[0].name(), &mut output)?;
-            let host_output = vec![0.0; output_shape.iter().product::<i64>() as usize];
+            for (idx, &shape) in output_shapes.iter().enumerate() {
+                let mut t = Tensor::<f32>::new(&card, shape)?;
+                binding.bind_output(session.outputs()[idx].name(), &mut t)?;
+                host_outputs.push(vec![0.0; shape.iter().product::<i64>() as usize]);
+                outputs.push(t);
+            }
             let mut graph =
-                Self { binding, input, output, host_output, cuda: Cuda::load()?, converter: None };
+                Self { binding, input, outputs, host_outputs, cuda: Cuda::load()?, converter: None };
 
             // The first call of a session is an ordinary one, the second records the graph, later ones replay it.
             let checkerboard = |square: usize| -> Vec<f32> {
@@ -261,14 +318,14 @@ mod onnx {
             };
             let pictures = [checkerboard(16), checkerboard(50)];
             let expected = [
-                graph.run(session, Some(&pictures[0]))?.to_vec(),
-                graph.run(session, Some(&pictures[1]))?.to_vec(),
+                graph.run(session, Some(&pictures[0]))?[0].clone(),
+                graph.run(session, Some(&pictures[1]))?[0].clone(),
             ];
             ensure!(expected[0] != expected[1], "two test pictures give the same result");
             for _ in 0..3 {
                 for (picture, expected) in pictures.iter().zip(&expected) {
                     ensure!(
-                        graph.run(session, Some(picture))? == expected,
+                        graph.run(session, Some(picture))?[0] == *expected,
                         "it does not repeat its first results"
                     );
                 }
@@ -281,7 +338,7 @@ mod onnx {
         }
 
         /// `None`: the converter has written the input on the card and waited for it.
-        fn run(&mut self, session: &mut Session, input: Option<&[f32]>) -> Result<&[f32]> {
+        fn run(&mut self, session: &mut Session, input: Option<&[f32]>) -> Result<&[Vec<f32>]> {
             let cuda = &self.cuda;
             if let Some(input) = input {
                 ensure!(input.len() as i64 == self.input.shape().iter().product::<i64>(), "wrong input size");
@@ -297,17 +354,18 @@ mod onnx {
                 }
             }
             session.run_binding(&self.binding)?;
-            let output = &mut self.host_output[..];
-            // SAFETY: the tensor on the card is as long as the slice.
+            // SAFETY: each device tensor is as long as its host buffer.
             unsafe {
                 done((cuda.wait)())?;
-                done((cuda.copy_out)(
-                    output.as_mut_ptr().cast(),
-                    self.output.data_ptr() as u64,
-                    size_of_val(output),
-                ))?;
+                for (host, dev) in self.host_outputs.iter_mut().zip(&self.outputs) {
+                    done((cuda.copy_out)(
+                        host.as_mut_ptr().cast(),
+                        dev.data_ptr() as u64,
+                        size_of_val(&host[..]),
+                    ))?;
+                }
             }
-            Ok(output)
+            Ok(&self.host_outputs)
         }
     }
 
@@ -601,17 +659,32 @@ mod onnx {
             let s = self.size;
             let t0 = crate::clock::now_ns();
             let outputs;
-            let out = match &mut self.graph {
-                Some(graph) => graph.run(&mut self.session, input)?,
+            let (out0, out1): (&[f32], Option<&[f32]>) = match &mut self.graph {
+                Some(graph) => {
+                    let bufs = graph.run(&mut self.session, input)?;
+                    (&bufs[0], bufs.get(1).map(|v| &v[..]))
+                }
                 None => {
                     let input = input.context("no input: without a graph the CPU converts every frame")?;
                     let tensor = TensorRef::from_array_view(([1usize, 3, s, s], input))?;
                     outputs = self.session.run(ort::inputs![self.input_name.as_str() => tensor])?;
-                    outputs[0].try_extract_tensor::<f32>()?.1
+                    let o0 = outputs[0].try_extract_tensor::<f32>()?.1;
+                    let o1 = if matches!(self.decoder.layout, Layout::RfDetr { .. }) {
+                        Some(outputs[1].try_extract_tensor::<f32>()?.1)
+                    } else {
+                        None
+                    };
+                    (o0, o1)
                 }
             };
             let t1 = crate::clock::now_ns();
-            self.decoder.decode(out, lb, dets);
+            if matches!(self.decoder.layout, Layout::RfDetr { .. }) {
+                let o1 = out1.context("RF-DETR model requires two output tensors")?;
+                let (boxes, logits) = if self.rfdetr_swapped { (o1, out0) } else { (out0, o1) };
+                self.decoder.decode_rfdetr(boxes, logits, s as f32, lb, dets);
+            } else {
+                self.decoder.decode(out0, lb, dets);
+            }
             let t2 = crate::clock::now_ns();
             Ok(DetectTimes { inference_ns: t1 - t0, decode_ns: t2 - t1 })
         }
@@ -709,7 +782,7 @@ mod onnx {
             let model = std::path::Path::new("../../models/yolo26n-person-17pose.onnx");
             // Every row counts as a detection.
             let open = |graph| {
-                OnnxDetector::open(&env, model, SIZE as u32, 17, 0.0, "../engines", "tensorrt", graph)
+                OnnxDetector::open(&env, model, SIZE as u32, 17, 0.0, None, "../engines", "tensorrt", graph)
             };
             let (mut ordinary, mut graph) = (open(false)?, open(true)?);
             assert!(!ordinary.name().contains("CUDA graph"), "{}", ordinary.name());

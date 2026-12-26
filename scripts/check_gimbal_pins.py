@@ -107,24 +107,46 @@ def _load_default_host() -> str:
                 candidates.append(ip)
     except Exception:
         pass
+    local_ips: set[str] = set()
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
-        local_ip = s.getsockname()[0]
+        local_ips.add(s.getsockname()[0])
         s.close()
-        prefix = ".".join(local_ip.split(".")[:3]) + "."
-        for last in range(1, 255):
-            ip = f"{prefix}{last}"
-            if ip != local_ip and ip not in candidates:
-                candidates.append(ip)
     except Exception:
         pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            local_ips.add(info[4][0])
+    except Exception:
+        pass
+    scanned_prefixes: set[str] = set()
+    for local_ip in sorted(local_ips):
+        parts = local_ip.split(".")
+        if len(parts) != 4:
+            continue
+        first, second = int(parts[0]), int(parts[1])
+        is_private = (
+            first == 10
+            or (first == 192 and second == 168)
+            or (first == 172 and 16 <= second <= 31)
+        )
+        if not is_private:
+            continue
+        prefix = ".".join(parts[:3]) + "."
+        if prefix in scanned_prefixes:
+            continue
+        scanned_prefixes.add(prefix)
+        for last in range(1, 255):
+            ip = f"{prefix}{last}"
+            if ip not in local_ips and ip not in candidates:
+                candidates.append(ip)
 
     def _check(ip: str) -> str | None:
-        st = get_status(ip, 8080, timeout=0.45)
+        st = get_status(ip, 8080, timeout=1.2)
         return ip if (st and st.get("project") == "esp32s3_gimbal") else None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
         for res in ex.map(_check, candidates):
             if res:
                 return res

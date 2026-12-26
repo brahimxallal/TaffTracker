@@ -356,6 +356,26 @@ impl GimbalEstimator {
         (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac)
     }
 
+    /// Pure command-space servo model angle (rad) at a past instant, without gyro fusion.
+    /// Used by `OnlineMountCal` so the actuator's input (`command`) stays decoupled from
+    /// physical camera-side gyro (making 270-deg servo throw and bent-bracket skew observable).
+    pub fn model_angle_at(&self, t_ns: i64) -> (f64, f64) {
+        if self.valid == 0 {
+            return (0.0, 0.0);
+        }
+        let newest = self.t_hist_end_ns;
+        let oldest = newest - (self.valid as i64 - 1) * STEP_NS;
+        let t = t_ns.clamp(oldest, newest);
+        let i0 = t.div_euclid(STEP_NS);
+        let frac = (t - i0 * STEP_NS) as f64 / STEP_NS as f64;
+        let a = self.model[slot(i0 * STEP_NS)];
+        if frac == 0.0 || t == newest {
+            return a;
+        }
+        let b = self.model[slot((i0 + 1) * STEP_NS)];
+        (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac)
+    }
+
     /// Estimated gimbal angular rate at a past instant (rad/s).
     pub fn rate_at(&self, t_ns: i64) -> (f64, f64) {
         let a = self.angle_at(t_ns - STEP_NS);

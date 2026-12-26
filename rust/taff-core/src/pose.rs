@@ -14,6 +14,8 @@ use crate::types::{Detection, MAX_KEYPOINTS};
 pub enum TargetKind {
     Human,
     Dog,
+    /// Arbitrary open-vocabulary / generic object (box-center aimpoint, zero keypoints).
+    Object,
 }
 
 /// Index + weight pairs kept in fixed arrays (no heap).
@@ -80,6 +82,22 @@ impl PoseSchema {
             min_keypoint_visibility: 0.4,
             bbox_fallback_y_ratio: 0.35,
             nose: Some(16),
+        }
+    }
+
+    /// Arbitrary box-only object schema (YOLO26/YOLOE/RF-DETR): aims dead-center of the box.
+    pub fn object() -> Self {
+        Self {
+            kind: TargetKind::Object,
+            num_keypoints: 0,
+            head: [(0, 0.0); 8],
+            head_len: 0,
+            body: [(0, 0.0); 4],
+            body_len: 0,
+            head_blend_alpha: 0.0,
+            min_keypoint_visibility: 0.0,
+            bbox_fallback_y_ratio: 0.50,
+            nose: None,
         }
     }
 }

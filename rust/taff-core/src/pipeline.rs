@@ -179,6 +179,11 @@ pub struct TrackerConfig {
     pub mount_cal: MountCalConfig,
     /// Online 1D epipolar laser-dot closed-loop boresight trimmer (active when laser is on).
     pub laser_trim: LaserTrimConfig,
+    /// Rolling-shutter full-frame top-to-bottom sensor readout duration (s).
+    /// When `> 0.0`, each detection's effective exposure timestamp is shifted to its exact
+    /// sensor row `t_meas = exposure_mid_ns + (aim_y / H - 0.5) * rolling_shutter_readout_s`,
+    /// eliminating intra-frame phase skew during fast slews. Defaults to `0.0` (global shutter).
+    pub rolling_shutter_readout_s: f64,
 }
 
 impl Default for TrackerConfig {
@@ -199,6 +204,7 @@ impl Default for TrackerConfig {
             auto_ctl: None,
             mount_cal: MountCalConfig::default(),
             laser_trim: LaserTrimConfig::default(),
+            rolling_shutter_readout_s: 0.0,
         }
     }
 }
@@ -241,6 +247,7 @@ pub struct TrackerCore {
     euro: Option<OneEuro2>,
     seq: u16,
     last_exposure_ns: Option<i64>,
+    last_meas_ns: Option<i64>,
     last_seen_ns: Option<i64>,
     search_origin: Option<(i64, f64, f64)>,
     last_cmd: (f64, f64),
@@ -291,6 +298,7 @@ impl TrackerCore {
             cfg,
             seq: 0,
             last_exposure_ns: None,
+            last_meas_ns: None,
             last_seen_ns: None,
             search_origin: None,
             last_cmd: (0.0, 0.0),
@@ -325,6 +333,7 @@ impl TrackerCore {
     pub fn set_camera(&mut self, cam: CameraModel) {
         self.cam = cam;
         self.imm.reset();
+        self.last_meas_ns = None;
         self.assoc = PrimaryTracker::new(self.cfg.assoc, cam.width as f32, cam.height as f32);
     }
 
@@ -360,14 +369,24 @@ impl TrackerCore {
         self.cam.angle_to_pixel(np, nt)
     }
 
-    /// Feed static-background optical rotation into the online roll/FOV/endstop self-calibrator.
+    /// Feed static-background optical rotation into the online 4-DOF roll/skew/FOV/polarity/endstop
+    /// self-calibrator. If an automatic servo polarity flip occurs, immediately resets the IMM
+    /// motion state so no stale opposite-sign velocity carries over.
     pub fn observe_background_motion(&mut self, bg: BackgroundMotion) {
         if bg.t_curr_ns <= bg.t_prev_ns {
             return;
         }
-        let (gp0, gt0) = self.gimbal.angle_at(bg.t_prev_ns);
-        let (gp1, gt1) = self.gimbal.angle_at(bg.t_curr_ns);
-        self.mount_cal.observe(bg, gp1 - gp0, gt1 - gt0, gp1.to_degrees(), gt1.to_degrees());
+        // Pair camera optical rotation against pure command-space servo model motion so
+        // physical actuator throw (e.g. 270-deg servo) and bent-bracket skew stay 100%
+        // observable instead of cancelling out against camera-mounted gyro.
+        let (gp0, gt0) = self.gimbal.model_angle_at(bg.t_prev_ns);
+        let (gp1, gt1) = self.gimbal.model_angle_at(bg.t_curr_ns);
+        if self.mount_cal.observe(bg, gp1 - gp0, gt1 - gt0, gp1.to_degrees(), gt1.to_degrees()) {
+            self.imm.reset();
+            self.lead_vel_smoother.reset();
+            self.cmd_vel_smoother.reset();
+            self.was_projected = false;
+        }
     }
 
     /// Feed a detected red laser spot `(u_px, v_px)` into the online 1D epipolar trimmer.
@@ -398,6 +417,71 @@ impl TrackerCore {
 
     pub fn active_limits_deg(&self) -> (f64, f64, f64, f64) {
         self.mount_cal.limits_deg()
+    }
+
+    /// Clear transient IMM/smoother state after an autonomous startup calibration sweep
+    /// while preserving all learned mount/IMU/laser calibration parameters.
+    pub fn reset_motion_after_self_cal(&mut self) {
+        self.imm.reset();
+        self.last_meas_ns = None;
+        self.last_seen_ns = None;
+        self.search_origin = None;
+        self.was_projected = false;
+        self.lead_vel_smoother.reset();
+        self.cmd_vel_smoother.reset();
+        self.backlash.reset();
+        self.micro_relock.reset();
+        if let Some(f) = &mut self.euro {
+            f.reset();
+        }
+    }
+
+    /// Build a safe tracking packet for an autonomous startup calibration probe angle
+    /// `(pan_deg, tilt_deg, pan_vel_dps, tilt_vel_dps)` while feeding `GimbalEstimator`
+    /// identically to live tracking. Never sets `FLAG_RELAY_ON`.
+    pub fn calibration_packet(
+        &mut self,
+        now_ns: i64,
+        pan_deg: f64,
+        tilt_deg: f64,
+        pan_vel_dps: f64,
+        tilt_vel_dps: f64,
+    ) -> TrackingPacketV2 {
+        let o = self.cfg.output;
+        let (pmin, pmax, tmin, tmax) = self.mount_cal.limits_deg();
+        let pan = pan_deg.clamp(pmin, pmax);
+        let tilt = tilt_deg.clamp(tmin, tmax);
+        self.last_cmd = (pan, tilt);
+        self.gimbal.advance_to(now_ns);
+        if !o.external_command_feed {
+            self.gimbal.record_command(
+                now_ns,
+                pan.to_radians(),
+                tilt.to_radians(),
+                pan_vel_dps.to_radians(),
+                tilt_vel_dps.to_radians(),
+            );
+        }
+        let ps = if o.invert_pan { -1.0 } else { 1.0 };
+        let ts = if o.invert_tilt { -1.0 } else { 1.0 };
+        self.seq = self.seq.wrapping_add(1);
+        let mut state =
+            build_state_flags(StateSource::Measurement, false, 0.0, pan_vel_dps.hypot(tilt_vel_dps), false);
+        if o.laser == LaserMode::Always {
+            state |= FLAG_LASER_ON;
+        }
+        TrackingPacketV2 {
+            sequence: self.seq,
+            timestamp_ms: (now_ns.div_euclid(1_000_000) & 0xFFFF_FFFF) as u32,
+            pan: clamp_i16(pan * ps * 100.0),
+            tilt: clamp_i16(tilt * ts * 100.0),
+            pan_vel: clamp_i16(pan_vel_dps * ps * 100.0),
+            tilt_vel: clamp_i16(tilt_vel_dps * ts * 100.0),
+            confidence: 0,
+            state,
+            quality: 0,
+            latency: 0,
+        }
     }
 
     fn update_head_omega(&mut self, d: &Detection) {
@@ -469,14 +553,44 @@ impl TrackerCore {
     /// for the 100 Hz cascaded Gyro-ESO inner loop.
     pub fn observe_phone_imu(&mut self, sample: RawImuSample) -> Option<(f64, f64)> {
         let (vp_cmd, vt_cmd) = self.last_cmd_vel_dps;
-        let cal_rad = self.imu_cal.observe(sample, vp_cmd, vt_cmd)?;
-        self.gimbal.record_gyro(sample.t_ns, cal_rad.0, cal_rad.1);
+        let maybe_cal = self.imu_cal.observe(sample, vp_cmd, vt_cmd);
+        let st = self.imu_cal.status();
+        if st.gravity_ready {
+            // Instant Frame-1 crooked-clamp alignment from 3D gravity (before optical flow warms up).
+            self.mount_cal.seed_gravity_roll(st.clamp_roll_deg);
+        }
+        let cal_rad = maybe_cal?;
+        // Dual-sensor consensus throw normalization: ONLY scale gyro into command-space when
+        // BOTH optical flow (`mount_cal`) and physical gyro (`imu_cal`) independently confirm
+        // a high-throw servo (e.g. 270-deg servo > 1.18x) — leaving 1.0x servos 100% untouched.
+        let mc = self.mount_cal.status();
+        let (pr, tr) = self.imu_cal.axis_gyro_ratios();
+        let pan_div = if mc.updates >= 8 && mc.scale_pan > 1.18 && pr > 1.18 { mc.scale_pan } else { 1.0 };
+        let tilt_div = if mc.updates >= 8 && mc.scale_tilt > 1.18 && tr > 1.18 { mc.scale_tilt } else { 1.0 };
+        let cmd_pan_rad = cal_rad.0 / pan_div;
+        let cmd_tilt_rad = cal_rad.1 / tilt_div;
+        self.gimbal.record_gyro(sample.t_ns, cmd_pan_rad, cmd_tilt_rad);
         if let Some(lag_s) = self.imu_cal.pan_lag_s() {
             // Adapt nominal servo model to real measured plant lag (~0.90x xcorr lag splits
             // dead-time and tau cleanly without over-attributing reversal backlash delay).
             self.gimbal.set_servo_lag(0.45 * lag_s, 0.45 * lag_s);
         }
-        Some((cal_rad.0.to_degrees(), cal_rad.1.to_degrees()))
+        let (gp_dps, gt_dps) = (cmd_pan_rad.to_degrees(), cmd_tilt_rad.to_degrees());
+        if st.pan_locked || st.tilt_locked {
+            let (g_pan, g_tilt) = self.gimbal.angle_at(sample.t_ns);
+            let lag_s = self.imu_cal.pan_lag_s().unwrap_or(self.cfg.servo.dead_time_s + self.cfg.servo.tau_s);
+            self.mount_cal.observe_imu_stall(
+                sample.t_ns,
+                lag_s,
+                if st.pan_locked { vp_cmd } else { 0.0 },
+                if st.tilt_locked { vt_cmd } else { 0.0 },
+                gp_dps,
+                gt_dps,
+                g_pan.to_degrees(),
+                g_tilt.to_degrees(),
+            );
+        }
+        Some((gp_dps, gt_dps))
     }
 
     pub fn phone_imu_status(&self) -> PhoneImuStatus {
@@ -499,19 +613,20 @@ impl TrackerCore {
         self.gimbal.record_command(t_ns, pan_deg.to_radians(), tilt_deg.to_radians(), 0.0, 0.0);
     }
 
-    /// Image shift (px) caused by gimbal rotation from `t0` to `t1`.
+    /// Image shift (px) caused by gimbal rotation from `t0` to `t1`, accounting for
+    /// learned 4-DOF mount roll, bracket skew, lens/horn scale, and servo polarity.
     fn ego_shift(&self, t0: i64, t1: i64) -> (f32, f32) {
         let a = self.gimbal.angle_at(t0);
         let b = self.gimbal.angle_at(t1);
-        let (dp, dt) = (b.0 - a.0, b.1 - a.1);
-        // Solve J [dx dy] = -[dp dt] with J = inv (small-angle).
+        let (np, nt) = self.mount_cal.gimbal_to_nominal_ray(b.0 - a.0, b.1 - a.1);
+        // Solve J [dx dy] = -[np nt] with J = inv (small-angle).
         let [ja, jb, jc, jd] = self.cam.inv;
         let det = ja * jd - jb * jc;
         if det.abs() < 1e-18 {
             return (0.0, 0.0);
         }
-        let dx = (-jd * dp + jb * dt) / det;
-        let dy = (jc * dp - ja * dt) / det;
+        let dx = (-jd * np + jb * nt) / det;
+        let dy = (jc * np - ja * nt) / det;
         (dx as f32, dy as f32)
     }
 
@@ -611,8 +726,9 @@ impl TrackerCore {
         self.last_exposure_ns = Some(t_exp);
 
         // Where the predictor expects the subject in this frame (px).
-        let expected = self.imm.predict_at(t_exp).map(|e| {
-            let (gp, gt) = self.gimbal.angle_at(t_exp);
+        let t_pred_box = self.last_meas_ns.map_or(t_exp, |pm| t_exp.max(pm));
+        let expected = self.imm.predict_at(t_pred_box).map(|e| {
+            let (gp, gt) = self.gimbal.angle_at(t_pred_box);
             let (np, nt) = self.mount_cal.gimbal_to_nominal_ray(e.pan - gp, e.tilt - gt);
             let (u, v) = self.cam.angle_to_pixel(np, nt);
             (u as f32 + self.aim_to_box.0, v as f32 + self.aim_to_box.1)
@@ -627,6 +743,7 @@ impl TrackerCore {
         let mut imm_outcome = None;
         let mut aim_px = None;
         let mut measured = false;
+        let mut meas_t_ns = t_exp;
         let mut confidence = 0.0f32;
         let mut aim_quality = 0.0f32;
         let mut cam_err = None;
@@ -656,27 +773,48 @@ impl TrackerCore {
             let mut stabilizer = self.stabilizer.clone();
             let a = aim_point(&d, &self.cfg.schema, Some(&mut stabilizer), &self.cfg.postprocess);
             let (pp, pt) = self.pixel_to_gimbal_angle(a.x as f64, a.y as f64);
-            let (gp, gt) = self.gimbal.angle_at(t_exp);
-            let (rp, rt) = self.gimbal.rate_at(t_exp);
-            let ts = if self.gimbal.gyro_fresh(t_exp) {
+            // Rolling-shutter per-row exposure compensation: row `a.y` was exposed at
+            // `t_exp + (a.y / H - 0.5) * rolling_shutter_readout_s`.
+            let rs_dt_ns = if self.cfg.rolling_shutter_readout_s > 0.0 && self.cam.height > 0.0 {
+                let frac = (f64::from(a.y) / self.cam.height).clamp(0.0, 1.0) - 0.5;
+                (frac * self.cfg.rolling_shutter_readout_s * 1e9).round() as i64
+            } else {
+                0
+            };
+            let mut t_meas = t_exp + rs_dt_ns;
+            if let Some(prev_m) = self.last_meas_ns {
+                if t_meas <= prev_m {
+                    t_meas = prev_m + 1_000;
+                }
+            }
+            let (gp, gt) = self.gimbal.angle_at(t_meas);
+            let (rp, rt) = self.gimbal.rate_at(t_meas);
+            let ts = if self.gimbal.gyro_fresh(t_meas) {
                 self.cfg.gimbal_timing_sigma_gyro_s
             } else {
                 self.cfg.gimbal_timing_sigma_s
             };
             let extra = ts * rp.hypot(rt);
-            let outcome = self.imm.update_with_extra_sigma(t_exp, gp + pp, gt + pt, extra);
+            let outcome = self.imm.update_with_extra_sigma(t_meas, gp + pp, gt + pt, extra);
             imm_outcome = Some(outcome);
             if outcome != UpdateOutcome::Gated {
                 self.stabilizer = stabilizer;
                 self.update_head_omega(&d);
+                self.last_meas_ns = Some(t_meas);
+                meas_t_ns = t_meas;
                 let (bp, bt) = self.active_boresight_deg();
                 measured = true;
                 self.last_seen_ns = Some(t_exp);
                 self.search_origin = None;
                 cam_err = Some((pp.to_degrees() + bp, pt.to_degrees() + bt));
                 head_pose = matches!(a.source, AimSource::Head { .. });
-                reliable_pose = matches!(a.source, AimSource::Head { high_quality: true })
-                    && d.score >= self.cfg.assoc.lock_keep_confidence;
+                reliable_pose = match self.cfg.schema.kind {
+                    TargetKind::Object => d.score >= self.cfg.assoc.lock_keep_confidence,
+                    _ => {
+                        matches!(a.source, AimSource::Head { high_quality: true })
+                            && d.score >= self.cfg.assoc.lock_keep_confidence
+                    }
+                };
                 aim_px = Some((a.x, a.y));
                 let (bx, by) = d.center();
                 self.aim_to_box = (bx - a.x, by - a.y);
@@ -689,7 +827,7 @@ impl TrackerCore {
                 } * d.score;
                 self.last_confidence = d.score;
             }
-        } else if self.imm.is_initialized() {
+        } else if self.imm.is_initialized() && self.last_meas_ns.is_none_or(|pm| t_exp > pm) {
             self.imm.coast_to(t_exp);
         }
 
@@ -710,7 +848,9 @@ impl TrackerCore {
                     self.was_projected = true;
                     let target = self.imm.estimate().expect("accepted observation initializes the IMM");
                     agility = target.agility;
-                    let (reference, lead_s) = self.projected_input(&ac, age_s, step_dt_s, t_exp, target);
+                    let age_meas_s = ((now_ns - meas_t_ns) as f64 * 1e-9).max(0.0);
+                    let (reference, lead_s) =
+                        self.projected_input(&ac, age_meas_s, step_dt_s, meas_t_ns, target);
                     horizon = lead_s;
                     reference
                 }
@@ -730,8 +870,10 @@ impl TrackerCore {
                 || (locked && unseen_s <= self.cfg.hold_time_s)
                 || unseen_s <= self.cfg.search.start_after_s)
         {
-            horizon = (age_s + o.actuation_lead_s).clamp(0.0, o.lead_max_s);
-            let t_target = t_exp + (horizon * 1e9) as i64;
+            let t_ref = if measured { meas_t_ns } else { t_exp };
+            let age_ref_s = ((now_ns - t_ref) as f64 * 1e-9).max(0.0);
+            horizon = (age_ref_s + o.actuation_lead_s).clamp(0.0, o.lead_max_s);
+            let t_target = t_ref + (horizon * 1e9) as i64;
             let e = self.imm.predict_at(t_target).unwrap_or_default();
             agility = e.agility;
             let phase = if measured { Phase::Tracking } else { Phase::Coasting };
@@ -757,6 +899,7 @@ impl TrackerCore {
         };
         if phase == Phase::Home {
             self.imm.reset();
+            self.last_meas_ns = None;
             self.last_seen_ns = None;
             self.search_origin = None;
             self.was_projected = false;
@@ -1225,5 +1368,160 @@ mod tests {
         assert!((bp_far - (-0.94)).abs() < 0.4, "far pan {bp_far}");
         assert!((bt_far - 3.24).abs() < 0.2, "far tilt {bt_far}");
         assert!(bp_far > bp_close + 1.5, "farther target needs less left pan offset");
+    }
+
+    #[test]
+    fn phone_imu_seeds_crooked_mount_roll_before_first_gimbal_move() {
+        let cam = CameraModel::from_hfov(1280, 720, 68.2);
+        let mut core = TrackerCore::new(TrackerConfig::default(), cam);
+        let roll = 18.0f64.to_radians();
+        let (sr, cr) = roll.sin_cos();
+        // Stationary phone held in an 18 deg crooked clamp (zero gimbal velocity, zero optical flow).
+        for k in 0..14 {
+            let sample = RawImuSample {
+                t_ns: (k as i64 + 1) * 16_000_000,
+                gyro_dps: [0.0; 3],
+                accel_mps2: [sr * 9.81, cr * 9.81, 0.0],
+            };
+            // Gyro polarity is still unlocked while stationary, yet gravity roll must already seed mount_cal!
+            assert!(core.observe_phone_imu(sample).is_none());
+        }
+        let st = core.mount_cal_status();
+        assert!((st.roll_deg - 18.0).abs() < 0.25, "expected seeded ~18 deg roll, got {:.2}", st.roll_deg);
+    }
+
+    #[test]
+    fn rolling_shutter_compensation_eliminates_fast_pan_row_skew() {
+        let cam = CameraModel::from_hfov(1280, 720, 70.0);
+        let rs_s = 0.008; // 8 ms CMOS top-to-bottom readout
+        let pan_rate_dps = 120.0; // fast pan slew
+        let true_world_pan = 10.0; // stationary subject at +10 deg pan
+        let target_v = 684.0f64; // near bottom row (frac - 0.5 = +0.45 -> +3.6 ms after exposure_mid)
+        let row_dt_s = (target_v / 720.0 - 0.5) * rs_s; // +0.0036 s -> +0.432 deg gimbal motion!
+
+        let run_with_rs = |readout_s: f64| -> f64 {
+            let mut cfg = TrackerConfig::default();
+            cfg.assoc.birth_min_hits = 1;
+            cfg.rolling_shutter_readout_s = readout_s;
+            cfg.servo.dead_time_s = 0.0;
+            cfg.servo.tau_s = 0.001;
+            cfg.output.external_command_feed = true;
+            let mut core = TrackerCore::new(cfg, cam);
+            // Drive gimbal with exact known constant pan velocity (+120 dps) via gyro + command.
+            let t0 = 1_000_000_000i64;
+            for k in 0..40 {
+                let t_ns = t0 + k * 2_000_000; // 500 Hz exact gimbal ramp
+                let t_s = (t_ns - t0) as f64 * 1e-9;
+                let g_pan = pan_rate_dps * t_s;
+                core.record_actual_command(t_ns, g_pan, 0.0, pan_rate_dps, 0.0);
+                core.on_gyro(t_ns, pan_rate_dps.to_radians(), 0.0);
+            }
+            // Capture frame whose midpoint is at t_mid = t0 + 40 ms (g_pan(t_mid) = 4.8 deg).
+            // Because target sits at row 684, that row was exposed at t_mid + 3.6 ms,
+            // when the gimbal was actually at 4.8 + 0.432 = 5.232 deg!
+            let t_mid = t0 + 40_000_000;
+            let g_pan_at_row = pan_rate_dps * (0.040 + row_dt_s);
+            let rel_pan = (true_world_pan - g_pan_at_row).to_radians();
+            let (_, rel_tilt) = cam.pixel_to_angle(640.0, target_v);
+            let (u, v) = cam.angle_to_pixel(rel_pan, rel_tilt);
+            let base = person_at(0.0, 0.0);
+            let a0 = aim_point(&base, &PoseSchema::human(), None, &PostprocessConfig::default());
+            let mut det = person_at(u as f32 - a0.x, v as f32 - a0.y);
+            det.score = 0.95;
+            let t_now = t_mid + 20_000_000;
+            core.step(&[det], FrameTiming { exposure_mid_ns: t_mid, received_ns: t_now }, t_now);
+            let est = core.imm.estimate().expect("imm initialized");
+            (est.pan.to_degrees() - true_world_pan).abs()
+        };
+
+        let err_uncompensated = run_with_rs(0.0);
+        let err_compensated = run_with_rs(rs_s);
+        assert!(
+            err_uncompensated > 0.35,
+            "expected >0.35 deg uncompensated RS skew, got {err_uncompensated:.3}"
+        );
+        assert!(err_compensated < 0.05, "expected <0.05 deg compensated RS error, got {err_compensated:.3}");
+    }
+
+    #[test]
+    fn generic_object_target_enters_projected_imm_lead_without_keypoints() {
+        let mut cfg = TrackerConfig {
+            schema: PoseSchema::object(),
+            auto_ctl: Some(AutoCtlConfig::default()),
+            ..Default::default()
+        };
+        cfg.assoc.birth_min_hits = 1;
+        let cam = CameraModel::from_hfov(1280, 720, 70.0);
+        let obj = Detection::new([600.0, 320.0, 680.0, 400.0], 0.88).with_class(32);
+        let timing = FrameTiming { exposure_mid_ns: 0, received_ns: 30_000_000 };
+        let out = TrackerCore::new(cfg, cam).step(&[obj], timing, timing.received_ns);
+        assert_eq!(out.phase, Phase::Tracking);
+        assert!(out.horizon_s > 0.05, "generic object must enter Projected IMM lead, got {}", out.horizon_s);
+        assert_eq!(out.aim_px, Some((640.0, 360.0)));
+    }
+
+    #[test]
+    fn closed_loop_recovers_from_backwards_pan_servo_and_bent_bracket_automatically() {
+        let cam = CameraModel::from_hfov(1280, 720, 68.2);
+        let mut cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+        cfg.assoc.birth_min_hits = 1;
+        cfg.servo.dead_time_s = 0.0;
+        cfg.servo.tau_s = 0.015;
+        cfg.output.actuation_lead_s = 0.025;
+        let mut core = TrackerCore::new(cfg, cam);
+
+        // True misaligned physical hardware:
+        // - Pan servo BACKWARDS (-1.25x throw), crooked +15 deg roll, tilt bent +10 deg non-orthogonal!
+        let (sp_s, cp_s) = 15.0f64.to_radians().sin_cos();
+        let (st_s, ct_s) = 25.0f64.to_radians().sin_cos();
+        let true_w = [[-1.25 * cp_s, -0.90 * st_s], [-1.25 * sp_s, 0.90 * ct_s]];
+
+        // Target sits stationary in real world at (+14 deg pan, -5 deg tilt).
+        let (target_wp, target_wt) = (14.0f64.to_radians(), -5.0f64.to_radians());
+        let (mut cmd_p, mut cmd_t) = (0.0f64, 0.0f64);
+        let (mut prev_wp, mut prev_wt) = (0.0f64, 0.0f64);
+        let mut prev_t_ns = 0i64;
+        let mut last_err_deg = 999.0;
+
+        for i in 1..=140i64 {
+            let t_exp = i * 33_333_333;
+            let t_now = t_exp + 15_000_000;
+            // Physical world camera angles resulting from servo commands (cmd_p, cmd_t)
+            let wp = true_w[0][0] * cmd_p + true_w[0][1] * cmd_t;
+            let wt = true_w[1][0] * cmd_p + true_w[1][1] * cmd_t;
+            if i > 1 {
+                core.observe_background_motion(BackgroundMotion {
+                    t_prev_ns: prev_t_ns,
+                    t_curr_ns: t_exp,
+                    rot_pan_rad: wp - prev_wp,
+                    rot_tilt_rad: wt - prev_wt,
+                    inliers: 12,
+                    quality: 0.95,
+                });
+            }
+            prev_wp = wp;
+            prev_wt = wt;
+            prev_t_ns = t_exp;
+
+            // Apparent target angle in nominal camera pixels
+            let rel_p = target_wp - wp;
+            let rel_t = target_wt - wt;
+            last_err_deg = rel_p.hypot(rel_t).to_degrees();
+            let (u, v) = cam.angle_to_pixel(rel_p, rel_t);
+            let base = person_at(0.0, 0.0);
+            let a0 = aim_point(&base, &PoseSchema::human(), None, &PostprocessConfig::default());
+            let mut det = person_at(u as f32 - a0.x, v as f32 - a0.y);
+            det.score = 0.93;
+            let out = core.step(&[det], FrameTiming { exposure_mid_ns: t_exp, received_ns: t_now }, t_now);
+            cmd_p += 0.55 * (out.pan_deg.to_radians() - cmd_p);
+            cmd_t += 0.55 * (out.tilt_deg.to_radians() - cmd_t);
+        }
+
+        let mc = core.mount_cal_status();
+        assert_eq!(mc.pan_sign, -1, "must auto-detect backwards pan servo: {mc:?}");
+        assert!(
+            last_err_deg < 0.8,
+            "must converge onto target despite backwards pan + bent bracket, err={last_err_deg:.2} deg"
+        );
     }
 }

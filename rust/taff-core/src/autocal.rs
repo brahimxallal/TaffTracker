@@ -21,13 +21,16 @@
 /// Configuration for online background-motion mount calibration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MountCalConfig {
-    /// Enable online roll/scale/endstop learning from background flow.
+    /// Enable online 4-DOF roll/skew/scale/polarity/endstop learning.
     pub enabled: bool,
     /// RLS forgetting factor (0.95..0.998).
     pub lambda: f64,
     /// Maximum allowed camera mount roll magnitude (deg).
     pub max_roll_deg: f64,
-    /// Valid range for learned per-axis angular scale relative to nominal pinhole.
+    /// Maximum allowed mechanical non-orthogonality skew between pan and tilt axes (deg).
+    pub max_skew_deg: f64,
+    /// Valid range for learned per-axis angular scale relative to nominal pinhole
+    /// (accommodates 0.5x ultrawide..2x tele lenses AND 180° vs 270° servo horn throws).
     pub min_scale: f64,
     pub max_scale: f64,
     /// Minimum gimbal step (deg) to trigger a Jacobian update.
@@ -42,6 +45,8 @@ pub struct MountCalConfig {
     pub endstop_stall_frames: u32,
     /// Only check for physical end-stops beyond this magnitude (deg).
     pub endstop_check_deg: f64,
+    /// Allow automatic servo polarity flip when consecutive frames prove reversed motion.
+    pub auto_polarity: bool,
 }
 
 impl Default for MountCalConfig {
@@ -49,15 +54,17 @@ impl Default for MountCalConfig {
         Self {
             enabled: true,
             lambda: 0.985,
-            max_roll_deg: 30.0,
-            min_scale: 0.65,
-            max_scale: 1.50,
+            max_roll_deg: 45.0,
+            max_skew_deg: 25.0,
+            min_scale: 0.45,
+            max_scale: 2.20,
             min_step_deg: 0.35,
             max_step_deg: 18.0,
             min_inliers: 4,
             reversal_blank_s: 0.10,
             endstop_stall_frames: 6,
             endstop_check_deg: 30.0,
+            auto_polarity: true,
         }
     }
 }
@@ -82,8 +89,13 @@ pub struct BackgroundMotion {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MountCalStatus {
     pub roll_deg: f64,
+    /// Mechanical non-orthogonality between pan and tilt axes (`theta_tilt - theta_pan`, deg).
+    pub skew_deg: f64,
     pub scale_pan: f64,
     pub scale_tilt: f64,
+    pub pan_sign: i8,
+    pub tilt_sign: i8,
+    pub polarity_flips: u32,
     pub updates: u32,
     pub pan_min_deg: f64,
     pub pan_max_deg: f64,
@@ -98,13 +110,27 @@ pub struct OnlineMountCal {
     w: [[f64; 2]; 2],
     /// Shared 2x2 inverse covariance P for RLS.
     p: [[f64; 2]; 2],
-    /// Manifold-projected physical parameters.
-    roll_rad: f64,
+    /// 4-DOF non-orthogonal signed physical parameters:
+    /// col 0 = pan_sign * scale_pan * [cos(theta_pan), sin(theta_pan)]^T
+    /// col 1 = tilt_sign * scale_tilt * [-sin(theta_tilt), cos(theta_tilt)]^T
+    theta_pan_rad: f64,
+    theta_tilt_rad: f64,
     scale_pan: f64,
     scale_tilt: f64,
-    /// Precomputed inverse M = diag(1/scale_pan, 1/scale_tilt) * R(-roll).
+    pan_sign: i8,
+    tilt_sign: i8,
+    /// Precomputed forward physical Jacobian `fwd = W_proj` and exact inverse `inv = fwd^{-1}`.
+    fwd: [[f64; 2]; 2],
     inv: [[f64; 2]; 2],
     updates: u32,
+    pan_updates: u32,
+    tilt_updates: u32,
+    /// Confirmed positive-alignment updates per axis (prevents transient lag reversals
+    /// from ever falsely flipping an already-verified servo polarity).
+    pos_confirmed: (u32, u32),
+    /// Consecutive frames proving opposite-sign pan/tilt physical motion (triggers auto-flip).
+    neg_votes: (u32, u32),
+    polarity_flips: u32,
     prev_sign: (i8, i8),
     last_reversal_ns: (i64, i64),
     /// Learned asymmetric physical end-stops (deg, internal frame).
@@ -112,7 +138,9 @@ pub struct OnlineMountCal {
     pan_max_deg: f64,
     tilt_min_deg: f64,
     tilt_max_deg: f64,
-    stall_counts: [u32; 4], // [pan_min, pan_max, tilt_min, tilt_max]
+    stall_counts: [u32; 4], // [pan_min, pan_max, tilt_min, tilt_max] (video frames)
+    /// Continuous outward IMU stall start timestamps (ns) per limit; `None` when not stalled.
+    imu_stall_since_ns: [Option<i64>; 4],
 }
 
 impl OnlineMountCal {
@@ -127,11 +155,20 @@ impl OnlineMountCal {
             cfg,
             w: [[1.0, 0.0], [0.0, 1.0]],
             p: [[0.06, 0.0], [0.0, 0.06]],
-            roll_rad: 0.0,
+            theta_pan_rad: 0.0,
+            theta_tilt_rad: 0.0,
             scale_pan: 1.0,
             scale_tilt: 1.0,
+            pan_sign: 1,
+            tilt_sign: 1,
+            fwd: [[1.0, 0.0], [0.0, 1.0]],
             inv: [[1.0, 0.0], [0.0, 1.0]],
             updates: 0,
+            pan_updates: 0,
+            tilt_updates: 0,
+            pos_confirmed: (0, 0),
+            neg_votes: (0, 0),
+            polarity_flips: 0,
             prev_sign: (0, 0),
             last_reversal_ns: (i64::MIN / 4, i64::MIN / 4),
             pan_min_deg,
@@ -139,23 +176,39 @@ impl OnlineMountCal {
             tilt_min_deg,
             tilt_max_deg,
             stall_counts: [0; 4],
+            imu_stall_since_ns: [None; 4],
         }
     }
 
-    /// Map a nominal pinhole ray `(pp_nom, pt_nom)` (rad) into true gimbal-aligned
-    /// pan/tilt angles (rad), correcting crooked mount roll and unknown phone HFOV/VFOV.
+    fn rebuild_matrices(&mut self) {
+        let (sp, cp) = self.theta_pan_rad.sin_cos();
+        let (st, ct) = self.theta_tilt_rad.sin_cos();
+        let kp = f64::from(self.pan_sign) * self.scale_pan;
+        let kt = f64::from(self.tilt_sign) * self.scale_tilt;
+        let a = kp * cp;
+        let b = -kt * st;
+        let c = kp * sp;
+        let d = kt * ct;
+        self.fwd = [[a, b], [c, d]];
+        let det = a * d - b * c;
+        if det.abs() > 1e-6 {
+            let inv_det = 1.0 / det;
+            self.inv = [[d * inv_det, -b * inv_det], [-c * inv_det, a * inv_det]];
+        }
+    }
+
+    /// Map a nominal pinhole ray `(pp_nom, pt_nom)` (rad) into true servo-command
+    /// pan/tilt angles (rad), correcting crooked mount roll, bent non-orthogonal servo
+    /// brackets, reversed servo polarity, and unknown phone HFOV/VFOV or horn scale.
     #[inline]
     pub fn correct_ray(&self, pp_nom: f64, pt_nom: f64) -> (f64, f64) {
         (self.inv[0][0] * pp_nom + self.inv[0][1] * pt_nom, self.inv[1][0] * pp_nom + self.inv[1][1] * pt_nom)
     }
 
-    /// Inverse of `correct_ray`: map gimbal-aligned angles `(pp, pt)` back to nominal pinhole ray.
+    /// Inverse of `correct_ray`: map servo-command angles `(pp, pt)` back to nominal pinhole ray.
     #[inline]
     pub fn gimbal_to_nominal_ray(&self, pp: f64, pt: f64) -> (f64, f64) {
-        let (s, c) = self.roll_rad.sin_cos();
-        let sp = pp * self.scale_pan;
-        let st = pt * self.scale_tilt;
-        (c * sp - s * st, s * sp + c * st)
+        (self.fwd[0][0] * pp + self.fwd[0][1] * pt, self.fwd[1][0] * pp + self.fwd[1][1] * pt)
     }
 
     /// Learned (or initial) asymmetric mechanical bounds `(pan_min, pan_max, tilt_min, tilt_max)` in deg.
@@ -164,11 +217,21 @@ impl OnlineMountCal {
         (self.pan_min_deg, self.pan_max_deg, self.tilt_min_deg, self.tilt_max_deg)
     }
 
+    pub fn polarity_flips(&self) -> u32 {
+        self.polarity_flips
+    }
+
     pub fn status(&self) -> MountCalStatus {
+        let roll_rad = 0.5 * (self.theta_pan_rad + self.theta_tilt_rad);
+        let skew_rad = self.theta_tilt_rad - self.theta_pan_rad;
         MountCalStatus {
-            roll_deg: self.roll_rad.to_degrees(),
+            roll_deg: roll_rad.to_degrees(),
+            skew_deg: skew_rad.to_degrees(),
             scale_pan: self.scale_pan,
             scale_tilt: self.scale_tilt,
+            pan_sign: self.pan_sign,
+            tilt_sign: self.tilt_sign,
+            polarity_flips: self.polarity_flips,
             updates: self.updates,
             pan_min_deg: self.pan_min_deg,
             pan_max_deg: self.pan_max_deg,
@@ -177,8 +240,94 @@ impl OnlineMountCal {
         }
     }
 
+    /// Seed initial camera roll from 3D phone gravity (`PhoneImuCal`) before the first
+    /// static-background optical-flow update (`updates == 0`), giving instant Frame-1
+    /// crooked-clamp alignment even on featureless walls. Leaves RLS covariance `P` open
+    /// so optical flow takes clean ownership of scale, skew, and polarity once motion begins.
+    pub fn seed_gravity_roll(&mut self, roll_deg: f64) {
+        if !self.cfg.enabled || self.updates > 0 || !roll_deg.is_finite() {
+            return;
+        }
+        let max_r = self.cfg.max_roll_deg.to_radians();
+        let target = roll_deg.to_radians().clamp(-max_r, max_r);
+        self.theta_pan_rad += 0.5 * (target - self.theta_pan_rad);
+        self.theta_tilt_rad = self.theta_pan_rad;
+        self.rebuild_matrices();
+        self.w = self.fwd;
+    }
+
+    /// Observe live IMU stall (works even on a blank white wall with zero optical flow)
+    /// to tighten mechanical end-stops at any angle (`>= 15 deg`) if a horn was remounted
+    /// off-center. Uses wall-clock duration (`>= max(350 ms, 2.2 * plant_lag_s)`) so normal
+    /// servo dead-time can never false-trigger a soft limit clamp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_imu_stall(
+        &mut self,
+        t_ns: i64,
+        plant_lag_s: f64,
+        cmd_pan_dps: f64,
+        cmd_tilt_dps: f64,
+        gyro_pan_dps: f64,
+        gyro_tilt_dps: f64,
+        pan_deg: f64,
+        tilt_deg: f64,
+    ) {
+        if !self.cfg.enabled {
+            return;
+        }
+        let chk = self.cfg.endstop_check_deg.min(15.0);
+        let hold_ns = ((plant_lag_s * 2.2).clamp(0.35, 0.70) * 1e9) as i64;
+        let check_axis = |pos: f64,
+                          cmd_v: f64,
+                          gyro_v: f64,
+                          min_lim: &mut f64,
+                          max_lim: &mut f64,
+                          s_min: &mut Option<i64>,
+                          s_max: &mut Option<i64>| {
+            if pos > chk && cmd_v > 22.0 && gyro_v < 0.12 * cmd_v {
+                let start = *s_max.get_or_insert(t_ns);
+                if t_ns.saturating_sub(start) >= hold_ns {
+                    *max_lim = (*max_lim).min((pos - 1.5).max(chk));
+                    *s_max = None;
+                }
+            } else {
+                *s_max = None;
+            }
+            if pos < -chk && cmd_v < -22.0 && gyro_v > 0.12 * cmd_v {
+                let start = *s_min.get_or_insert(t_ns);
+                if t_ns.saturating_sub(start) >= hold_ns {
+                    *min_lim = (*min_lim).max((pos + 1.5).min(-chk));
+                    *s_min = None;
+                }
+            } else {
+                *s_min = None;
+            }
+        };
+        let [mut s0, mut s1, mut s2, mut s3] = self.imu_stall_since_ns;
+        check_axis(
+            pan_deg,
+            cmd_pan_dps,
+            gyro_pan_dps,
+            &mut self.pan_min_deg,
+            &mut self.pan_max_deg,
+            &mut s0,
+            &mut s1,
+        );
+        check_axis(
+            tilt_deg,
+            cmd_tilt_dps,
+            gyro_tilt_dps,
+            &mut self.tilt_min_deg,
+            &mut self.tilt_max_deg,
+            &mut s2,
+            &mut s3,
+        );
+        self.imu_stall_since_ns = [s0, s1, s2, s3];
+    }
+
     /// Ingest one static-background motion measurement paired with the gimbal's estimated
     /// motion `(d_pan_rad, d_tilt_rad)` and absolute pose `(pan_deg, tilt_deg)` at `t_curr_ns`.
+    /// Returns `true` if an automatic servo polarity flip occurred on this frame.
     pub fn observe(
         &mut self,
         bg: BackgroundMotion,
@@ -186,16 +335,16 @@ impl OnlineMountCal {
         d_tilt_rad: f64,
         pan_deg: f64,
         tilt_deg: f64,
-    ) {
+    ) -> bool {
         if !self.cfg.enabled || bg.inliers < self.cfg.min_inliers || bg.quality < 0.4 {
-            return;
+            return false;
         }
         if !d_pan_rad.is_finite()
             || !d_tilt_rad.is_finite()
             || !bg.rot_pan_rad.is_finite()
             || !bg.rot_tilt_rad.is_finite()
         {
-            return;
+            return false;
         }
         let dp_deg = d_pan_rad.to_degrees();
         let dt_deg = d_tilt_rad.to_degrees();
@@ -227,28 +376,81 @@ impl OnlineMountCal {
             || tilt_deg <= self.tilt_min_deg + 4.0
             || tilt_deg >= self.tilt_max_deg - 4.0;
         if near_stop {
-            return;
+            return false;
         }
 
         let step_deg = dp_deg.hypot(dt_deg);
         if step_deg < self.cfg.min_step_deg || step_deg > self.cfg.max_step_deg {
-            return;
+            return false;
         }
         if (dp_deg.abs() > 0.3 && rev_pan) || (dt_deg.abs() > 0.3 && rev_tilt) {
-            return;
+            return false;
         }
 
-        // Guard against unpowered/stalled servo or external hand bumps: require real
-        // physical optical rotation proportional to command and roughly co-directional
-        // (within +-60 deg, accommodating +-30 deg crooked phone clamps with margin).
+        // Guard against unpowered/stalled servo: require real physical optical rotation.
         let obs_rad = bg.rot_pan_rad.hypot(bg.rot_tilt_rad);
         let step_rad = d_pan_rad.hypot(d_tilt_rad);
         if obs_rad < (0.35 * step_rad).max(0.25f64.to_radians()) {
-            return;
+            return false;
         }
-        let cos_align = (bg.rot_pan_rad * d_pan_rad + bg.rot_tilt_rad * d_tilt_rad) / (obs_rad * step_rad);
+
+        // Compare observed optical rotation against signed command direction (independent of
+        // per-axis scale anisotropy so normal tracking keeps strict outlier rejection while
+        // crooked mounts up to +-45 deg and reversed servos are still cleanly identified).
+        let sp_s = f64::from(self.pan_sign) * d_pan_rad;
+        let st_s = f64::from(self.tilt_sign) * d_tilt_rad;
+        let cos_align = (bg.rot_pan_rad * sp_s + bg.rot_tilt_rad * st_s) / (obs_rad * step_rad);
+
+        // Automatic servo polarity discovery: if a servo was mounted/wired backwards,
+        // consecutive dominant-axis frames with strong opposite rotation (`cos < -0.50`)
+        // immediately flip that axis's polarity instead of running away into the hard stop.
+        // Once an axis has already proved positive polarity in this session, require >= 12
+        // consecutive negative frames (~400 ms) so normal 150 ms servo lag on fast reversals
+        // can never falsely flip polarity mid-run.
+        if self.cfg.auto_polarity && cos_align < -0.50 {
+            let pan_dom = dp_deg.abs() > (1.8 * dt_deg.abs()).max(0.6);
+            let tilt_dom = dt_deg.abs() > (1.8 * dp_deg.abs()).max(0.6);
+            let need_pan = if self.pos_confirmed.0 == 0 { 3 } else { 12 };
+            let need_tilt = if self.pos_confirmed.1 == 0 { 3 } else { 12 };
+            if pan_dom {
+                self.neg_votes.0 += 1;
+                self.neg_votes.1 = 0;
+                if self.neg_votes.0 >= need_pan {
+                    self.pan_sign = -self.pan_sign;
+                    self.neg_votes = (0, 0);
+                    self.pos_confirmed.0 = 0;
+                    self.polarity_flips = self.polarity_flips.saturating_add(1);
+                    self.rebuild_matrices();
+                    self.w[0][0] = self.fwd[0][0];
+                    self.w[1][0] = self.fwd[1][0];
+                    self.p[0][0] = 0.08;
+                    self.p[0][1] = 0.0;
+                    self.p[1][0] = 0.0;
+                    return true;
+                }
+            } else if tilt_dom {
+                self.neg_votes.1 += 1;
+                self.neg_votes.0 = 0;
+                if self.neg_votes.1 >= need_tilt {
+                    self.tilt_sign = -self.tilt_sign;
+                    self.neg_votes = (0, 0);
+                    self.pos_confirmed.1 = 0;
+                    self.polarity_flips = self.polarity_flips.saturating_add(1);
+                    self.rebuild_matrices();
+                    self.w[0][1] = self.fwd[0][1];
+                    self.w[1][1] = self.fwd[1][1];
+                    self.p[1][1] = 0.08;
+                    self.p[0][1] = 0.0;
+                    self.p[1][0] = 0.0;
+                    return true;
+                }
+            }
+            return false;
+        }
+        self.neg_votes = (0, 0);
+
         if cos_align < 0.50 {
-            return;
+            return false;
         }
 
         // Reject gross foreground/blur outliers against the current model prediction.
@@ -257,23 +459,26 @@ impl OnlineMountCal {
         let err_p = bg.rot_pan_rad - pred_p;
         let err_t = bg.rot_tilt_rad - pred_t;
         let err_deg = err_p.hypot(err_t).to_degrees();
-        if err_deg > (0.65 * step_deg).max(2.5) {
-            return;
+        // Allow wider scale innovation right after a polarity flip or large clean sweep,
+        // while keeping strict outlier gating on normal tracking frames.
+        let err_gate = if self.polarity_flips > 0 && self.updates < 10 && cos_align > 0.85 {
+            (1.20 * step_deg).max(3.5)
+        } else {
+            (0.65 * step_deg).max(2.5)
+        };
+        if err_deg > err_gate {
+            return false;
         }
 
-        // Normalize excitation by step norm so large fast sweeps do not dominate over steady motion,
-        // while keeping exact linear scale relationship y = W * x.
+        // RLS update for W (2x2) where y = W * x.
         let x = [d_pan_rad, d_tilt_rad];
-        // P * x
         let px = [self.p[0][0] * x[0] + self.p[0][1] * x[1], self.p[1][0] * x[0] + self.p[1][1] * x[1]];
-        // Measurement noise variance ~ (0.35 deg)^2 scaled by quality.
         let r_var = (0.35f64.to_radians()).powi(2) / bg.quality.clamp(0.4, 1.0);
         let denom = self.cfg.lambda * r_var + x[0] * px[0] + x[1] * px[1];
         if denom <= 1e-12 {
-            return;
+            return false;
         }
         let k = [px[0] / denom, px[1] / denom];
-        // Update W rows
         self.w[0][0] += k[0] * err_p;
         self.w[0][1] += k[1] * err_p;
         self.w[1][0] += k[0] * err_t;
@@ -287,7 +492,6 @@ impl OnlineMountCal {
                 self.p[r][c] = (self.p[r][c] - k[r] * xp[c]) * inv_l;
             }
         }
-        // Symmetrize & bound P to keep RLS eternally well-conditioned.
         let off = 0.5 * (self.p[0][1] + self.p[1][0]);
         self.p[0][0] = self.p[0][0].clamp(1e-4, 0.25);
         self.p[1][1] = self.p[1][1].clamp(1e-4, 0.25);
@@ -296,8 +500,31 @@ impl OnlineMountCal {
         self.p[0][1] = off_c;
         self.p[1][0] = off_c;
 
+        let excited_pan = dp_deg.abs() > 0.35;
+        let excited_tilt = dt_deg.abs() > 0.35;
+        // Frame-rate-invariant pure single-axis detector (>= 18 dps, >= 0.55 deg, <28% cross-axis)
+        // so 50-60 fps smooth sweeps unlock 4-DOF non-orthogonal bracket skew cleanly while
+        // noisy cross-coupled tilt slop stays safely orthogonal.
+        let dt_frame_s = ((bg.t_curr_ns - bg.t_prev_ns) as f64 * 1e-9).clamp(0.005, 0.20);
+        let pan_rate_dps = dp_deg.abs() / dt_frame_s;
+        let tilt_rate_dps = dt_deg.abs() / dt_frame_s;
+        let pure_pan = dp_deg.abs() >= 0.55 && pan_rate_dps >= 18.0 && dt_deg.abs() <= 0.28 * dp_deg.abs();
+        let pure_tilt = dt_deg.abs() >= 0.55 && tilt_rate_dps >= 18.0 && dp_deg.abs() <= 0.28 * dt_deg.abs();
         self.updates = self.updates.saturating_add(1);
-        self.project_manifold(dp_deg.abs() > 0.35, dt_deg.abs() > 0.35);
+        if excited_pan {
+            self.pos_confirmed.0 = self.pos_confirmed.0.saturating_add(1);
+        }
+        if excited_tilt {
+            self.pos_confirmed.1 = self.pos_confirmed.1.saturating_add(1);
+        }
+        if pure_pan {
+            self.pan_updates = self.pan_updates.saturating_add(1);
+        }
+        if pure_tilt {
+            self.tilt_updates = self.tilt_updates.saturating_add(1);
+        }
+        self.project_manifold(excited_pan, excited_tilt);
+        false
     }
 
     fn check_endstop(&mut self, dp_deg: f64, dt_deg: f64, pan_deg: f64, tilt_deg: f64, bg: BackgroundMotion) {
@@ -365,31 +592,53 @@ impl OnlineMountCal {
         }
     }
 
-    /// Project the unconstrained 2x2 RLS estimate `w` onto the exact 3-DOF physical manifold
-    /// `W = R(roll) * diag(scale_pan, scale_tilt)` and compute its closed-form inverse `inv`.
+    /// Project the unconstrained 2x2 RLS estimate `w` onto the well-conditioned 4-DOF
+    /// non-orthogonal signed physical manifold:
+    ///   col 0 = pan_sign * scale_pan * [cos(theta_pan), sin(theta_pan)]^T
+    ///   col 1 = tilt_sign * scale_tilt * [-sin(theta_tilt), cos(theta_tilt)]^T
+    /// Stays strictly orthogonal (zero skew) until BOTH pan and tilt have received >= 8
+    /// clean pure-axis sweeps each, preventing noisy cross-coupled tilt slop from inducing
+    /// phantom bracket skew while still recovering genuine bent brackets cleanly.
     fn project_manifold(&mut self, excited_pan: bool, excited_tilt: bool) {
-        // Column 0 = W * [1, 0]^T = scale_pan * [cos(phi), sin(phi)]^T
-        // Column 1 = W * [0, 1]^T = scale_tilt * [-sin(phi), cos(phi)]^T
+        let sp_sgn = f64::from(self.pan_sign);
+        let st_sgn = f64::from(self.tilt_sign);
         let c0_norm = self.w[0][0].hypot(self.w[1][0]);
         let c1_norm = self.w[0][1].hypot(self.w[1][1]);
-        let phi_p = self.w[1][0].atan2(self.w[0][0]);
-        let phi_t = (-self.w[0][1]).atan2(self.w[1][1]);
+        let phi_p = (sp_sgn * self.w[1][0]).atan2(sp_sgn * self.w[0][0]);
+        let phi_t = (-st_sgn * self.w[0][1]).atan2(st_sgn * self.w[1][1]);
 
-        let raw_phi = match (excited_pan, excited_tilt) {
-            (true, true) => {
-                // Circular average weighted by column strength.
-                let s = c0_norm * phi_p.sin() + c1_norm * phi_t.sin();
-                let c = c0_norm * phi_p.cos() + c1_norm * phi_t.cos();
-                s.atan2(c)
-            }
-            (true, false) => phi_p,
-            (false, true) => phi_t,
-            (false, false) => self.roll_rad,
-        };
         let max_r = self.cfg.max_roll_deg.to_radians();
-        let target_phi = raw_phi.clamp(-max_r, max_r);
-        // Smooth blend toward projected manifold so single noisy frames never jerk the ray frame.
-        self.roll_rad += 0.35 * (target_phi - self.roll_rad);
+        let max_skew = self.cfg.max_skew_deg.to_radians();
+
+        if self.pan_updates >= 8 && self.tilt_updates >= 8 {
+            // Both axes have clean pure-axis evidence: unlock full 4-DOF non-orthogonal skew.
+            let tp = phi_p.clamp(-max_r, max_r);
+            let tt = phi_t.clamp(-max_r, max_r);
+            self.theta_pan_rad += 0.30 * (tp - self.theta_pan_rad);
+            self.theta_tilt_rad += 0.30 * (tt - self.theta_tilt_rad);
+            let skew = (self.theta_tilt_rad - self.theta_pan_rad).clamp(-max_skew, max_skew);
+            let mid = 0.5 * (self.theta_pan_rad + self.theta_tilt_rad);
+            self.theta_pan_rad = (mid - 0.5 * skew).clamp(-max_r, max_r);
+            self.theta_tilt_rad = (mid + 0.5 * skew).clamp(-max_r, max_r);
+        } else {
+            // Orthogonal 3-DOF mode using only currently excited axis(es).
+            let raw_phi = match (excited_pan, excited_tilt) {
+                (true, true) => {
+                    let s = c0_norm * phi_p.sin() + c1_norm * phi_t.sin();
+                    let c = c0_norm * phi_p.cos() + c1_norm * phi_t.cos();
+                    s.atan2(c)
+                }
+                (true, false) => phi_p,
+                (false, true) => phi_t,
+                (false, false) => 0.5 * (self.theta_pan_rad + self.theta_tilt_rad),
+            };
+            let target_phi = raw_phi.clamp(-max_r, max_r);
+            let cur_roll = 0.5 * (self.theta_pan_rad + self.theta_tilt_rad);
+            let next_roll = cur_roll + 0.35 * (target_phi - cur_roll);
+            self.theta_pan_rad = next_roll;
+            self.theta_tilt_rad = next_roll;
+        }
+
         if excited_pan {
             let sp = c0_norm.clamp(self.cfg.min_scale, self.cfg.max_scale);
             self.scale_pan += 0.35 * (sp - self.scale_pan);
@@ -398,18 +647,18 @@ impl OnlineMountCal {
             let st = c1_norm.clamp(self.cfg.min_scale, self.cfg.max_scale);
             self.scale_tilt += 0.35 * (st - self.scale_tilt);
         }
-        // Keep raw RLS columns gently tethered to the projected physical manifold (prevents drift).
-        let (s, c) = self.roll_rad.sin_cos();
-        let proj = [[c * self.scale_pan, -s * self.scale_tilt], [s * self.scale_pan, c * self.scale_tilt]];
-        for r in 0..2 {
-            for col in 0..2 {
-                self.w[r][col] = 0.85 * self.w[r][col] + 0.15 * proj[r][col];
-            }
+
+        self.rebuild_matrices();
+        // Tether excited columns (and any uninitialized column with < 8 pure updates) to `fwd`,
+        // while preserving an already-converged axis column while the orthogonal axis warms up.
+        if excited_pan || self.pan_updates < 8 {
+            self.w[0][0] = 0.85 * self.w[0][0] + 0.15 * self.fwd[0][0];
+            self.w[1][0] = 0.85 * self.w[1][0] + 0.15 * self.fwd[1][0];
         }
-        // Analytical exact inverse: M = diag(1/scale_pan, 1/scale_tilt) * R(-roll)
-        let inv_sp = 1.0 / self.scale_pan;
-        let inv_st = 1.0 / self.scale_tilt;
-        self.inv = [[c * inv_sp, s * inv_sp], [-s * inv_st, c * inv_st]];
+        if excited_tilt || self.tilt_updates < 8 {
+            self.w[0][1] = 0.85 * self.w[0][1] + 0.15 * self.fwd[0][1];
+            self.w[1][1] = 0.85 * self.w[1][1] + 0.15 * self.fwd[1][1];
+        }
     }
 }
 
@@ -658,6 +907,8 @@ pub struct PhoneImuCal {
     pan_lag_s: Option<f64>,
     tilt_lag_s: Option<f64>,
     gyro_scale: f64,
+    pan_ratio: f64,
+    tilt_ratio: f64,
     last_pan_rate_dps: f64,
     last_tilt_rate_dps: f64,
     last_t_ns: Option<i64>,
@@ -716,6 +967,8 @@ impl PhoneImuCal {
             pan_lag_s: None,
             tilt_lag_s: None,
             gyro_scale: 1.0,
+            pan_ratio: 1.0,
+            tilt_ratio: 1.0,
             last_pan_rate_dps: 0.0,
             last_tilt_rate_dps: 0.0,
             last_t_ns: None,
@@ -752,6 +1005,12 @@ impl PhoneImuCal {
 
     pub fn pan_lag_s(&self) -> Option<f64> {
         self.pan_lag_s
+    }
+
+    /// Measured physical-gyro-to-command velocity ratio (`std_gyro_dps / std_cmd_dps`).
+    /// Exceeds ~1.20 only on high-throw servos (e.g. 270-deg servos ~1.4x-1.5x).
+    pub fn axis_gyro_ratios(&self) -> (f64, f64) {
+        (self.pan_ratio, self.tilt_ratio)
     }
 
     /// Adaptive actuation lead (s) derived from the live gyro-measured plant delay.
@@ -987,6 +1246,9 @@ impl PhoneImuCal {
             if (0.008..=0.040).contains(&ratio) && (self.gyro_scale - 1.0).abs() < 0.1 {
                 self.gyro_scale = 180.0 / std::f64::consts::PI;
             }
+            if r.abs() >= 0.80 {
+                self.pan_ratio = 0.65 * self.pan_ratio + 0.35 * (ratio * self.gyro_scale).clamp(0.4, 2.5);
+            }
             self.pan_lag_s = Some(match self.pan_lag_s {
                 Some(prev) => 0.65 * prev + 0.35 * lag_s,
                 None => lag_s,
@@ -1005,10 +1267,320 @@ impl PhoneImuCal {
             if (0.008..=0.040).contains(&ratio) && (self.gyro_scale - 1.0).abs() < 0.1 {
                 self.gyro_scale = 180.0 / std::f64::consts::PI;
             }
+            if r.abs() >= 0.80 {
+                self.tilt_ratio = 0.65 * self.tilt_ratio + 0.35 * (ratio * self.gyro_scale).clamp(0.4, 2.5);
+            }
             self.tilt_lag_s = Some(match self.tilt_lag_s {
                 Some(prev) => 0.65 * prev + 0.35 * lag_s,
                 None => lag_s,
             });
+        }
+    }
+}
+
+/// Online PHD2-inspired Periodic Error Corrector & Heavy-Phone Gravity-Sag Learner.
+///
+/// Models repeatable angle-dependent actuator error `e(theta)` (where physical shaft angle
+/// lags wire command by `phys = wire - e(theta)`) as a smooth 6-basis trigonometric sum:
+///   - Optional gravity-sag / large-scale compliance (`cos(theta)`, `sin(theta)` — period 360 deg)
+///   - 1st gear/potentiometer harmonic (`cos(6*theta)`, `sin(6*theta)` — period 60 deg)
+///   - 2nd gear/potentiometer harmonic (`cos(12*theta)`, `sin(12*theta)` — period 30 deg)
+///
+/// Learns weights online from live calibrated gyro rate vs. delayed optical trajectory rate:
+/// `(pos_vel_delayed - gyro_dps) / pos_vel_delayed == e'(theta) - ff'(theta)`.
+/// Because residual error vanishes cleanly as `ff(theta) -> e(theta)`, convergence is
+/// self-limiting with zero double-counting and zero target-motion assumptions.
+#[derive(Clone, Copy, Debug)]
+pub struct HarmonicPpec {
+    /// Basis weights `[c_cos, c_sin, a1, b1, a2, b2]` in degrees.
+    w: [f64; 6],
+    max_corr_deg: f64,
+    enable_gravity: bool,
+    updates: u32,
+}
+
+impl HarmonicPpec {
+    pub fn new(max_corr_deg: f64, enable_gravity: bool) -> Self {
+        Self { w: [0.0; 6], max_corr_deg: max_corr_deg.max(0.0), enable_gravity, updates: 0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.w = [0.0; 6];
+        self.updates = 0;
+    }
+
+    pub fn updates(&self) -> u32 {
+        self.updates
+    }
+
+    /// Basis functions `phi(theta)` (dimensionless) and their derivatives `d(phi)/d(theta_deg)`
+    /// (in `1/deg`, so `dot(w, dphi)` is dimensionless `d(e)/d(theta)`).
+    #[inline]
+    fn basis(&self, pos_deg: f64) -> ([f64; 6], [f64; 6]) {
+        let th = pos_deg.to_radians();
+        let d2r = std::f64::consts::PI / 180.0;
+        let (sg, cg) = if self.enable_gravity { th.sin_cos() } else { (0.0, 0.0) };
+        let (s1, c1) = (6.0 * th).sin_cos();
+        let (s2, c2) = (12.0 * th).sin_cos();
+        let phi = [
+            if self.enable_gravity { cg } else { 0.0 },
+            if self.enable_gravity { sg } else { 0.0 },
+            c1,
+            s1,
+            c2,
+            s2,
+        ];
+        let dphi = [
+            if self.enable_gravity { -sg * d2r } else { 0.0 },
+            if self.enable_gravity { cg * d2r } else { 0.0 },
+            -6.0 * s1 * d2r,
+            6.0 * c1 * d2r,
+            -12.0 * s2 * d2r,
+            12.0 * c2 * d2r,
+        ];
+        (phi, dphi)
+    }
+
+    /// Smooth angle-dependent feedforward compensation (deg) to add to `wire_pos`.
+    #[inline]
+    pub fn feedforward_deg(&self, pos_deg: f64) -> f64 {
+        if self.max_corr_deg <= 0.0 || self.updates < 35 {
+            return 0.0;
+        }
+        let (phi, _) = self.basis(pos_deg);
+        let mut sum = 0.0;
+        for i in 0..6 {
+            sum += self.w[i] * phi[i];
+        }
+        // Smooth ramp-in over updates 35..75 so brief transients never inject phantom ripple.
+        let ramp = ((f64::from(self.updates) - 35.0) / 40.0).clamp(0.0, 1.0);
+        (sum * ramp).clamp(-self.max_corr_deg, self.max_corr_deg)
+    }
+
+    /// Update harmonic & gravity-sag weights from one delay-aligned quasi-steady velocity sample.
+    /// Gates out high acceleration (`|delayed_accel_dpss| > 35`) so 1st-order motor lag during
+    /// starts/stops is never mistaken for spatial gear ripple or gravity droop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_rate(
+        &mut self,
+        delayed_pos_deg: f64,
+        delayed_opt_vel_dps: f64,
+        delayed_accel_dpss: f64,
+        gyro_dps: f64,
+        dt_s: f64,
+        near_stop: bool,
+        in_reversal: bool,
+    ) {
+        if self.max_corr_deg <= 0.0
+            || near_stop
+            || in_reversal
+            || !delayed_pos_deg.is_finite()
+            || !delayed_opt_vel_dps.is_finite()
+            || !delayed_accel_dpss.is_finite()
+            || !gyro_dps.is_finite()
+        {
+            return;
+        }
+        // Only learn during true quasi-steady cruise (1st-order motor accel lag `|a|*tau/|v| < 4%`).
+        if delayed_opt_vel_dps.abs() < 18.0
+            || delayed_accel_dpss.abs() > 16.0
+            || delayed_accel_dpss.abs() > 0.65 * delayed_opt_vel_dps.abs()
+            || gyro_dps * delayed_opt_vel_dps <= 0.0
+        {
+            return;
+        }
+        let raw_slope_err = (delayed_opt_vel_dps - gyro_dps) / delayed_opt_vel_dps;
+        // Ignore sub-5% speed scatter (normal gyro noise / tiny linear lag residuals)
+        // and gross slip/stall anomalies (>38%).
+        if raw_slope_err.abs() < 0.05 || raw_slope_err > 0.38 {
+            return;
+        }
+        let slope_err = raw_slope_err.clamp(-0.38, 0.38);
+        let (_, dphi) = self.basis(delayed_pos_deg);
+        let mut norm2 = 0.0;
+        for &dp in &dphi {
+            norm2 += dp * dp;
+        }
+        if norm2 < 1e-10 {
+            return;
+        }
+        // Conservative NLMS step with L2 leakage keeps linear zero-ripple servos dead-flat.
+        let mu = (0.18 * (dt_s / 0.01).clamp(0.2, 2.5)) / (norm2 + 0.004);
+        let leak = (1.0 - 0.015 * dt_s).clamp(0.985, 1.0);
+        let w_cap = self.max_corr_deg;
+        for i in 0..6 {
+            if dphi[i] != 0.0 {
+                self.w[i] = (self.w[i] * leak + mu * slope_err * dphi[i]).clamp(-w_cap, w_cap);
+            }
+        }
+        self.updates = self.updates.saturating_add(1);
+    }
+}
+
+/// Online gearbox backlash / dead-play identifier.
+///
+/// Measures the exact physical wire displacement traversed on genuine direction reversals
+/// between delayed reversal onset and gyro breakaway (`>= 4.0 dps`), adapting automatically
+/// to worn MG996Rs (`~3.6 deg` play), fresh MG996Rs (`~1.6 deg`), and crisp digital bus
+/// servos like STS3215 (`~0.15 deg`) without hardcoded guesses.
+#[derive(Clone, Copy, Debug)]
+pub struct BacklashId {
+    max_half_play_deg: f64,
+    armed: bool,
+    dir: i8,
+    wire_at_rev: f64,
+    elapsed_s: f64,
+    prev_delayed_dir: i8,
+    learned_half_play_deg: Option<f64>,
+    samples: u32,
+}
+
+impl BacklashId {
+    pub fn new(max_half_play_deg: f64) -> Self {
+        Self {
+            max_half_play_deg: max_half_play_deg.max(0.05),
+            armed: false,
+            dir: 0,
+            wire_at_rev: 0.0,
+            elapsed_s: 0.0,
+            prev_delayed_dir: 0,
+            learned_half_play_deg: None,
+            samples: 0,
+        }
+    }
+
+    pub fn learned_half_play_deg(&self) -> Option<f64> {
+        (self.samples >= 3).then_some(self.learned_half_play_deg?)
+    }
+
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    /// Step once per control tick (`dt_s`, e.g. 0.01 s at 100 Hz) with delay-aligned
+    /// wire position, delay-aligned optical velocity, and live calibrated gyro rate.
+    pub fn observe(
+        &mut self,
+        delayed_wire_deg: f64,
+        delayed_opt_vel_dps: f64,
+        gyro_dps: f64,
+        dt_s: f64,
+        near_stop: bool,
+    ) {
+        if near_stop || !delayed_wire_deg.is_finite() || !gyro_dps.is_finite() {
+            self.armed = false;
+            return;
+        }
+        let cur_dir = if delayed_opt_vel_dps > 8.0 {
+            1
+        } else if delayed_opt_vel_dps < -8.0 {
+            -1
+        } else {
+            0
+        };
+        // Detect fresh genuine reversal in the delay-aligned command stream.
+        if cur_dir != 0 && self.prev_delayed_dir != 0 && cur_dir != self.prev_delayed_dir {
+            self.armed = true;
+            self.dir = cur_dir;
+            self.wire_at_rev = delayed_wire_deg;
+            self.elapsed_s = 0.0;
+        }
+        if cur_dir != 0 {
+            self.prev_delayed_dir = cur_dir;
+        }
+        if !self.armed {
+            return;
+        }
+        self.elapsed_s += dt_s;
+        // Abort if reversal stalled (e.g. target stopped or hit hard-stop) or flipped back.
+        if self.elapsed_s > 0.45 || (cur_dir != 0 && cur_dir != self.dir) {
+            self.armed = false;
+            return;
+        }
+        let aligned_gyro = gyro_dps * f64::from(self.dir);
+        if aligned_gyro >= 2.2 {
+            // Subtract ~0.22 deg dynamic ramp-to-breakaway margin so crisp low-play servos
+            // (e.g. STS3215) don't overestimate dead-zone from 1st-order acceleration lag.
+            let raw_play = (delayed_wire_deg - self.wire_at_rev) * f64::from(self.dir);
+            let play_deg = (raw_play - 0.22).clamp(0.0, 2.0 * self.max_half_play_deg);
+            let half = (0.5 * play_deg).clamp(0.05, self.max_half_play_deg);
+            self.learned_half_play_deg = Some(match self.learned_half_play_deg {
+                Some(prev) => 0.70 * prev + 0.30 * half,
+                None => half,
+            });
+            self.samples = self.samples.saturating_add(1);
+            self.armed = false;
+        }
+    }
+}
+
+/// Safe 2.35-second autonomous startup hardware self-calibration trajectory.
+///
+/// Sweeps pure pan (`+-12 deg`, 0.90 s), pauses (`0.25 s`), sweeps pure tilt (`+-9 deg`, 0.90 s),
+/// and settles at center (`0.30 s`). Feeds `OnlineMountCal`, `PhoneImuCal`, `BacklashId`, and
+/// `LaserAutoBoresight` simultaneously so swapped/backwards servos, bent non-orthogonal brackets,
+/// crooked clamps, unknown lens FOVs, plant lag, and backlash are all identified before live
+/// tracking begins. Never asserts the relay bit.
+#[derive(Clone, Copy, Debug)]
+pub struct StartupCalibrator {
+    start_ns: Option<i64>,
+    pan_amp_deg: f64,
+    tilt_amp_deg: f64,
+    done: bool,
+}
+
+impl Default for StartupCalibrator {
+    fn default() -> Self {
+        Self::new(12.0, 11.0)
+    }
+}
+
+impl StartupCalibrator {
+    pub fn new(pan_amp_deg: f64, tilt_amp_deg: f64) -> Self {
+        Self {
+            start_ns: None,
+            pan_amp_deg: pan_amp_deg.clamp(4.0, 18.0),
+            tilt_amp_deg: tilt_amp_deg.clamp(4.0, 14.0),
+            done: false,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Returns `Some((pan_deg, tilt_deg, pan_vel_dps, tilt_vel_dps))` while calibrating,
+    /// or `None` once the 2.35 s self-discovery sweep has finished and settled at `(0, 0)`.
+    pub fn sample(&mut self, now_ns: i64) -> Option<(f64, f64, f64, f64)> {
+        if self.done {
+            return None;
+        }
+        let t0 = *self.start_ns.get_or_insert(now_ns);
+        let t = ((now_ns - t0) as f64 * 1e-9).max(0.0);
+        let two_pi = std::f64::consts::TAU;
+        const T_PAN: f64 = 0.90;
+        const T_GAP: f64 = 0.25;
+        const T_TILT: f64 = 0.90;
+        const T_SETTLE: f64 = 0.30;
+
+        if t < T_PAN {
+            let w = two_pi / T_PAN;
+            let p = self.pan_amp_deg * (w * t).sin();
+            let vp = self.pan_amp_deg * w * (w * t).cos();
+            Some((p, 0.0, vp, 0.0))
+        } else if t < T_PAN + T_GAP {
+            Some((0.0, 0.0, 0.0, 0.0))
+        } else if t < T_PAN + T_GAP + T_TILT {
+            let u = t - (T_PAN + T_GAP);
+            let w = two_pi / T_TILT;
+            let ti = self.tilt_amp_deg * (w * u).sin();
+            let vt = self.tilt_amp_deg * w * (w * u).cos();
+            Some((0.0, ti, 0.0, vt))
+        } else if t < T_PAN + T_GAP + T_TILT + T_SETTLE {
+            Some((0.0, 0.0, 0.0, 0.0))
+        } else {
+            self.done = true;
+            None
         }
     }
 }
@@ -1225,6 +1797,135 @@ mod tests {
     }
 
     #[test]
+    fn mount_cal_gravity_seed_aligns_crooked_clamp_immediately_and_yields_to_flow() {
+        let mut cal = OnlineMountCal::new(MountCalConfig::default(), -105.0, 60.0, -49.0, 73.0);
+        // Simulate 8 gravity-ready IMU samples at +20 deg crooked clamp before any gimbal motion.
+        for _ in 0..8 {
+            cal.seed_gravity_roll(20.0);
+        }
+        let st = cal.status();
+        assert_eq!(st.updates, 0, "gravity seeding must not count as optical-flow updates");
+        assert!((st.roll_deg - 20.0).abs() < 0.2, "expected ~20 deg seeded roll, got {:.2}", st.roll_deg);
+
+        // Verify correct_ray immediately de-rotates rays with zero background texture.
+        let r = 20.0f64.to_radians();
+        let (sr, cr) = r.sin_cos();
+        let gp = 10.0f64.to_radians();
+        let (est_p, est_t) = cal.correct_ray(cr * gp, sr * gp);
+        assert!((est_p.to_degrees() - 10.0).abs() < 0.15);
+        assert!(est_t.to_degrees().abs() < 0.15);
+
+        // Once optical-flow sweeps arrive (e.g. tilted tripod where true optical roll is +12 deg),
+        // gravity seeding immediately yields (`updates > 0`) and optical-flow RLS takes ownership.
+        let true_r = 12.0f64.to_radians();
+        let (sr2, cr2) = true_r.sin_cos();
+        let mut t_ns = 1_000_000_000i64;
+        for _ in 0..25 {
+            t_ns += 33_000_000;
+            let dp = 2.0f64.to_radians();
+            cal.observe(
+                BackgroundMotion {
+                    t_prev_ns: t_ns - 33_000_000,
+                    t_curr_ns: t_ns,
+                    rot_pan_rad: cr2 * dp,
+                    rot_tilt_rad: sr2 * dp,
+                    inliers: 10,
+                    quality: 0.9,
+                },
+                dp,
+                0.0,
+                0.0,
+                0.0,
+            );
+            // Subsequent gravity seeds must be ignored once optical flow has taken ownership.
+            cal.seed_gravity_roll(20.0);
+        }
+        assert!(
+            (cal.status().roll_deg - 12.0).abs() < 1.0,
+            "optical flow should override gravity prior, got {:.2}",
+            cal.status().roll_deg
+        );
+    }
+
+    #[test]
+    fn mount_cal_auto_flips_reversed_servo_and_recovers_bent_non_orthogonal_bracket() {
+        // Brutal hardware misalignment:
+        // - Pan servo mounted 100% BACKWARDS (pan_sign = -1) + 270 deg servo throw (1.50x scale)!
+        // - Tilt bracket BENT 12 deg non-orthogonal (theta_pan = +18 deg, theta_tilt = +30 deg)!
+        // - Wide lens on tilt (0.78x scale)!
+        let th_p = 18.0f64.to_radians();
+        let th_t = 30.0f64.to_radians();
+        let sp = 1.50;
+        let st_s = 0.78;
+        let (sp_s, cp_s) = th_p.sin_cos();
+        let (st_sin, ct_cos) = th_t.sin_cos();
+        // True forward Jacobian: col0 = -1.50*[cos 18, sin 18], col1 = +0.78*[-sin 30, cos 30]
+        let true_w = [[-sp * cp_s, -st_s * st_sin], [-sp * sp_s, st_s * ct_cos]];
+
+        let mut cal = OnlineMountCal::new(MountCalConfig::default(), -105.0, 60.0, -49.0, 73.0);
+        let mut t_ns = 1_000_000_000i64;
+        let mut flipped = false;
+        for k in 0..60 {
+            t_ns += 33_000_000;
+            // Alternate pan-dominant and tilt-dominant sweeps
+            let (dp_deg, dt_deg): (f64, f64) = if k < 30 { (2.0, 0.1) } else { (0.1, 2.0) };
+            let dp = dp_deg.to_radians();
+            let dt = dt_deg.to_radians();
+            let rot_p = true_w[0][0] * dp + true_w[0][1] * dt;
+            let rot_t = true_w[1][0] * dp + true_w[1][1] * dt;
+            if cal.observe(
+                BackgroundMotion {
+                    t_prev_ns: t_ns - 33_000_000,
+                    t_curr_ns: t_ns,
+                    rot_pan_rad: rot_p,
+                    rot_tilt_rad: rot_t,
+                    inliers: 12,
+                    quality: 0.92,
+                },
+                dp,
+                dt,
+                0.0,
+                0.0,
+            ) {
+                flipped = true;
+            }
+        }
+        assert!(flipped, "reversed pan servo must trigger automatic polarity flip");
+        let st = cal.status();
+        assert_eq!(st.pan_sign, -1, "pan_sign should auto-flip to -1");
+        assert_eq!(st.tilt_sign, 1, "tilt_sign should remain +1");
+        assert!((st.roll_deg - 24.0).abs() < 1.5, "mean roll={:.2}", st.roll_deg);
+        assert!((st.skew_deg - 12.0).abs() < 1.8, "bracket skew={:.2}", st.skew_deg);
+        assert!((st.scale_pan - sp).abs() < 0.08, "scale_pan={:.3}", st.scale_pan);
+        assert!((st.scale_tilt - st_s).abs() < 0.06, "scale_tilt={:.3}", st.scale_tilt);
+
+        // Verify exact inverse recovers commanded pan/tilt from crooked+bent+reversed nominal ray!
+        let cmd_p = -6.0f64.to_radians();
+        let cmd_t = 5.0f64.to_radians();
+        let nom_p = true_w[0][0] * cmd_p + true_w[0][1] * cmd_t;
+        let nom_t = true_w[1][0] * cmd_p + true_w[1][1] * cmd_t;
+        let (est_p, est_t) = cal.correct_ray(nom_p, nom_t);
+        assert!((est_p.to_degrees() - (-6.0)).abs() < 0.35, "est_p={:.2}", est_p.to_degrees());
+        assert!((est_t.to_degrees() - 5.0).abs() < 0.35, "est_t={:.2}", est_t.to_degrees());
+    }
+
+    #[test]
+    fn mount_cal_imu_stall_catches_crooked_horn_endstop_at_16_deg() {
+        let mut cal = OnlineMountCal::new(MountCalConfig::default(), -110.0, 110.0, -73.0, 73.0);
+        // Simulate 450 ms of sustained outward push (+35 dps) against a crooked-horn hard stop at +16.5 deg
+        // while normal 140 ms dead-time must NOT trigger a false clamp.
+        for k in 0..10 {
+            cal.observe_imu_stall(k * 10_000_000, 0.14, 35.0, 0.0, 1.0, 0.0, 16.5, 0.0);
+        }
+        assert_eq!(cal.limits_deg().1, 110.0, "100 ms dead-time must NOT false-clamp endstop");
+        for k in 10..55 {
+            cal.observe_imu_stall(k * 10_000_000, 0.14, 35.0, 0.0, 1.0, 0.0, 16.5, 0.0);
+        }
+        let (_, pan_max, _, _) = cal.limits_deg();
+        assert!(pan_max <= 16.0, "expected IMU stall clamp near 15 deg, got {pan_max:.2}");
+    }
+
+    #[test]
     fn phone_imu_cal_auto_fixes_rad_per_sec_browser_quirk() {
         let mut cal = PhoneImuCal::new();
         let mut cmd_hist = [0.0f64; 100];
@@ -1245,5 +1946,117 @@ mod tests {
         let st = cal.status();
         assert!(st.pan_locked, "status={st:?}");
         assert!((st.gyro_scale - (180.0 / std::f64::consts::PI)).abs() < 1.0, "scale={}", st.gyro_scale);
+    }
+
+    #[test]
+    fn harmonic_ppec_learns_heavy_phone_gravity_sag_and_gear_ripple_from_gyro() {
+        // Simulate a heavy phone causing 3.8 deg cos(theta) gravity droop + 1.1 deg 60-deg gear ripple:
+        // phys = wire - e(pos), where e(pos) = 3.8 * cos(pos) + 1.1 * sin(6*pos).
+        let true_e = |pos_deg: f64| -> f64 {
+            let th = pos_deg.to_radians();
+            3.8 * th.cos() + 1.1 * (6.0 * th).sin()
+        };
+        let mut ppec = HarmonicPpec::new(4.5, true);
+        let dt = 0.01;
+        let mut pos = -35.0f64;
+        let mut prev_phys = pos - true_e(pos);
+        // Sweep back and forth smoothly with constant-velocity cruise plateaus across [-35, +35] deg
+        let mut prev_vel = 0.0;
+        let mut dir = 1.0f64;
+        for _ in 0..2200 {
+            if pos >= 34.0 {
+                dir = -1.0;
+            } else if pos <= -34.0 {
+                dir = 1.0;
+            }
+            let target_vel = dir * 28.0;
+            let vel = prev_vel + (target_vel - prev_vel).clamp(-60.0 * dt, 60.0 * dt);
+            let acc = (vel - prev_vel) / dt;
+            prev_vel = vel;
+            pos = (pos + vel * dt).clamp(-35.0, 35.0);
+            let wire = pos + ppec.feedforward_deg(pos);
+            let phys = wire - true_e(pos);
+            let gyro_dps = (phys - prev_phys) / dt;
+            prev_phys = phys;
+            ppec.observe_rate(pos, vel, acc, gyro_dps, dt, false, false);
+        }
+        // Verify residual tracking error (up to a harmless constant DC shift, since rate-only
+        // PPEC learns shape/slope e(theta) - e(0)) drops dramatically across [-30, +30] deg!
+        let mut raw_var = 0.0;
+        let mut comp_var = 0.0;
+        let mut raw_mean = 0.0;
+        let mut comp_mean = 0.0;
+        let pts: Vec<f64> = (-30..=30).map(f64::from).collect();
+        for &p in &pts {
+            raw_mean += true_e(p);
+            comp_mean += true_e(p) - ppec.feedforward_deg(p);
+        }
+        raw_mean /= pts.len() as f64;
+        comp_mean /= pts.len() as f64;
+        for &p in &pts {
+            let r = true_e(p) - raw_mean;
+            let c = (true_e(p) - ppec.feedforward_deg(p)) - comp_mean;
+            raw_var += r * r;
+            comp_var += c * c;
+        }
+        let raw_rms = (raw_var / pts.len() as f64).sqrt();
+        let comp_rms = (comp_var / pts.len() as f64).sqrt();
+        assert!(
+            comp_rms < 0.30 * raw_rms,
+            "PPEC should slash gravity-sag + gear-ripple RMS by >70%: raw={raw_rms:.2}d -> comp={comp_rms:.2}d"
+        );
+    }
+
+    #[test]
+    fn backlash_id_distinguishes_worn_mg996r_from_crisp_sts3215() {
+        let measure = |true_half_play: f64| -> f64 {
+            let mut bid = BacklashId::new(1.80);
+            let dt = 0.01;
+            let mut wire = 0.0f64;
+            let mut gear = 0.0f64;
+            let mut prev_gear = 0.0f64;
+            for k in 0..800 {
+                let t = k as f64 * dt;
+                // Triangle-ish smooth reversals at +-30 dps
+                let vel = 30.0 * (2.6 * t).sin();
+                wire += vel * dt;
+                if wire - gear > true_half_play {
+                    gear = wire - true_half_play;
+                } else if gear - wire > true_half_play {
+                    gear = wire + true_half_play;
+                }
+                let gyro_dps = (gear - prev_gear) / dt;
+                prev_gear = gear;
+                bid.observe(wire, vel, gyro_dps, dt, false);
+            }
+            bid.learned_half_play_deg().expect("learned half play")
+        };
+
+        let worn = measure(1.60); // 3.2 deg total play (worn MG996R)
+        let crisp = measure(0.12); // 0.24 deg total play (STS3215)
+        assert!((worn - 1.60).abs() < 0.35, "worn MG996R half-play={worn:.2}");
+        assert!(crisp < 0.35, "crisp STS3215 half-play={crisp:.2}");
+        assert!(worn > crisp + 1.0, "must cleanly separate worn ({worn:.2}) vs crisp ({crisp:.2})");
+    }
+
+    #[test]
+    fn startup_calibrator_completes_cleanly_within_2_4_seconds() {
+        let mut sc = StartupCalibrator::default();
+        let mut saw_pan = false;
+        let mut saw_tilt = false;
+        for k in 0..100i64 {
+            let t_ns = 1_000_000_000 + k * 30_000_000;
+            if let Some((p, t, _, _)) = sc.sample(t_ns) {
+                if p.abs() > 8.0 {
+                    assert_eq!(t, 0.0, "pan sweep must keep tilt at zero");
+                    saw_pan = true;
+                }
+                if t.abs() > 6.0 {
+                    assert_eq!(p, 0.0, "tilt sweep must keep pan at zero");
+                    saw_tilt = true;
+                }
+            }
+        }
+        assert!(saw_pan && saw_tilt && sc.is_done());
     }
 }

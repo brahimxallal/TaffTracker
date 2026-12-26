@@ -71,6 +71,7 @@ static esp_err_t send_json(httpd_req_t *req, const char *status, const char *jso
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Connection", "close");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 

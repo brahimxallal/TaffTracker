@@ -15,7 +15,9 @@
 //!   an existing lock survives down to `lock_keep_confidence` with
 //!   `low_confidence_grace_frames` weak frames allowed.
 
-use crate::types::{iou, Detection};
+use crate::types::{appearance_similarity, iou, Detection, APPEARANCE_BINS};
+
+const MAX_DISTRACTORS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AssocConfig {
@@ -63,6 +65,69 @@ struct BoxTrack {
     lost: u32,
     weak: u32,
     locked: bool,
+    /// DAM4SAM-inspired clean target appearance memory (updated only when unoccluded).
+    target_app: [f32; APPEARANCE_BINS],
+    has_target_app: bool,
+    /// Ring buffer of recent non-target distractor signatures seen in the scene.
+    distractors: [[f32; APPEARANCE_BINS]; MAX_DISTRACTORS],
+    distractor_len: usize,
+    distractor_head: usize,
+}
+
+impl BoxTrack {
+    #[inline]
+    fn max_distractor_sim(&self, app: &[f32; APPEARANCE_BINS]) -> f32 {
+        let mut best = 0.0f32;
+        for d in &self.distractors[..self.distractor_len] {
+            best = best.max(appearance_similarity(d, app));
+        }
+        best
+    }
+
+    fn push_distractor(&mut self, app: &[f32; APPEARANCE_BINS]) {
+        // Avoid filling all slots with near-duplicates of the same distractor.
+        for d in &mut self.distractors[..self.distractor_len] {
+            if appearance_similarity(d, app) > 0.92 {
+                for i in 0..APPEARANCE_BINS {
+                    d[i] = 0.8 * d[i] + 0.2 * app[i];
+                }
+                return;
+            }
+        }
+        self.distractors[self.distractor_head] = *app;
+        self.distractor_head = (self.distractor_head + 1) % MAX_DISTRACTORS;
+        if self.distractor_len < MAX_DISTRACTORS {
+            self.distractor_len += 1;
+        }
+    }
+
+    fn update_target_app(&mut self, app: &[f32; APPEARANCE_BINS]) {
+        if !self.has_target_app {
+            self.target_app = *app;
+            self.has_target_app = true;
+            return;
+        }
+        for i in 0..APPEARANCE_BINS {
+            self.target_app[i] = 0.90 * self.target_app[i] + 0.10 * app[i];
+        }
+    }
+
+    /// DAM4SAM distractor veto: reject a candidate that looks much closer to a known
+    /// distractor than to our locked target, or looks alien after an occlusion gap.
+    fn passes_appearance_gate(&self, d: &Detection, after_gap: bool) -> bool {
+        if !self.has_target_app || !d.has_appearance {
+            return true;
+        }
+        let sim_t = appearance_similarity(&self.target_app, &d.appearance);
+        let sim_d = self.max_distractor_sim(&d.appearance);
+        if sim_d > 0.85 && sim_d > sim_t + 0.15 {
+            return false;
+        }
+        if after_gap && sim_t < 0.45 {
+            return false;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +214,8 @@ impl PrimaryTracker {
         reference: &[f32; 4],
         min_score: f32,
         max_score: f32,
+        track: &BoxTrack,
+        after_gap: bool,
     ) -> Option<(usize, f32)> {
         let mut best: Option<(usize, f32)> = None;
         for (i, d) in dets.iter().enumerate() {
@@ -156,8 +223,21 @@ impl PrimaryTracker {
                 continue;
             }
             let o = iou(&d.bbox, reference);
-            if o >= self.cfg.match_iou && best.is_none_or(|(_, b)| o > b) {
-                best = Some((i, o));
+            if o < self.cfg.match_iou {
+                continue;
+            }
+            if !track.passes_appearance_gate(d, after_gap) {
+                continue;
+            }
+            let rank = if track.has_target_app && d.has_appearance {
+                let sim_t = appearance_similarity(&track.target_app, &d.appearance);
+                let sim_d = track.max_distractor_sim(&d.appearance);
+                0.55 * o + 0.45 * sim_t - 0.35 * (sim_d - sim_t).max(0.0)
+            } else {
+                o
+            };
+            if best.is_none_or(|(_, b)| rank > b) {
+                best = Some((i, rank));
             }
         }
         best
@@ -192,7 +272,18 @@ impl PrimaryTracker {
                     lost: 0,
                     weak: 0,
                     locked: false,
+                    target_app: dets[i].appearance,
+                    has_target_app: dets[i].has_appearance,
+                    distractors: [[0.0; APPEARANCE_BINS]; MAX_DISTRACTORS],
+                    distractor_len: 0,
+                    distractor_head: 0,
                 };
+                // Record other visible objects in the scene as initial distractors.
+                for (j, other) in dets.iter().enumerate() {
+                    if j != i && other.has_appearance && other.score >= self.cfg.confidence_threshold {
+                        t.push_distractor(&other.appearance);
+                    }
+                }
                 let mut ev = AssocEvent::Tentative;
                 if self.cfg.birth_min_hits <= 1 {
                     t.locked = true;
@@ -224,12 +315,13 @@ impl PrimaryTracker {
 
         let keep = if t.locked { self.cfg.lock_keep_confidence } else { self.cfg.lock_acquire_confidence };
         let high = keep.max(self.cfg.track_threshold);
+        let after_gap = t.lost > 0;
         // Stage 1: confident detections vs predicted box.
-        let mut m = self.best_match(dets, &pred, high, f32::INFINITY);
+        let mut m = self.best_match(dets, &pred, high, f32::INFINITY, &t, after_gap);
         let mut reset_velocity = false;
         // Stage 2 (ByteTrack): weak detections, only for an existing lock.
         if m.is_none() && t.locked {
-            m = self.best_match(dets, &pred, self.cfg.confidence_threshold.min(high), high);
+            m = self.best_match(dets, &pred, self.cfg.confidence_threshold.min(high), high, &t, after_gap);
             if m.is_some() {
                 t.weak += 1;
             }
@@ -243,12 +335,12 @@ impl PrimaryTracker {
             lo[1] += t.obs_shift.1;
             let score =
                 if t.lost == 0 { self.cfg.lock_acquire_confidence } else { self.cfg.confidence_threshold };
-            m = self.best_match(dets, &to_xyxy(&lo), score, f32::INFINITY);
+            m = self.best_match(dets, &to_xyxy(&lo), score, f32::INFINITY, &t, after_gap);
             if let (None, 0, [candidate], Some((x, y))) = (m, t.lost, dets, expected_center) {
                 let (cx, cy) = candidate.center();
                 if (cx - lo[0]).hypot(cy - lo[1]) <= self.cfg.reacquire_gate_widths * lo[2] {
                     let expected = to_xyxy(&[x, y, t.s[2], t.s[3]]);
-                    m = self.best_match(dets, &expected, score, f32::INFINITY);
+                    m = self.best_match(dets, &expected, score, f32::INFINITY, &t, after_gap);
                 }
             }
             reset_velocity = m.is_some();
@@ -262,7 +354,7 @@ impl PrimaryTracker {
             let gate = (self.cfg.reacquire_gate_widths * t.s[2] * growth).max(24.0);
             let mut best: Option<(usize, f32)> = None;
             for (i, d) in dets.iter().enumerate() {
-                if d.score < self.cfg.lock_acquire_confidence {
+                if d.score < self.cfg.lock_acquire_confidence || !t.passes_appearance_gate(d, true) {
                     continue;
                 }
                 let (cx, cy) = d.center();
@@ -270,8 +362,17 @@ impl PrimaryTracker {
                 if let Some((ex, ey)) = expected_center {
                     dist = dist.min((cx - ex).hypot(cy - ey));
                 }
-                if dist <= gate && best.is_none_or(|(_, b)| dist < b) {
-                    best = Some((i, dist));
+                if dist <= gate {
+                    // Prefer appearance-consistent candidates inside the re-acquire gate.
+                    let app_pen = if t.has_target_app && d.has_appearance {
+                        (1.0 - appearance_similarity(&t.target_app, &d.appearance)) * gate * 0.5
+                    } else {
+                        0.0
+                    };
+                    let cost = dist + app_pen;
+                    if best.is_none_or(|(_, b)| cost < b) {
+                        best = Some((i, cost));
+                    }
                 }
             }
             m = best.map(|(i, _)| (i, 0.0));
@@ -299,6 +400,24 @@ impl PrimaryTracker {
         if t.locked && t.weak > self.cfg.low_confidence_grace_frames {
             self.track = None;
             return (AssocEvent::Dropped, None);
+        }
+        // DAM4SAM clean memory update: update target appearance only when no competing
+        // detection overlaps our box (prevents occluder appearance from poisoning memory),
+        // and archive non-overlapping peers into the distractor memory ring.
+        let crowded = dets.iter().enumerate().any(|(j, other)| {
+            j != i && other.score >= self.cfg.confidence_threshold && iou(&other.bbox, &d.bbox) > 0.15
+        });
+        if d.has_appearance && d.score >= high && !crowded {
+            t.update_target_app(&d.appearance);
+        }
+        for (j, other) in dets.iter().enumerate() {
+            if j != i
+                && other.has_appearance
+                && other.score >= self.cfg.confidence_threshold
+                && iou(&other.bbox, &d.bbox) < 0.20
+            {
+                t.push_distractor(&other.appearance);
+            }
         }
         // alpha-beta correction of the box state
         let z = to_cxcywh(&d.bbox);
@@ -462,6 +581,57 @@ mod tests {
         assert_eq!(
             tr.step_expected(&[real], (0.0, 0.0), Some((590.0, 200.0))),
             (AssocEvent::Recovered, Some(0))
+        );
+    }
+
+    fn hist(y_bin: usize, u_bin: usize, v_bin: usize) -> [f32; APPEARANCE_BINS] {
+        let mut h = [0.0f32; APPEARANCE_BINS];
+        h[y_bin] = 1.0 / 3.0;
+        h[8 + u_bin] = 1.0 / 3.0;
+        h[16 + v_bin] = 1.0 / 3.0;
+        h
+    }
+
+    #[test]
+    fn distractor_aware_reid_holds_target_through_crossover_and_occlusion() {
+        let mut tr = PrimaryTracker::new(AssocConfig::default(), 1280.0, 720.0);
+        let target_app = hist(2, 1, 6); // distinct red/dark shirt
+        let distractor_app = hist(6, 6, 1); // distinct bright blue shirt
+
+        // Lock onto centered target (x=600) while distractor stands off to the left (x=120).
+        for _ in 0..3 {
+            let t = det(600.0, 0.92).with_appearance(target_app);
+            let d = det(120.0, 0.90).with_appearance(distractor_app);
+            let (_, idx) = tr.step(&[t, d], (0.0, 0.0));
+            if tr.is_locked() {
+                assert_eq!(idx, Some(0));
+            }
+        }
+        assert!(tr.is_locked());
+
+        // Crossover: distractor steps straight into the target's exact predicted box (x=600) while
+        // the real target is slightly offset by 22 px (lower raw IoU!). Appearance + distractor
+        // veto must refuse the distractor and keep lock on the true target (index 1).
+        let distractor_at_pred = det(600.0, 0.95).with_appearance(distractor_app);
+        let real_target_offset = det(622.0, 0.88).with_appearance(target_app);
+        let (ev, idx) = tr.step(&[distractor_at_pred, real_target_offset], (0.0, 0.0));
+        assert_eq!((ev, idx), (AssocEvent::Matched, Some(1)));
+
+        // Full occlusion: target disappears for 10 frames; only the known distractor stands
+        // right at the expected re-acquire spot. Distractor memory must NOT hijack the lock.
+        for _ in 0..10 {
+            tr.step(&[], (0.0, 0.0));
+        }
+        let distractor_bait = det(640.0, 0.96).with_appearance(distractor_app);
+        assert_eq!(
+            tr.step_expected(&[distractor_bait], (0.0, 0.0), Some((680.0, 200.0))).0,
+            AssocEvent::Missing
+        );
+        // Real target reappears -> recovers cleanly!
+        let target_returns = det(665.0, 0.89).with_appearance(target_app);
+        assert_eq!(
+            tr.step_expected(&[distractor_bait, target_returns], (0.0, 0.0), Some((680.0, 200.0))),
+            (AssocEvent::Recovered, Some(1))
         );
     }
 }

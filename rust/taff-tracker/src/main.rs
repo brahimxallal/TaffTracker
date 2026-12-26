@@ -6,6 +6,7 @@
 //! via `--laser`.
 
 mod adb;
+mod appearance;
 mod bg_flow;
 mod capture;
 mod clock;
@@ -77,6 +78,13 @@ enum DetectorKind {
     Onnx,
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetArg {
+    Human,
+    Dog,
+    Object,
+}
+
 #[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum LaserArg {
     /// Keep laser OFF (default).
@@ -138,6 +146,12 @@ struct RunArgs {
     /// Detection confidence threshold; defaults to tracking.confidence_threshold.
     #[arg(long)]
     conf: Option<f32>,
+    /// Target schema override: human (17-kpt pose), dog (24-kpt pose), or object (any YOLO/YOLOE/RF-DETR box).
+    #[arg(long, value_enum)]
+    target: Option<TargetArg>,
+    /// Optional class ID filter for multi-class/open-vocab detectors (e.g. 0=person, 32=sports ball).
+    #[arg(long)]
+    class_id: Option<u16>,
     /// Mock only: simulated inference time (ms).
     #[arg(long, default_value_t = 0.0)]
     mock_infer_ms: f64,
@@ -186,6 +200,10 @@ struct RunArgs {
     /// Dedicated C² trajectory pacer rate (Hz) for live servo output (default 100 Hz; 0 disables pacing).
     #[arg(long)]
     pacer_hz: Option<u32>,
+    /// Run a safe 2.35 s startup hardware self-calibration sweep (+-12 deg pan, +-9 deg tilt)
+    /// to auto-discover reversed servos, bent brackets, crooked phone clamps, FOV, lag & backlash.
+    #[arg(long)]
+    self_cal: bool,
     /// phone-rtc: use the same-host test-pattern sender instead of a phone (needs --features phone-rtc-gst).
     #[arg(long)]
     phone_rtc_selftest: bool,
@@ -567,6 +585,7 @@ fn open_detector(a: &RunArgs, cfg: &FileConfig, imgsz: u32, num_kp: usize) -> Re
                     imgsz,
                     num_kp,
                     a.conf.unwrap_or(cfg.tracking.confidence_threshold),
+                    a.class_id,
                     &cfg.models.engine_dir,
                     &a.provider,
                 )?))
@@ -635,7 +654,14 @@ fn raise_priority() {
 
 fn run(a: RunArgs, latency_test: bool) -> Result<()> {
     check_phone_mode(&a)?;
-    let cfg = load_config(&a.config)?;
+    let mut cfg = load_config(&a.config)?;
+    if let Some(t) = a.target {
+        cfg.target = match t {
+            TargetArg::Human => config::Target::Human,
+            TargetArg::Dog => config::Target::Dog,
+            TargetArg::Object => config::Target::Object,
+        };
+    }
     let mut tcfg = cfg.tracker_config();
     if let Some(conf) = a.conf {
         tcfg.assoc.confidence_threshold = conf;
@@ -682,6 +708,14 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         // Ride through transient Android/iOS Wi-Fi keyframe bursts (~250-300 ms) smoothly in
         // Projected mode (with attenuated gain) instead of flipping Projected <-> Measured.
         tcfg.output.max_project_age_s = tcfg.output.max_project_age_s.max(0.35);
+    }
+    if matches!(a.source, SourceKind::PhoneRtc | SourceKind::PhoneYuv)
+        && !a.phone_rtc_selftest
+        && cfg.camera.rolling_shutter_ms.is_none()
+    {
+        // Smartphone 720p CMOS rolling-shutter readout (~8 ms top-to-bottom) removes intra-frame
+        // phase skew during fast slews purely in math.
+        tcfg.rolling_shutter_readout_s = 0.008;
     }
     if use_pacer {
         // The 100 Hz C² pacer owns output smoothing + inverse-play backlash pre-charge and
@@ -796,7 +830,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             a.conf.unwrap_or(cfg.tracking.confidence_threshold)
         );
         eprintln!(
-            "smoothing: one_euro={:?}, vel_smooth={} (db {} dps), backlash={}, micro_relock={}fr, aim_sigma={:.1}px, max_proj_age={:.0}ms, servo={:.0}/{:.0}ms",
+            "smoothing: one_euro={:?}, vel_smooth={} (db {} dps), backlash={}, micro_relock={}fr, aim_sigma={:.1}px, max_proj_age={:.0}ms, servo={:.0}/{:.0}ms, rs={:.1}ms",
             tcfg.output.one_euro,
             tcfg.output.velocity_smoother.enabled,
             tcfg.output.velocity_smoother.deadband_dps,
@@ -806,6 +840,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             tcfg.output.max_project_age_s * 1e3,
             tcfg.servo.dead_time_s * 1e3,
             tcfg.servo.tau_s * 1e3,
+            tcfg.rolling_shutter_readout_s * 1e3,
         );
         eprintln!(
             "boresight: pan={:+.2} deg, tilt={:+.2} deg (parallax={:+.1}/{:+.1} deg/rad @ {:.2} rad) | laser={:?}",
@@ -828,6 +863,8 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
 
     let mut pre = preprocess::Preprocessor::new(imgsz);
     let mut bg_flow = bg_flow::BgFlowEstimator::new();
+    let mut startup_cal = (a.self_cal && live_output).then(taff_core::autocal::StartupCalibrator::default);
+    let mut cal_prev_target: Option<(i64, f64, f64)> = None;
     let mut dets = Detections::default();
     let mut dummy_dets = Detections::default();
     let mut keepwarm_meta: Option<(Frame, taff_core::yolo::Letterbox, bool)> = None;
@@ -949,6 +986,9 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         let t_pre = now_ns();
         let input = (!on_card).then_some(&pre.input[..]);
         let dt = det.detect(input, &frame, &lb, &mut dets)?;
+        if !dets.is_empty() && !frame.data.is_empty() {
+            appearance::stamp_appearances(&frame, &mut dets);
+        }
         let t_det = now_ns();
         counts.inferred.fetch_add(1, Relaxed);
         if too_old(frame.timing.exposure_mid_ns, t_det, budget_ns) {
@@ -1009,8 +1049,10 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                 }
                 // Online universal self-calibration (works on any phone, crooked clamp, even without laser).
                 let mut detected_laser: Option<(f64, f64, f64)> = None;
+                let mut bg_meas = None;
                 if !frame.probing && gate == FrameOutputGate::TrackAndSend {
-                    if let Some(bg) = bg_flow.update(&frame, core.camera(), core.subject_box()) {
+                    bg_meas = bg_flow.update(&frame, core.camera(), core.subject_box());
+                    if let Some(bg) = bg_meas {
                         core.observe_background_motion(bg);
                         if let Some(p) = &pacer {
                             let (pmin, pmax, tmin, tmax) = core.active_limits_deg();
@@ -1030,110 +1072,195 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                         }
                     }
                 }
-                let out = core.step(dets.as_slice(), frame.timing, t_det);
-                let t_track = now_ns();
-                let t_sent = if gate == FrameOutputGate::TrackAndSend {
-                    if let Some(p) = &pacer {
+                // Optional 2.35 s safe startup hardware discovery sweep (`--self-cal`):
+                // falls back to tracked subject optical motion on featureless blank walls!
+                let cal_cmd = if gate == FrameOutputGate::TrackAndSend && !frame.probing {
+                    if let Some(sc) = &mut startup_cal {
+                        if bg_meas.is_none() {
+                            if let Some(best) = dets
+                                .as_slice()
+                                .iter()
+                                .filter(|d| d.score >= 0.75)
+                                .max_by(|a, b| a.score.total_cmp(&b.score))
+                            {
+                                let (cx, cy) = best.center();
+                                let (p1, t1) = core.camera().pixel_to_angle(f64::from(cx), f64::from(cy));
+                                let t_curr = frame.timing.exposure_mid_ns;
+                                if let Some((t_prev, p0, t0)) = cal_prev_target {
+                                    let dt_s = (t_curr - t_prev) as f64 * 1e-9;
+                                    if dt_s > 0.008 && dt_s < 0.12 {
+                                        core.observe_background_motion(
+                                            taff_core::autocal::BackgroundMotion {
+                                                t_prev_ns: t_prev,
+                                                t_curr_ns: t_curr,
+                                                rot_pan_rad: -(p1 - p0),
+                                                rot_tilt_rad: -(t1 - t0),
+                                                inliers: 6,
+                                                quality: 0.75,
+                                            },
+                                        );
+                                    }
+                                }
+                                cal_prev_target = Some((t_curr, p1, t1));
+                            }
+                        } else {
+                            cal_prev_target = None;
+                        }
+                        if let Some(cmd) = sc.sample(t_det) {
+                            Some(cmd)
+                        } else {
+                            let mc = core.mount_cal_status();
+                            let imu_st = core.phone_imu_status();
+                            eprintln!(
+                                "self-cal: complete | sign=({:+},{:+}) roll={:+.1}d skew={:+.1}d scale=({:.2},{:.2}) updates={} flips={} | imu_lag=({:.0},{:.0})ms",
+                                mc.pan_sign, mc.tilt_sign, mc.roll_deg, mc.skew_deg,
+                                mc.scale_pan, mc.scale_tilt, mc.updates, mc.polarity_flips,
+                                imu_st.pan_lag_ms, imu_st.tilt_lag_ms,
+                            );
+                            core.reset_motion_after_self_cal();
+                            startup_cal = None;
+                            cal_prev_target = None;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((cp, ct, cvp, cvt)) = cal_cmd {
+                    let cal_pkt = core.calibration_packet(t_det, cp, ct, cvp, cvt);
+                    let t_track = now_ns();
+                    let t_sent = if let Some(p) = &pacer {
                         p.update(pacer::PacerGoal {
-                            pan_deg: out.pan_deg,
-                            tilt_deg: out.tilt_deg,
-                            pan_vel_dps: out.pan_vel_dps,
-                            tilt_vel_dps: out.tilt_vel_dps,
-                            confidence: out.packet.confidence,
-                            state: out.packet.state,
-                            quality: out.packet.quality,
-                            latency: out.packet.latency,
+                            pan_deg: cp,
+                            tilt_deg: ct,
+                            pan_vel_dps: cvp,
+                            tilt_vel_dps: cvt,
+                            confidence: cal_pkt.confidence,
+                            state: cal_pkt.state,
+                            quality: cal_pkt.quality,
+                            latency: cal_pkt.latency,
                             updated_ns: t_track,
                         });
                         send_errors = p.snapshot().send_errors;
                         now_ns()
                     } else if let Some(sink) = &mut direct_sink {
-                        out.packet.encode_into(&mut packet);
-                        if let Err(e) = sink.send(&packet) {
+                        cal_pkt.encode_into(&mut packet);
+                        if sink.send(&packet).is_err() {
                             send_errors += 1;
-                            if send_errors <= 3 {
-                                eprintln!("send failed: {e:#}");
-                            }
                         }
                         now_ns()
                     } else {
                         t_track
-                    }
+                    };
+                    (Phase::Idle, t_track, t_sent)
                 } else {
-                    t_track
-                };
-                if let Some(rec) = &mut diag {
-                    if !frame.probing {
-                        let (bp, bt) = core.active_boresight_deg();
-                        let cam_err = out.aim_px.map(|(ax, ay)| {
-                            let (pp, pt) = core.pixel_to_gimbal_angle(ax as f64, ay as f64);
-                            (pp.to_degrees() + bp, pt.to_degrees() + bt)
-                        });
-                        let boresight_px = core.boresight_pixel();
-                        let gimbal_est = core.gimbal_angle_deg_at(frame.timing.exposure_mid_ns);
-                        let mc = core.mount_cal_status();
-                        let imu_st = core.phone_imu_status();
-                        let laser_trim_deg = core.laser_trim_deg();
-                        let mut logged_out = out;
-                        let mut eso_bias_pan_deg = 0.0;
+                    let out = core.step(dets.as_slice(), frame.timing, t_det);
+                    let t_track = now_ns();
+                    let t_sent = if gate == FrameOutputGate::TrackAndSend {
                         if let Some(p) = &pacer {
-                            let snap = p.snapshot();
-                            logged_out.pan_deg = snap.pan_deg;
-                            logged_out.tilt_deg = snap.tilt_deg;
-                            logged_out.pan_vel_dps = snap.pan_vel_dps;
-                            logged_out.tilt_vel_dps = snap.tilt_vel_dps;
-                            eso_bias_pan_deg = snap.eso_bias_pan_deg;
-                        }
-                        let extras = diag::DiagExtras {
-                            raw_pan_deg: out.pan_deg,
-                            raw_tilt_deg: out.tilt_deg,
-                            raw_pan_vel_dps: out.pan_vel_dps,
-                            raw_tilt_vel_dps: out.tilt_vel_dps,
-                            laser_spot: detected_laser,
-                            laser_trim_deg,
-                            cal_roll_deg: mc.roll_deg,
-                            cal_scale_pan: mc.scale_pan,
-                            cal_scale_tilt: mc.scale_tilt,
-                            cal_updates: mc.updates,
-                            imu_samples: imu_st.samples,
-                            gyro_pan_dps: imu_st.pan_rate_dps,
-                            gyro_tilt_dps: imu_st.tilt_rate_dps,
-                            imu_lag_ms: imu_st.pan_lag_ms,
-                            eso_bias_pan_deg,
-                        };
-                        rec.record(
-                            frame.timing.exposure_mid_ns,
-                            frame.timing.received_ns,
-                            t_det,
-                            dt.inference_ns,
-                            count.so_far(&cap.slot).1,
-                            frame.width,
-                            frame.height,
-                            imgsz,
-                            lb,
-                            || {
-                                // Converted on the card: the recorder's copy is made only for a snapshot.
-                                if on_card {
-                                    pre.run(&frame);
+                            p.update(pacer::PacerGoal {
+                                pan_deg: out.pan_deg,
+                                tilt_deg: out.tilt_deg,
+                                pan_vel_dps: out.pan_vel_dps,
+                                tilt_vel_dps: out.tilt_vel_dps,
+                                confidence: out.packet.confidence,
+                                state: out.packet.state,
+                                quality: out.packet.quality,
+                                latency: out.packet.latency,
+                                updated_ns: t_track,
+                            });
+                            send_errors = p.snapshot().send_errors;
+                            now_ns()
+                        } else if let Some(sink) = &mut direct_sink {
+                            out.packet.encode_into(&mut packet);
+                            if let Err(e) = sink.send(&packet) {
+                                send_errors += 1;
+                                if send_errors <= 3 {
+                                    eprintln!("send failed: {e:#}");
                                 }
-                                pre.input.clone()
-                            },
-                            dets.as_slice(),
-                            core.subject_box(),
-                            cam_err,
-                            gimbal_est,
-                            (bp, bt),
-                            boresight_px,
-                            &logged_out,
-                            extras,
-                        );
+                            }
+                            now_ns()
+                        } else {
+                            t_track
+                        }
+                    } else {
+                        t_track
+                    };
+                    if let Some(rec) = &mut diag {
+                        if !frame.probing {
+                            let (bp, bt) = core.active_boresight_deg();
+                            let cam_err = out.aim_px.map(|(ax, ay)| {
+                                let (pp, pt) = core.pixel_to_gimbal_angle(ax as f64, ay as f64);
+                                (pp.to_degrees() + bp, pt.to_degrees() + bt)
+                            });
+                            let boresight_px = core.boresight_pixel();
+                            let gimbal_est = core.gimbal_angle_deg_at(frame.timing.exposure_mid_ns);
+                            let mc = core.mount_cal_status();
+                            let imu_st = core.phone_imu_status();
+                            let laser_trim_deg = core.laser_trim_deg();
+                            let mut logged_out = out;
+                            let mut eso_bias_pan_deg = 0.0;
+                            if let Some(p) = &pacer {
+                                let snap = p.snapshot();
+                                logged_out.pan_deg = snap.pan_deg;
+                                logged_out.tilt_deg = snap.tilt_deg;
+                                logged_out.pan_vel_dps = snap.pan_vel_dps;
+                                logged_out.tilt_vel_dps = snap.tilt_vel_dps;
+                                eso_bias_pan_deg = snap.eso_bias_pan_deg;
+                            }
+                            let extras = diag::DiagExtras {
+                                raw_pan_deg: out.pan_deg,
+                                raw_tilt_deg: out.tilt_deg,
+                                raw_pan_vel_dps: out.pan_vel_dps,
+                                raw_tilt_vel_dps: out.tilt_vel_dps,
+                                laser_spot: detected_laser,
+                                laser_trim_deg,
+                                cal_roll_deg: mc.roll_deg,
+                                cal_scale_pan: mc.scale_pan,
+                                cal_scale_tilt: mc.scale_tilt,
+                                cal_updates: mc.updates,
+                                imu_samples: imu_st.samples,
+                                gyro_pan_dps: imu_st.pan_rate_dps,
+                                gyro_tilt_dps: imu_st.tilt_rate_dps,
+                                imu_lag_ms: imu_st.pan_lag_ms,
+                                eso_bias_pan_deg,
+                            };
+                            rec.record(
+                                frame.timing.exposure_mid_ns,
+                                frame.timing.received_ns,
+                                t_det,
+                                dt.inference_ns,
+                                count.so_far(&cap.slot).1,
+                                frame.width,
+                                frame.height,
+                                imgsz,
+                                lb,
+                                || {
+                                    // Converted on the card: the recorder's copy is made only for a snapshot.
+                                    if on_card {
+                                        pre.run(&frame);
+                                    }
+                                    pre.input.clone()
+                                },
+                                dets.as_slice(),
+                                core.subject_box(),
+                                cam_err,
+                                gimbal_est,
+                                (bp, bt),
+                                boresight_px,
+                                &logged_out,
+                                extras,
+                            );
+                        }
                     }
+                    if out.phase == Phase::Tracking {
+                        counts.tracked.fetch_add(1, Relaxed);
+                        locked_frames += usize::from(!frame.probing);
+                    }
+                    (out.phase, t_track, t_sent)
                 }
-                if out.phase == Phase::Tracking {
-                    counts.tracked.fetch_add(1, Relaxed);
-                    locked_frames += usize::from(!frame.probing);
-                }
-                (out.phase, t_track, t_sent)
             }
         };
         if frame.probing {
@@ -1201,8 +1328,9 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             let imu_st = core.phone_imu_status();
             let (ltp, ltt) = core.laser_trim_deg();
             println!(
-                "autocal: roll={:+.2} deg, scale=({:.3}, {:.3}) ({} updates), limits pan=[{:+.0},{:+.0}] tilt=[{:+.0},{:+.0}] | laser_trim=({:+.2},{:+.2}) deg",
-                mc.roll_deg, mc.scale_pan, mc.scale_tilt, mc.updates,
+                "autocal: roll={:+.2} deg, skew={:+.2} deg, sign=({:+},{:+}), scale=({:.3}, {:.3}) ({} updates, {} flips), limits pan=[{:+.0},{:+.0}] tilt=[{:+.0},{:+.0}] | laser_trim=({:+.2},{:+.2}) deg",
+                mc.roll_deg, mc.skew_deg, mc.pan_sign, mc.tilt_sign, mc.scale_pan, mc.scale_tilt,
+                mc.updates, mc.polarity_flips,
                 mc.pan_min_deg, mc.pan_max_deg, mc.tilt_min_deg, mc.tilt_max_deg,
                 ltp, ltt,
             );

@@ -996,3 +996,238 @@ fn replay_real_oppo_recorded_human_trajectory_video_vs_imu_eso() {
         m_sts.all_pan_rms
     );
 }
+
+/// End-to-end "Swapped Everything Blind" HIL proof:
+/// Boots with ZERO manual recalibration on brutally misaligned hardware:
+///   - Pan servo mounted 100% BACKWARDS (-1.40x throw, e.g. 270-deg servo)
+///   - Tilt bracket BENT +11 deg non-orthogonal + 0.82x wide-angle lens scale
+///   - Phone clamped +18 deg crooked
+///   - MG996R 150 ms lag + 2.4 deg pan / 1.0 deg tilt backlash + 3.2 deg tilt gravity sag
+///
+/// Runs the 2.35 s `StartupCalibrator` sweep -> hands off to a moving 2D human target ->
+/// verifies automatic polarity flip, 4-DOF crooked+bent Jacobian recovery, IMU lag lock,
+/// and sub-2-degree 2D live tracking accuracy!
+#[test]
+fn hil_6_blind_swapped_misaligned_hardware_self_calibrates_and_tracks_2d() {
+    use taff_core::autocal::{BackgroundMotion, RawImuSample, StartupCalibrator};
+    use taff_core::pose::{aim_point, PoseSchema, PostprocessConfig};
+    use taff_core::sim::person_at;
+    use taff_core::types::FrameTiming;
+
+    let cam = CameraModel::from_hfov(1280, 720, 68.2);
+    let mut cfg = TrackerConfig { auto_ctl: Some(AutoCtlConfig::default()), ..Default::default() };
+    cfg.assoc.birth_min_hits = 1;
+    cfg.output.external_command_feed = true;
+    cfg.output.actuation_lead_s = 0.055;
+    cfg.output.lead_max_s = 0.165;
+    cfg.output.max_project_age_s = 0.35;
+    cfg.output.project_hysteresis = true;
+    cfg.servo.dead_time_s = 0.075;
+    cfg.servo.tau_s = 0.075;
+    let mut core = TrackerCore::new(cfg, cam);
+
+    let pcfg = PacerConfig::for_gimbal(100, false, false, -105.0, 60.0, -49.0, 73.0);
+    let pan_p = AxisParams {
+        wn: pcfg.wn_pan,
+        ff: pcfg.vel_ff_gain,
+        max_vel: pcfg.max_vel_pan_dps,
+        max_acc: pcfg.max_acc_pan_dpss,
+        min_deg: pcfg.pan_min_deg,
+        max_deg: pcfg.pan_max_deg,
+        half_play: pcfg.backlash_half_pan_deg,
+        pocket_deg: pcfg.backlash_pocket_deg,
+        bl_slew_dps: pcfg.backlash_slew_dps,
+        eso_max_deg: pcfg.eso_max_pan_deg,
+        eso_rate_dps: pcfg.eso_rate_dps,
+    };
+    let tilt_p = AxisParams {
+        wn: pcfg.wn_tilt,
+        ff: pcfg.vel_ff_gain,
+        max_vel: pcfg.max_vel_tilt_dps,
+        max_acc: pcfg.max_acc_tilt_dpss,
+        min_deg: pcfg.tilt_min_deg,
+        max_deg: pcfg.tilt_max_deg,
+        half_play: pcfg.backlash_half_tilt_deg,
+        pocket_deg: pcfg.backlash_pocket_deg,
+        bl_slew_dps: pcfg.backlash_slew_dps,
+        eso_max_deg: pcfg.eso_max_tilt_deg,
+        eso_rate_dps: pcfg.eso_rate_dps,
+    };
+    let mut ax_pan = AxisState::new(false, 1.60, 2.0);
+    let mut ax_tilt = AxisState::new(true, 1.00, 3.5);
+
+    // True physical misaligned hardware Jacobian:
+    // pan_sign = -1, scale_pan = 1.40, theta_pan = +18 deg (crooked phone clamp);
+    // tilt_sign = +1, scale_tilt = 0.82, theta_tilt = +29 deg (11 deg bent bracket!).
+    let (sp_s, cp_s) = 18.0f64.to_radians().sin_cos();
+    let (st_s, ct_s) = 29.0f64.to_radians().sin_cos();
+    let true_w = [[-1.40 * cp_s, -0.82 * st_s], [-1.40 * sp_s, 0.82 * ct_s]];
+    // Gravity vector of phone clamped +18 deg crooked:
+    let g_body = [sp_s * 9.81, cp_s * 9.81, 0.0];
+    // Physical 3D shaft rotation axes expressed in the crooked phone body frame:
+    // pan shaft rotates purely around vertical gravity `u_pan_phys`;
+    // bent tilt shaft rotates around `u_tilt_phys` (skewed +11 deg in the camera plane).
+    let u_pan_phys = [sp_s, cp_s, 0.0];
+    let u_tilt_phys = [ct_s, -st_s, 0.0];
+
+    // Physical plant states (100 Hz ticks = 10 ms): 70 ms transport + 65 ms 1st-order tau + backlash
+    let mut wire_delay_p = std::collections::VecDeque::from([0.0f64; 7]);
+    let mut wire_delay_t = std::collections::VecDeque::from([0.0f64; 7]);
+    let (mut motor_p, mut motor_t) = (0.0f64, 0.0f64);
+    let (mut shaft_p, mut shaft_t) = (0.0f64, 0.0f64);
+    let (mut prev_shaft_p, mut prev_phys_t) = (0.0f64, 0.0f64);
+    // Ring of true camera angles at 10 ms ticks so camera exposure at `t_exp = t_ns - 20 ms`
+    // samples the exact physical camera orientation at exposure time (2 ticks ago).
+    let mut cam_hist = std::collections::VecDeque::from([(0.0f64, 0.0f64); 3]);
+    let (mut last_bg_wp, mut last_bg_wt, mut last_bg_ns) = (0.0f64, 0.0f64, 0i64);
+    let (mut goal_p, mut goal_t) = (0.0f64, 0.0f64);
+    let mut sc = StartupCalibrator::default();
+    let mut cal_finished = false;
+    let mut sq_err_sum = 0.0f64;
+    let mut err_n = 0usize;
+    let mut still_errs = Vec::new();
+    let base_person = person_at(0.0, 0.0);
+    let a0 = aim_point(&base_person, &PoseSchema::human(), None, &PostprocessConfig::default());
+
+    let dt = 0.01;
+    for tick in 1..=950i64 {
+        let t_ns = tick * 10_000_000;
+        let t_s = t_ns as f64 * 1e-9;
+
+        // 1. Advance 100 Hz physical misaligned servo plant (dead-time + 1st-order lag + backlash + tilt sag)
+        let lag_s = core.phone_imu_status().pan_lag_ms * 1e-3;
+        let eff_lag = if lag_s > 0.015 { lag_s } else { 0.14 };
+        let imu_st = core.phone_imu_status();
+        let g_pan_opt = imu_st.pan_locked.then_some(imu_st.pan_rate_dps);
+        let g_tilt_opt = imu_st.tilt_locked.then_some(imu_st.tilt_rate_dps);
+        ax_pan.step(goal_p, dt, pan_p, g_pan_opt, eff_lag);
+        ax_tilt.step(goal_t, dt, tilt_p, g_tilt_opt, eff_lag);
+        let wp_cmd = ax_pan.wire_pos(pan_p.min_deg, pan_p.max_deg);
+        let wt_cmd = ax_tilt.wire_pos(tilt_p.min_deg, tilt_p.max_deg);
+        core.record_actual_command(t_ns, ax_pan.pos, ax_tilt.pos, ax_pan.vel, ax_tilt.vel);
+
+        wire_delay_p.push_back(wp_cmd);
+        wire_delay_t.push_back(wt_cmd);
+        let del_p = wire_delay_p.pop_front().unwrap();
+        let del_t = wire_delay_t.pop_front().unwrap();
+        let alpha_m = 1.0 - (-dt / 0.065).exp();
+        motor_p += alpha_m * (del_p - motor_p);
+        motor_t += alpha_m * (del_t - motor_t);
+        // Backlash: +-1.2 deg pan, +-0.5 deg tilt
+        if motor_p - shaft_p > 1.2 {
+            shaft_p = motor_p - 1.2;
+        } else if shaft_p - motor_p > 1.2 {
+            shaft_p = motor_p + 1.2;
+        }
+        if motor_t - shaft_t > 0.5 {
+            shaft_t = motor_t - 0.5;
+        } else if shaft_t - motor_t > 0.5 {
+            shaft_t = motor_t + 0.5;
+        }
+        // True camera angles in nominal pixel frame through backwards+crooked+bent 4-DOF Jacobian
+        let tilt_sag = 2.0 * shaft_t.to_radians().cos() - 2.0;
+        let phys_t = shaft_t - tilt_sag;
+        let wp_now = true_w[0][0] * shaft_p + true_w[0][1] * phys_t;
+        let wt_now = true_w[1][0] * shaft_p + true_w[1][1] * phys_t;
+        cam_hist.push_back((wp_now, wt_now));
+        let (wp_exp, wt_exp) = cam_hist.pop_front().unwrap();
+
+        let shaft_p_dps = (shaft_p - prev_shaft_p) / dt;
+        let phys_t_dps = (phys_t - prev_phys_t) / dt;
+        prev_shaft_p = shaft_p;
+        prev_phys_t = phys_t;
+
+        // 2. Feed realistic 3D crooked-clamp + bent-bracket 6-DOF phone IMU at 100 Hz:
+        // pan shaft rotates at -1.40 * shaft_p_dps around gravity, tilt at +0.82 * phys_t_dps around bent tilt axis.
+        let gyro_body = [
+            -1.40 * shaft_p_dps * u_pan_phys[0] + 0.82 * phys_t_dps * u_tilt_phys[0],
+            -1.40 * shaft_p_dps * u_pan_phys[1] + 0.82 * phys_t_dps * u_tilt_phys[1],
+            0.0,
+        ];
+        core.observe_phone_imu(RawImuSample { t_ns, gyro_dps: gyro_body, accel_mps2: g_body });
+
+        // 3. Camera frame at 50 Hz (every 2 ticks) — exact exposure at `t_exp = t_ns - 20 ms`
+        if tick % 2 != 0 {
+            continue;
+        }
+        let t_exp = t_ns - 20_000_000;
+        if last_bg_ns > 0 {
+            core.observe_background_motion(BackgroundMotion {
+                t_prev_ns: last_bg_ns,
+                t_curr_ns: t_exp,
+                rot_pan_rad: (wp_exp - last_bg_wp).to_radians(),
+                rot_tilt_rad: (wt_exp - last_bg_wt).to_radians(),
+                inliers: 14,
+                quality: 0.94,
+            });
+        }
+        last_bg_wp = wp_exp;
+        last_bg_wt = wt_exp;
+        last_bg_ns = t_exp;
+
+        if let Some((cp, ct, cvp, cvt)) = sc.sample(t_ns) {
+            goal_p = cp;
+            goal_t = ct;
+            ax_pan.update_goal_vel(cvp, pan_p.max_vel);
+            ax_tilt.update_goal_vel(cvt, tilt_p.max_vel);
+            continue;
+        }
+        if !cal_finished {
+            cal_finished = true;
+            core.reset_motion_after_self_cal();
+        }
+
+        // Live 2D target after self-cal (t = 2.4..9.5 s): smooth sweep then continuous stop-and-hold!
+        let u_live = t_s - 2.4;
+        let (target_wp, target_wt, is_still) = if u_live < 4.5 {
+            (16.0 * (0.9 * u_live).sin(), -6.0 + 5.0 * (0.7 * u_live).cos(), false)
+        } else {
+            (16.0 * (0.9 * 4.5_f64).sin(), -6.0 + 5.0 * (0.7 * 4.5_f64).cos(), true)
+        };
+        let err_p = target_wp - wp_exp;
+        let err_t = target_wt - wt_exp;
+        let err_2d = (target_wp - wp_now).hypot(target_wt - wt_now);
+        if u_live > 1.2 {
+            sq_err_sum += err_2d * err_2d;
+            err_n += 1;
+            if is_still && u_live > 5.5 {
+                still_errs.push(err_2d);
+            }
+        }
+        let (u_px, v_px) = cam.angle_to_pixel(err_p.to_radians(), err_t.to_radians());
+        let mut det = person_at(u_px as f32 - a0.x, v_px as f32 - a0.y);
+        det.score = 0.92;
+        let out = core.step(&[det], FrameTiming { exposure_mid_ns: t_exp, received_ns: t_ns }, t_ns);
+        goal_p = out.pan_deg;
+        goal_t = out.tilt_deg;
+        ax_pan.update_goal_vel(out.pan_vel_dps, pan_p.max_vel);
+        ax_tilt.update_goal_vel(out.tilt_vel_dps, tilt_p.max_vel);
+    }
+
+    let mc = core.mount_cal_status();
+    let imu = core.phone_imu_status();
+    let rms_2d = (sq_err_sum / err_n.max(1) as f64).sqrt();
+    still_errs.sort_by(|a, b| a.total_cmp(b));
+    let still_p50 = still_errs[still_errs.len() / 2];
+    eprintln!(
+        "[HIL 6 BLIND SWAPPED RIG] sign=({:+},{:+}) roll={:+.1}d skew={:+.1}d scale=({:.2},{:.2}) \
+         imu_lag={:.0}ms | 2D RMS={:.2}d still_p50={:.2}d",
+        mc.pan_sign,
+        mc.tilt_sign,
+        mc.roll_deg,
+        mc.skew_deg,
+        mc.scale_pan,
+        mc.scale_tilt,
+        imu.pan_lag_ms,
+        rms_2d,
+        still_p50
+    );
+    assert_eq!(mc.pan_sign, -1, "must auto-discover backwards pan servo: {mc:?}");
+    assert_eq!(mc.tilt_sign, 1, "must keep positive tilt servo: {mc:?}");
+    assert!((mc.skew_deg - 11.0).abs() < 3.5, "must recover bent +11 deg bracket: {mc:?}");
+    assert!((mc.scale_pan - 1.40).abs() < 0.15, "must recover 1.40x 270-deg servo throw: {mc:?}");
+    assert!((mc.scale_tilt - 0.82).abs() < 0.12, "must recover 0.82x tilt scale: {mc:?}");
+    assert!(imu.pan_locked && (imu.pan_lag_ms - 135.0).abs() < 45.0, "IMU lag={:.0} ms", imu.pan_lag_ms);
+    assert!(rms_2d < 2.2, "2D moving+still RMS on blind swapped rig must be < 2.2 deg, got {rms_2d:.2}");
+    assert!(still_p50 < 0.65, "stationary 2D error must settle < 0.65 deg, got {still_p50:.2}");
+}
