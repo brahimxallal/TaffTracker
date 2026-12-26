@@ -54,7 +54,7 @@ def _load_local_secret(key: str) -> str:
 def _get_status(host: str, port: int, timeout: float = 4.0) -> dict:
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
-        conn.request("GET", "/status")
+        conn.request("GET", "/status", headers={"Connection": "close"})
         resp = conn.getresponse()
         raw = resp.read(2048)
         if resp.status != 200:
@@ -92,6 +92,7 @@ def upload(host: str, port: int, image_path: Path, *, yes: bool, wait_s: int) ->
         conn.putheader("X-TAFF-SHA256", sha256)
         conn.putheader("Content-Type", "application/octet-stream")
         conn.putheader("Content-Length", str(len(image)))
+        conn.putheader("Connection", "close")
         if token:
             conn.putheader("Authorization", f"Bearer {token}")
         conn.endheaders()
@@ -194,11 +195,30 @@ def _discover_taff_host(port: int) -> str:
         except Exception:
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
-        for res in ex.map(_check, candidates):
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=128)
+    try:
+        futs = [ex.submit(_check, ip) for ip in candidates]
+        for fut in concurrent.futures.as_completed(futs):
+            res = fut.result()
             if res:
                 return res
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     return ""
+
+
+def _resolve_taff_host(explicit_host: str, port: int) -> str:
+    if explicit_host:
+        return explicit_host
+    static_ip = _load_local_secret("TAFFF_WIFI_STATIC_IP")
+    if static_ip:
+        try:
+            st = _get_status(static_ip, port, timeout=1.5)
+            if st.get("project") == "esp32s3_gimbal":
+                return static_ip
+        except Exception:
+            pass
+    return _discover_taff_host(port)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -210,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--wait", type=int, default=45, help="Post-reboot wait timeout (seconds)")
     args = p.parse_args(argv)
 
-    host = args.host.strip() or _load_local_secret("TAFFF_WIFI_STATIC_IP") or _discover_taff_host(args.port)
+    host = _resolve_taff_host(args.host.strip(), args.port)
     if not host:
         print("Pass --host <esp32-ip> (or configure TAFFF_WIFI_STATIC_IP in wifi_secrets.env).")
         return 1

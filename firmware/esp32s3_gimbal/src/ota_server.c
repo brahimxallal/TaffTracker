@@ -200,7 +200,9 @@ static esp_err_t ota_handler(httpd_req_t *req)
              partition->label, req->content_len, verify_sha ? "verified" : "none");
 
     esp_ota_handle_t handle = 0;
-    esp_err_t err = esp_ota_begin(partition, (size_t)req->content_len, &handle);
+    /* Erase 4 KB sectors on demand as chunks arrive (content_len already verified <= partition->size)
+     * so upfront full-slot flash erase never stalls the HTTP/TCP receive window. */
+    esp_err_t err = esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
         resume_safe_control_after_abort();

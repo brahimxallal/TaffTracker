@@ -76,18 +76,21 @@ def encode_v2(
     return bytes([PROTO_HEADER_V2]) + body + struct.pack("<H", crc)
 
 
-def _load_default_host() -> str:
+def _load_default_host(http_port: int = 8080) -> str:
     val = os.environ.get("TAFFF_WIFI_STATIC_IP", "").strip()
-    if val:
-        return val
-    if SECRETS_FILE.exists():
+    if not val and SECRETS_FILE.exists():
         for line in SECRETS_FILE.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
             k, _, v = line.partition("=")
             if k.strip() == "TAFFF_WIFI_STATIC_IP" and v.strip():
-                return v.strip()
+                val = v.strip()
+                break
+    if val:
+        st = get_status(val, http_port, timeout=1.5)
+        if st and st.get("project") == "esp32s3_gimbal":
+            return val
     # Fallback 1: check config.yaml udp host
     cfg_path = Path(__file__).resolve().parents[1] / "config.yaml"
     candidates: list[str] = []
@@ -143,20 +146,25 @@ def _load_default_host() -> str:
                 candidates.append(ip)
 
     def _check(ip: str) -> str | None:
-        st = get_status(ip, 8080, timeout=1.2)
+        st = get_status(ip, http_port, timeout=1.2)
         return ip if (st and st.get("project") == "esp32s3_gimbal") else None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
-        for res in ex.map(_check, candidates):
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=128)
+    try:
+        futs = [ex.submit(_check, ip) for ip in candidates]
+        for fut in concurrent.futures.as_completed(futs):
+            res = fut.result()
             if res:
                 return res
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     return ""
 
 
 def get_status(host: str, http_port: int, timeout: float = 3.0) -> dict | None:
     conn = http.client.HTTPConnection(host, http_port, timeout=timeout)
     try:
-        conn.request("GET", "/status")
+        conn.request("GET", "/status", headers={"Connection": "close"})
         resp = conn.getresponse()
         if resp.status == 200:
             return json.loads(resp.read(2048).decode("utf-8", "replace"))
@@ -177,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--relay-ms", type=int, default=150, help="Relay test pulse duration in ms (capped at 500 ms)")
     args = p.parse_args(argv)
 
-    host = args.host.strip() or _load_default_host()
+    host = args.host.strip() or _load_default_host(args.http_port)
     if not host:
         print("Pass --host <esp32-ip>.")
         return 1
