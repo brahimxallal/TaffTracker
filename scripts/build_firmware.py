@@ -23,7 +23,9 @@ def main(argv: list[str] | None = None) -> int:
     with destination.open("w", encoding="utf-8") as stream:
         config.write(stream)
     environment = {
-        name: value for name, value in os.environ.items() if not name.startswith("TAFFF_WIFI_")
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("TAFFF_WIFI_", "TAFFF_OTA_"))
     }
     environment.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     if os.name == "nt":

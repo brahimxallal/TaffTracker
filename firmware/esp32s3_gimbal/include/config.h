@@ -2,172 +2,237 @@
 
 #include <stdint.h>
 
-/* ── GPIO ─────────────────────────────────────────────────────────────── */
-#define PIN_SERVO_PAN   12
-#define PIN_SERVO_TILT  11
-#define PIN_LASER       14
-#define PIN_LAMP         6          /* auxiliary lamp, HIGH when target acquired */
-#define LAMP_OFF_DELAY_US  3000000   /* 3s before lamp turns off (relay protection) */
-#define PIN_RELAY        4
+/* ── Finalized ESP32-S3-N16R8 Perfboard GPIO Map (Hardware-Verified) ──── */
+#define PIN_RELAY        4          /* 3V Relay IN — Active-HIGH (jumper H), 10k HW pull-down   */
+#define PIN_SERVO_PAN    5          /* Servo 1: Pan  (MG996R) — MCPWM Ch0, 320R + 10k pull-down */
+#define PIN_SERVO_TILT   6          /* Servo 2: Tilt (MG996R) — MCPWM Ch1, 320R-1k + pull-down  */
+#define PIN_LASER       14          /* 3V Laser (+) — Active-HIGH direct GPIO, Star GND         */
+
+#define RELAY_ACTIVE_LEVEL  1       /* Active-HIGH: 1 = ON, 0 = OFF                             */
+#define RELAY_IDLE_LEVEL    0
+#define LASER_ACTIVE_LEVEL  1       /* Active-HIGH: 1 = ON, 0 = OFF                             */
+#define LASER_IDLE_LEVEL    0
+
+_Static_assert(PIN_RELAY != PIN_SERVO_PAN && PIN_RELAY != PIN_SERVO_TILT &&
+               PIN_RELAY != PIN_LASER && PIN_SERVO_PAN != PIN_SERVO_TILT &&
+               PIN_SERVO_PAN != PIN_LASER && PIN_SERVO_TILT != PIN_LASER,
+               "All hardware GPIO assignments must be distinct");
+
 #ifndef TAFFF_RELAY_MAX_PULSE_US
-#define TAFFF_RELAY_MAX_PULSE_US 500000  /* local 500ms cap; fresh OFF rearms */
+#define TAFFF_RELAY_MAX_PULSE_US 500000  /* local 500 ms cap; fresh OFF rearms */
 #endif
 #define RELAY_MAX_PULSE_US TAFFF_RELAY_MAX_PULSE_US
 _Static_assert(RELAY_MAX_PULSE_US > 0, "relay maximum pulse must be positive");
 
-/* ── LEDC PWM (14-bit, 50 Hz) ────────────────────────────────────────── */
-#define LEDC_RESOLUTION     14              /* bits                        */
-#define LEDC_MAX_DUTY       ((1 << LEDC_RESOLUTION) - 1)  /* 16383        */
-#define LEDC_FREQ_HZ        50
-#define SERVO_PERIOD_US      20000
-/* Servo pulse & range — override via platformio.ini build_flags.
-   MG996R standard: 500–2500 µs = 180° travel. */
+/* ── Hardware MCPWM Servo Timing (Exact 1 µs resolution @ 50 Hz) ──────── */
+#define MCPWM_TIMEBASE_RES_HZ   1000000UL   /* 1 MHz -> 1 tick == 1.000 µs exact  */
+#define SERVO_FREQ_HZ           50UL
+#define SERVO_PERIOD_US         20000UL     /* 20,000 ticks == 50.000 Hz exact    */
+
+/* Servo pulse & mechanical limits — override via platformio.ini build_flags.
+ * MG996R standard: 500–2500 µs = 180° travel, 1500 µs neutral. */
 #ifndef TAFFF_SERVO_MIN_US
-#define TAFFF_SERVO_MIN_US   500
+#define TAFFF_SERVO_MIN_US      500
 #endif
 #ifndef TAFFF_SERVO_MAX_US
-#define TAFFF_SERVO_MAX_US   2500
+#define TAFFF_SERVO_MAX_US      2500
+#endif
+#ifndef TAFFF_SERVO_NEUTRAL_US
+#define TAFFF_SERVO_NEUTRAL_US  1500
+#endif
+#ifndef TAFFF_SERVO_PAN_MIN_US
+#define TAFFF_SERVO_PAN_MIN_US  TAFFF_SERVO_MIN_US
+#endif
+#ifndef TAFFF_SERVO_PAN_MAX_US
+#define TAFFF_SERVO_PAN_MAX_US  TAFFF_SERVO_MAX_US
+#endif
+#ifndef TAFFF_SERVO_TILT_MIN_US
+#define TAFFF_SERVO_TILT_MIN_US TAFFF_SERVO_MIN_US
+#endif
+#ifndef TAFFF_SERVO_TILT_MAX_US
+#define TAFFF_SERVO_TILT_MAX_US TAFFF_SERVO_MAX_US
 #endif
 #ifndef TAFFF_SERVO_RANGE_DEG
-#define TAFFF_SERVO_RANGE_DEG 180.0f
+#define TAFFF_SERVO_RANGE_DEG   180.0f
 #endif
-#define SERVO_MIN_US         TAFFF_SERVO_MIN_US
-#define SERVO_MAX_US         TAFFF_SERVO_MAX_US
-#define SERVO_RANGE_DEG      TAFFF_SERVO_RANGE_DEG
-#define SERVO_CENTER_DEG     (SERVO_RANGE_DEG / 2.0f)
+
+#define SERVO_MIN_US            TAFFF_SERVO_MIN_US
+#define SERVO_MAX_US            TAFFF_SERVO_MAX_US
+#define SERVO_NEUTRAL_US        TAFFF_SERVO_NEUTRAL_US
+#define SERVO_PAN_MIN_US        TAFFF_SERVO_PAN_MIN_US
+#define SERVO_PAN_MAX_US        TAFFF_SERVO_PAN_MAX_US
+#define SERVO_TILT_MIN_US       TAFFF_SERVO_TILT_MIN_US
+#define SERVO_TILT_MAX_US       TAFFF_SERVO_TILT_MAX_US
+#define SERVO_RANGE_DEG         TAFFF_SERVO_RANGE_DEG
+#define SERVO_CENTER_DEG        (SERVO_RANGE_DEG / 2.0f)
+#define SERVO_US_PER_DEG        ((float)(SERVO_MAX_US - SERVO_MIN_US) / SERVO_RANGE_DEG)
+
+_Static_assert(SERVO_MIN_US >= 500 && SERVO_MAX_US <= 2500 && SERVO_MIN_US < SERVO_MAX_US,
+               "Servo pulse range must stay within 500..2500 us");
+_Static_assert(SERVO_NEUTRAL_US >= SERVO_MIN_US && SERVO_NEUTRAL_US <= SERVO_MAX_US,
+               "Servo neutral pulse must lie within [SERVO_MIN_US, SERVO_MAX_US]");
+_Static_assert(SERVO_PAN_MIN_US >= SERVO_MIN_US && SERVO_PAN_MAX_US <= SERVO_MAX_US &&
+               SERVO_PAN_MIN_US < SERVO_PAN_MAX_US,
+               "Pan pulse limits must stay within global servo pulse bounds");
+_Static_assert(SERVO_TILT_MIN_US >= SERVO_MIN_US && SERVO_TILT_MAX_US <= SERVO_MAX_US &&
+               SERVO_TILT_MIN_US < SERVO_TILT_MAX_US,
+               "Tilt pulse limits must stay within global servo pulse bounds");
 
 /* ── Servo calibration offsets (degrees, set during first-time alignment) */
 #ifndef TAFFF_PAN_OFFSET_DEG
-#define TAFFF_PAN_OFFSET_DEG  -65.0f
+#define TAFFF_PAN_OFFSET_DEG    -65.0f
 #endif
 #ifndef TAFFF_TILT_OFFSET_DEG
-#define TAFFF_TILT_OFFSET_DEG 7.0f
+#define TAFFF_TILT_OFFSET_DEG   7.0f
 #endif
-#define PAN_OFFSET_DEG       TAFFF_PAN_OFFSET_DEG
-#define TILT_OFFSET_DEG      TAFFF_TILT_OFFSET_DEG
+#define PAN_OFFSET_DEG          TAFFF_PAN_OFFSET_DEG
+#define TILT_OFFSET_DEG         TAFFF_TILT_OFFSET_DEG
 
-/* ── Control loop ─────────────────────────────────────────────────────── */
+/* ── Core 1 Deterministic Control Loop ────────────────────────────────── */
 #ifndef TAFFF_CONTROL_HZ
-#define TAFFF_CONTROL_HZ     200
+#define TAFFF_CONTROL_HZ        200
 #endif
-#define CONTROL_PERIOD_US    (1000000 / TAFFF_CONTROL_HZ)  /* 5000 us     */
-#define DT_CTRL              (1.0f / TAFFF_CONTROL_HZ)     /* 0.005 s     */
+#define CONTROL_PERIOD_US       (1000000 / TAFFF_CONTROL_HZ)  /* 5000 us  */
+#define DT_CTRL                 (1.0f / TAFFF_CONTROL_HZ)     /* 0.005 s  */
 
-/* ── Layer 3 filter defaults ──────────────────────────────────────────── */
-/* PC-side Kalman+1Euro already provides smooth commands; firmware EMA    */
-/* should be fast enough to follow without adding significant phase lag.  */
-/* Vel/accel limits are safety nets, not primary smoothing.               */
-#define DEAD_ZONE_DEG        0.15f          /* narrow: PC handles deadband (0.5°) */
-#define DEAD_ZONE_PRED_DEG   0.30f          /* wider during prediction      */
-#define MAX_VEL_DPS          300.0f         /* MG996R sustained speed       */
-#define MAX_ACCEL_DPSS       500.0f         /* moderate jerk limit          */
+/* ── Anti-Jitter Microsecond Pipeline (MG996R Hunting & Backlash Guard) ─ */
+/* Tunable microsecond hysteresis deadband (+/-4..8 us ~= 0.36..0.72 deg)
+ * stops MG996R analog potentiometer hunting when settled, while breaking
+ * cleanly to 1 us resolution during smooth motion. */
+#ifndef TAFFF_SERVO_DEADBAND_US
+#define TAFFF_SERVO_DEADBAND_US     6.0f
+#endif
+#define SERVO_DEADBAND_US           TAFFF_SERVO_DEADBAND_US
+/* Engage output deadband hold only when smoothed speed is below this (~4 deg/s). */
+#define SERVO_HYST_VEL_US_S         45.0f
 
-/* ── Lead compensation ────────────────────────────────────────────────── */
-/* DISABLED for ego-motion mount: velocity feedforward amplifies pixel    */
-/* noise into servo jitter when camera moves with gimbal. Re-enable only  */
-/* after implementing pixel-velocity smoothing + ego-motion subtraction.  */
-#define LEAD_COMP_ENABLED    0
-#define LEAD_COMP_ALPHA      0.3f           /* low-pass on acceleration     */
-#define LEAD_COMP_GAIN       0.005f         /* feedforward gain (seconds)   */
+/* Lightweight One-Euro input filter in microsecond domain (200 Hz). */
+#ifndef TAFFF_SERVO_1EURO_MIN_CUTOFF_HZ
+#define TAFFF_SERVO_1EURO_MIN_CUTOFF_HZ  5.0f
+#endif
+#ifndef TAFFF_SERVO_1EURO_FAST_CUTOFF_HZ
+#define TAFFF_SERVO_1EURO_FAST_CUTOFF_HZ 12.0f
+#endif
+#ifndef TAFFF_SERVO_1EURO_BETA
+#define TAFFF_SERVO_1EURO_BETA           0.45f
+#endif
+#ifndef TAFFF_SERVO_1EURO_DCUTOFF_HZ
+#define TAFFF_SERVO_1EURO_DCUTOFF_HZ     1.0f
+#endif
 
-/* ── Adaptive EMA speed thresholds (deg/s) ──────────────────── */
-#define ALPHA_THRESH_STAT    5.0f
-#define ALPHA_THRESH_SLOW    30.0f
-#define ALPHA_THRESH_MOD     90.0f
+/* Optional idle detach timeout (ms). 0 = disabled (active gimbal hold);
+ * set e.g. 10000 to stop PWM pulses (0 us) when stationary to stop MG996R
+ * buzz and save 3S battery. */
+#ifndef TAFFF_SERVO_IDLE_DETACH_MS
+#define TAFFF_SERVO_IDLE_DETACH_MS  0
+#endif
+#define SERVO_IDLE_DETACH_US        ((int64_t)TAFFF_SERVO_IDLE_DETACH_MS * 1000LL)
 
-/* EMA alphas: faster than before — PC sends pre-smoothed commands via   */
-/* Kalman + 1Euro, so firmware EMA needs less filtering. Lower values     */
-/* added ~60ms of lag at rest, creating oscillation in the feedback loop. */
-#define ALPHA_VAL_STAT       0.20f          /* was 0.08: τ=25ms (from 62ms) */
-#define ALPHA_VAL_SLOW       0.45f          /* was 0.30 */
-#define ALPHA_VAL_MOD        0.70f          /* was 0.55 */
-#define ALPHA_VAL_FAST       0.90f          /* was 0.75: near pass-through */
+/* NVS-backed control defaults (also tunable at runtime via NVS). */
+#define DEAD_ZONE_DEG               0.15f     /* pre-filter input dead-zone (deg) */
+#define DEAD_ZONE_PRED_DEG          0.30f     /* wider during prediction          */
+#define MAX_VEL_DPS                 300.0f    /* MG996R @ 6.00V sustained speed   */
+#define MAX_ACCEL_DPSS              550.0f    /* soft S-curve / trapezoidal ramp  */
+
+/* ── Lead compensation (disabled for camera-on-gimbal mount) ──────────── */
+#define LEAD_COMP_ENABLED           0
+#define LEAD_COMP_ALPHA             0.3f
+#define LEAD_COMP_GAIN              0.005f
 
 /* ── Manual mode flag (quality byte MSB from PC) ──────────────────────── */
-#define QUALITY_FLAG_MANUAL  0x80           /* bypass EMA + dead-zone for manual commands */
-#define QUALITY_VALUE_MASK   0x7F           /* lower seven bits hold quality, 0..127 */
+#define QUALITY_FLAG_MANUAL         0x80      /* bypass filter + deadband for manual jogging */
+#define QUALITY_VALUE_MASK          0x7F      /* lower 7 bits hold quality 0..127            */
 
-/* ── Watchdog timeouts (seconds) ──────────────────────────────────────── */
-#define WDT_COAST_US         100000
-#define WDT_HOLD_US          500000
-#define WDT_HOME_US          2000000
-#define WDT_COAST_S          (WDT_COAST_US / 1e6f)
-#define WDT_HOLD_S           (WDT_HOLD_US / 1e6f)
-#define WDT_HOME_S           (WDT_HOME_US / 1e6f)
-#define HOME_SPEED_DPS       10.0f
+/* ── Watchdog timeouts (microseconds / seconds) ───────────────────────── */
+#define WDT_COAST_US                100000
+#define WDT_HOLD_US                 500000
+#define WDT_HOME_US                 2000000
+#define WDT_COAST_S                 (WDT_COAST_US / 1e6f)
+#define WDT_HOLD_S                  (WDT_HOLD_US / 1e6f)
+#define WDT_HOME_S                  (WDT_HOME_US / 1e6f)
+#define HOME_SPEED_DPS              10.0f
 
 /* ── Communication ────────────────────────────────────────────────────── */
 #ifndef TAFFF_USB_RX_BUFFER
-#define TAFFF_USB_RX_BUFFER  2048
+#define TAFFF_USB_RX_BUFFER         2048
 #endif
 #ifndef TAFFF_USB_TX_BUFFER
-#define TAFFF_USB_TX_BUFFER  512
+#define TAFFF_USB_TX_BUFFER         512
 #endif
 
 /* WiFi credentials: set via sdkconfig menuconfig or build flags, NOT here. */
-/* ARIA: Empty defaults keep USB-only builds compiling when wifi_secrets.env is absent. */
+/* Empty defaults keep USB-only builds compiling when wifi_secrets.env is absent. */
 #ifndef CONFIG_TAFFF_WIFI_SSID
-#define CONFIG_TAFFF_WIFI_SSID ""
+#define CONFIG_TAFFF_WIFI_SSID      ""
 #endif
 #ifndef CONFIG_TAFFF_WIFI_PASS
-#define CONFIG_TAFFF_WIFI_PASS ""
+#define CONFIG_TAFFF_WIFI_PASS      ""
 #endif
 #ifndef CONFIG_TAFFF_WIFI_STATIC_IP
 #define CONFIG_TAFFF_WIFI_STATIC_IP ""
 #endif
 #ifndef CONFIG_TAFFF_WIFI_GATEWAY
-#define CONFIG_TAFFF_WIFI_GATEWAY ""
+#define CONFIG_TAFFF_WIFI_GATEWAY   ""
 #endif
 #ifndef CONFIG_TAFFF_WIFI_NETMASK
-#define CONFIG_TAFFF_WIFI_NETMASK ""
+#define CONFIG_TAFFF_WIFI_NETMASK   ""
 #endif
 #ifndef CONFIG_TAFFF_WIFI_DNS
-#define CONFIG_TAFFF_WIFI_DNS ""
+#define CONFIG_TAFFF_WIFI_DNS       ""
 #endif
 #ifndef WIFI_SSID
-#define WIFI_SSID            CONFIG_TAFFF_WIFI_SSID
+#define WIFI_SSID                   CONFIG_TAFFF_WIFI_SSID
 #endif
 #ifndef WIFI_PASS
-#define WIFI_PASS            CONFIG_TAFFF_WIFI_PASS
+#define WIFI_PASS                   CONFIG_TAFFF_WIFI_PASS
 #endif
-#define WIFI_STATIC_IP       CONFIG_TAFFF_WIFI_STATIC_IP
-#define WIFI_GATEWAY         CONFIG_TAFFF_WIFI_GATEWAY
-#define WIFI_NETMASK         CONFIG_TAFFF_WIFI_NETMASK
-#define WIFI_DNS             CONFIG_TAFFF_WIFI_DNS
-#define UDP_PORT             6000
+#define WIFI_STATIC_IP              CONFIG_TAFFF_WIFI_STATIC_IP
+#define WIFI_GATEWAY                CONFIG_TAFFF_WIFI_GATEWAY
+#define WIFI_NETMASK                CONFIG_TAFFF_WIFI_NETMASK
+#define WIFI_DNS                    CONFIG_TAFFF_WIFI_DNS
+#define UDP_PORT                    6000
+
+/* ── HTTP OTA server (Core 0, dual-slot rollback-safe updates) ────────── */
+#ifndef TAFFF_OTA_PORT
+#define TAFFF_OTA_PORT              8080
+#endif
+#ifndef CONFIG_TAFFF_OTA_TOKEN
+#define CONFIG_TAFFF_OTA_TOKEN      ""
+#endif
+#define OTA_TOKEN                   CONFIG_TAFFF_OTA_TOKEN
 
 /* ── Protocol v2 (21 bytes, header 0xBB) ──────────────────────────────── */
-#define PROTO_HEADER_V2      0xBB
-#define PROTO_PACKET_SIZE    21
+#define PROTO_HEADER_V2             0xBB
+#define PROTO_PACKET_SIZE           21
 
 /* ── Calibration protocol (10 bytes, header 0xCC, USB only) ──────────── */
-#define CAL_HEADER           0xCC
-#define CAL_PACKET_SIZE      10
-#define CAL_CMD_SET_OFFSETS  0x01
-#define CAL_CMD_GET_OFFSETS  0x02
-#define CAL_CMD_RESET_DEFAULTS 0x03
+#define CAL_HEADER                  0xCC
+#define CAL_PACKET_SIZE             10
+#define CAL_CMD_SET_OFFSETS         0x01
+#define CAL_CMD_GET_OFFSETS         0x02
+#define CAL_CMD_RESET_DEFAULTS      0x03
 
 /* NVS namespace and keys for calibration data */
-#define NVS_NAMESPACE        "tafff_cal"
-#define NVS_KEY_PAN_OFFSET   "pan_off_cd"
-#define NVS_KEY_TILT_OFFSET  "tilt_off_cd"
-#define NVS_KEY_DEAD_ZONE    "dz_cd"
-#define NVS_KEY_DEAD_ZONE_P  "dzp_cd"
-#define NVS_KEY_MAX_VEL      "maxvel_cd"
-#define NVS_KEY_MAX_ACCEL    "maxacc_cd"
+#define NVS_NAMESPACE               "tafff_cal"
+#define NVS_KEY_PAN_OFFSET          "pan_off_cd"
+#define NVS_KEY_TILT_OFFSET         "tilt_off_cd"
+#define NVS_KEY_DEAD_ZONE           "dz_cd"
+#define NVS_KEY_DEAD_ZONE_P         "dzp_cd"
+#define NVS_KEY_MAX_VEL             "maxvel_cd"
+#define NVS_KEY_MAX_ACCEL           "maxacc_cd"
 
 /* State flag bits (byte 16) */
-#define STATE_MASK           0x03
-#define STATE_LOST           0x00
-#define STATE_PREDICTION     0x01
-#define STATE_MEASUREMENT    0x02
-#define STATE_CENTER         0x03
-#define FLAG_TARGET_ACQUIRED     (1 << 2)
-#define FLAG_HIGH_CONFIDENCE     (1 << 3)
-#define FLAG_FAST_MOTION         (1 << 4)
-#define FLAG_OCCLUSION_RECOVERY  (1 << 5)
-#define FLAG_LASER_ON            (1 << 6)
-#define FLAG_RELAY_ON            (1 << 7)
+#define STATE_MASK                  0x03
+#define STATE_LOST                  0x00
+#define STATE_PREDICTION            0x01
+#define STATE_MEASUREMENT           0x02
+#define STATE_CENTER                0x03
+#define FLAG_TARGET_ACQUIRED        (1 << 2)
+#define FLAG_HIGH_CONFIDENCE        (1 << 3)
+#define FLAG_FAST_MOTION            (1 << 4)
+#define FLAG_OCCLUSION_RECOVERY     (1 << 5)
+#define FLAG_LASER_ON               (1 << 6)
+#define FLAG_RELAY_ON               (1 << 7)
 
 /* ── Packed protocol v2 structure ─────────────────────────────────────── */
 typedef struct __attribute__((packed)) {
@@ -176,16 +241,16 @@ typedef struct __attribute__((packed)) {
     uint32_t timestamp_ms;
     int16_t  pan;           /* centidegrees               */
     int16_t  tilt;          /* centidegrees               */
-    int16_t  pan_vel;       /* centidegrees / sec          */
-    int16_t  tilt_vel;      /* centidegrees / sec          */
+    int16_t  pan_vel;       /* centidegrees / sec         */
+    int16_t  tilt_vel;      /* centidegrees / sec         */
     uint8_t  confidence;    /* 0-255                      */
     uint8_t  state;         /* bit flags                  */
     uint8_t  quality;       /* lower 7 bits quality, MSB manual flag */
     uint8_t  latency;       /* PC pipeline ms, capped 255 */
     uint16_t checksum;      /* CRC16 of bytes 1-18        */
-    } __attribute__((packed)) tracking_packet_v2_t;
+} __attribute__((packed)) tracking_packet_v2_t;
 
-    _Static_assert(sizeof(tracking_packet_v2_t) == PROTO_PACKET_SIZE,
+_Static_assert(sizeof(tracking_packet_v2_t) == PROTO_PACKET_SIZE,
                "tracking_packet_v2_t must be exactly 21 bytes");
 
 /* ── Packed calibration packet (10 bytes, USB only) ───────────────────── */
@@ -209,7 +274,7 @@ typedef struct {
     float    tilt_vel_dps;  /* tilt velocity deg/s         */
     uint16_t sequence;      /* packet sequence for new-cmd detection */
     uint8_t  state;         /* state flags byte            */
-    uint8_t  confidence;    /* 0-255                      */
+    uint8_t  confidence;    /* 0-255                       */
     uint8_t  quality;       /* quality byte (MSB = QUALITY_FLAG_MANUAL) */
     uint8_t  latency_ms;    /* PC pipeline latency ms      */
     int64_t  received_at_us;/* esp_timer_get_time() stamp  */

@@ -54,19 +54,18 @@ The firmware applies its own smoothing and speed limits. When packets stop arriv
 
 | Part | Notes |
 | --- | --- |
-| ESP32-S3 | Tested on ESP32-S3-N16R8 |
-| 2 × MG996R servos | Pan and tilt, on their own 5 to 6 V supply |
+| ESP32-S3 | Tested on ESP32-S3-N16R8 perfboard (isolated `+5.00V` MP1584EN logic rail + Star GND) |
+| 2 × MG996R servos | Pan and tilt, on dedicated `+6.00V` XL4015 5A rail + `1000 µF` local bulk cap |
 | Camera | A webcam, DroidCam, or a phone over WebRTC (TaffCam on Android, Safari on iPhone) |
 | NVIDIA GPU | Tested on a GTX 1650 SUPER |
 | Laser diode (optional) | Off unless you pass `--laser lock` or `--laser always` |
 
 | ESP32-S3 pin | Connected to |
 | --- | --- |
-| GPIO 12 | Pan servo signal |
-| GPIO 11 | Tilt servo signal |
-| GPIO 14 | Laser |
-| GPIO 6 | Lamp (on while a target is locked) |
-| GPIO 4 | Relay |
+| GPIO 4 | 3V Relay IN (Active-HIGH, jumper `H`, `10 kΩ` pull-down, drives DC motor w/ flyback diode) |
+| GPIO 5 | Pan servo signal (MG996R, hardware MCPWM `1 µs` @ `50 Hz`, `320 Ω` series + `10 kΩ` pull-down) |
+| GPIO 6 | Tilt servo signal (MG996R, hardware MCPWM `1 µs` @ `50 Hz`, `320 Ω–1 kΩ` series + pull-down) |
+| GPIO 14 | 3V Laser module (`+`, Active-HIGH, Star GND) |
 
 > [!WARNING]
 > If you fit the laser, keep it away from people's eyes. The firmware turns it off when the link drops, but that does not make it safe to aim at anyone.

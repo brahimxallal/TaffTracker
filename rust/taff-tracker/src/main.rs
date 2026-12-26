@@ -1,9 +1,9 @@
 //! TAFF Tracker host in Rust: capture -> letterbox -> YOLO-pose -> tracking
 //! core (taff-core) -> 21-byte v2 packet -> ESP32-S3 gimbal.
 //!
-//! The host never sets the relay (auto-fire) bit; the laser bit (`FLAG_LASER_ON`)
-//! stays off by default unless explicitly requested via `--laser`, and the
-//! firmware lights the lamp on lock from `FLAG_TARGET_ACQUIRED`.
+//! The host never sets the relay (GPIO 4, Active-HIGH) bit; the laser bit
+//! (`FLAG_LASER_ON`, GPIO 14) stays off by default unless explicitly requested
+//! via `--laser`.
 
 mod adb;
 mod bg_flow;
@@ -819,7 +819,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
     }
     match tcfg.output.laser {
         LaserMode::Off => {
-            eprintln!("relay and laser bits are never set by this host; the lamp follows target lock.");
+            eprintln!("relay (GPIO 4) and laser (GPIO 14) bits are never set by this host.");
         }
         mode => {
             eprintln!("laser mode {mode:?} active (FLAG_LASER_ON); relay bit is never set by this host.");

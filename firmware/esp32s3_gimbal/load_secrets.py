@@ -36,6 +36,7 @@ for env_key, define_name in (
     ("TAFFF_WIFI_GATEWAY", "CONFIG_TAFFF_WIFI_GATEWAY"),
     ("TAFFF_WIFI_NETMASK", "CONFIG_TAFFF_WIFI_NETMASK"),
     ("TAFFF_WIFI_DNS", "CONFIG_TAFFF_WIFI_DNS"),
+    ("TAFFF_OTA_TOKEN", "CONFIG_TAFFF_OTA_TOKEN"),
 ):
     value = secrets.get(env_key, os.environ.get(env_key, ""))
     if value:

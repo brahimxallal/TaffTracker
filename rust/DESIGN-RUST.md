@@ -20,9 +20,8 @@ Two crates in one Cargo workspace:
 The firmware is unchanged. The Rust host speaks the exact v2 protocol: 200 packets are
 compared byte for byte against the Python `encode_packet_v2` in `tests/golden.rs`.
 
-Scope: the Rust host never sets the relay bit (auto-fire). The laser bit stays off unless you
-pass `--laser lock` or `--laser always`. The firmware still lights the lamp from
-`FLAG_TARGET_ACQUIRED` when the tracker locks.
+Scope: the Rust host never sets the relay bit (GPIO 4, Active-HIGH). The laser bit (GPIO 14)
+stays off unless you pass `--laser lock` or `--laser always`.
 
 ## 2. What to expect on your PC
 
@@ -39,7 +38,7 @@ so compare against your current Python profile rather than that figure.
 **First run with the model** builds a TensorRT engine into `engines/`. That takes several
 minutes once; later runs load it in seconds.
 
-**Live run**: the gimbal follows the same way as with Python, the lamp lights on lock, and
+**Live run**: the gimbal follows smoothly on the MCPWM Pan/Tilt channels (GPIO 5/6), and
 the aim leads a moving person instead of trailing behind. The lead is the biggest visible
 change, more than the milliseconds: the camera path from phone to PC is much slower than the
 PC part (section 5), and prediction is what hides it.

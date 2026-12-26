@@ -370,7 +370,7 @@ tracking_dog:
     servo_mincutoff: 12.0
     servo_beta: 0.5
 
-# --- Relay (GPIO 6, toggled by 'O' key) ---
+# --- Relay (GPIO 4, Active-HIGH, 500 ms firmware safety cap) ---
 relay:
   pulse_ms: 150           # How long relay stays ON per press (milliseconds)
   auto_fire_enabled: true
