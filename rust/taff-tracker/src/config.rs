@@ -170,6 +170,8 @@ pub struct GimbalCfg {
     pub predictive_lead_s: Option<f64>,
     pub servo_dead_time_s: Option<f64>,
     pub servo_tau_s: Option<f64>,
+    /// Calm single-filter follow (`OutputConfig::steady_follow`). Off unless set.
+    pub steady_follow: bool,
 }
 
 impl Default for GimbalCfg {
@@ -191,6 +193,7 @@ impl Default for GimbalCfg {
             predictive_lead_s: None,
             servo_dead_time_s: None,
             servo_tau_s: None,
+            steady_follow: false,
         }
     }
 }
@@ -468,6 +471,7 @@ impl FileConfig {
                 c.servo.tau_s = tau;
             }
         }
+        c.output.steady_follow = self.gimbal.steady_follow;
         if let Some(rs_ms) = self.camera.rolling_shutter_ms {
             if rs_ms.is_finite() && rs_ms >= 0.0 {
                 c.rolling_shutter_readout_s = (rs_ms * 1e-3).min(0.033);

@@ -772,7 +772,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         let pmax = tcfg.output.pan_max_deg.unwrap_or(tcfg.output.pan_limit_deg);
         let tmin = tcfg.output.tilt_min_deg.unwrap_or(-tcfg.output.tilt_limit_deg);
         let tmax = tcfg.output.tilt_max_deg.unwrap_or(tcfg.output.tilt_limit_deg);
-        let pcfg = pacer::PacerConfig::for_gimbal(
+        let mut pcfg = pacer::PacerConfig::for_gimbal(
             pacer_hz,
             tcfg.output.invert_pan,
             tcfg.output.invert_tilt,
@@ -781,6 +781,10 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             tmin,
             tmax,
         );
+        if tcfg.output.steady_follow {
+            // The goal already carries its lead; a second one here overshoots every turn.
+            pcfg.vel_ff_gain = 0.0;
+        }
         (None, Some(pacer::ServoPacer::spawn(pcfg, sink_raw)))
     } else {
         (Some(sink_raw), None)

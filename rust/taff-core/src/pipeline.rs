@@ -124,6 +124,9 @@ pub struct OutputConfig {
     pub external_command_feed: bool,
     /// Explicit opt-in laser emitter policy (`Off` by default).
     pub laser: LaserMode,
+    /// Aim with one fading-memory filter instead of the IMM + Singer lead stack.
+    /// The recorded iPhone runs 15-20 show that stack overshooting turns.
+    pub steady_follow: bool,
 }
 
 impl Default for OutputConfig {
@@ -152,6 +155,7 @@ impl Default for OutputConfig {
             parallax_ref_omega_rad: 0.15,
             external_command_feed: false,
             laser: LaserMode::Off,
+            steady_follow: false,
         }
     }
 }
@@ -238,6 +242,78 @@ pub struct StepOutput {
     pub agility: f64,
 }
 
+/// Memory of the steady-follow filter (s): longer is calmer, shorter follows turns sooner.
+const STEADY_TAU_S: f64 = 0.130;
+/// Share of the full predicted lead that is used. A full lead overshoots turns.
+const STEADY_LEAD_FRAC: f64 = 0.80;
+/// Cap on exposure age plus servo lag (s).
+const STEADY_HORIZON_MAX_S: f64 = 0.200;
+/// Below about this rate (deg/s) the velocity lead fades out, so noise at rest is not amplified.
+const STEADY_REST_DPS: f64 = 3.0;
+/// At rest the command only follows goal changes beyond this (deg). Fades out by `STEADY_HOLD_DPS`.
+const STEADY_HOLD_DEG: f64 = 0.30;
+const STEADY_HOLD_DPS: f64 = 12.0;
+/// Restart from the measurement after a longer gap than this (ns).
+const STEADY_GAP_NS: i64 = 300_000_000;
+
+/// One axis of a critically damped third-order fading-memory (g-h-k) filter (deg, base frame).
+/// Position, velocity and acceleration come from the same filter, so the lead slows down
+/// before a turn instead of running past it.
+#[derive(Clone, Copy, Debug, Default)]
+struct SteadyAxis {
+    pos: f64,
+    vel: f64,
+    acc: f64,
+}
+
+impl SteadyAxis {
+    fn update(&mut self, z: f64, dt: f64) {
+        let th = (-dt / STEADY_TAU_S).exp();
+        let q = 1.0 - th;
+        self.pos += self.vel * dt + 0.5 * self.acc * dt * dt;
+        self.vel += self.acc * dt;
+        let e = z - self.pos;
+        self.pos += (1.0 - th * th * th) * e;
+        self.vel += 1.5 * q * q * (1.0 + th) * e / dt;
+        self.acc += q * q * q * e / (dt * dt);
+    }
+
+    /// Next command: the direction `lead_s` ahead, held still for small changes at rest.
+    fn command(&self, lead_s: f64, boresight_deg: f64, prev_cmd: f64) -> f64 {
+        let v = self.vel;
+        let soft_v = v * v * v / (v * v + STEADY_REST_DPS * STEADY_REST_DPS);
+        let goal = self.pos + soft_v * lead_s + 0.5 * self.acc * lead_s * lead_s + boresight_deg;
+        let hold = STEADY_HOLD_DEG * (1.0 - (v.abs() / STEADY_HOLD_DPS).min(1.0));
+        let step = goal - prev_cmd;
+        prev_cmd + step.signum() * (step.abs() - hold).max(0.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SteadyFollow {
+    pan: SteadyAxis,
+    tilt: SteadyAxis,
+    t_ns: Option<i64>,
+}
+
+impl SteadyFollow {
+    fn update(&mut self, t_ns: i64, pan_deg: f64, tilt_deg: f64) {
+        match self.t_ns {
+            Some(t0) if t_ns <= t0 => return,
+            Some(t0) if t_ns - t0 < STEADY_GAP_NS => {
+                let dt = (t_ns - t0) as f64 * 1e-9;
+                self.pan.update(pan_deg, dt);
+                self.tilt.update(tilt_deg, dt);
+            }
+            _ => {
+                self.pan = SteadyAxis { pos: pan_deg, ..Default::default() };
+                self.tilt = SteadyAxis { pos: tilt_deg, ..Default::default() };
+            }
+        }
+        self.t_ns = Some(t_ns);
+    }
+}
+
 #[derive(Debug)]
 pub struct TrackerCore {
     cfg: TrackerConfig,
@@ -284,6 +360,7 @@ pub struct TrackerCore {
     last_cmd_vel_dps: (f64, f64),
     /// Reusable stack buffer for filtered detections (zero per-frame heap alloc).
     filtered_dets: Detections,
+    steady: SteadyFollow,
 }
 
 impl TrackerCore {
@@ -330,6 +407,7 @@ impl TrackerCore {
             gyro_div_frames: 0,
             last_cmd_vel_dps: (0.0, 0.0),
             filtered_dets: Detections::default(),
+            steady: SteadyFollow::default(),
         }
     }
 
@@ -406,6 +484,7 @@ impl TrackerCore {
             self.gimbal.reset_gyro_fusion();
             self.gimbal.reset_visual_fusion();
             self.imm.reset();
+            self.steady = SteadyFollow::default();
             self.lead_vel_smoother.reset();
             self.cmd_vel_smoother.reset();
             self.was_projected = false;
@@ -492,9 +571,18 @@ impl TrackerCore {
                     (Some(p), Some(t)) if p < 0.80 * t => Some(0.85 * t),
                     (p, _) => p,
                 };
-                let pan_lag = p_raw.map(|l| (0.55 * l, 0.45 * l));
-                let tilt_lag = t_raw.map(|l| (0.55 * l, 0.45 * l));
-                self.gimbal.set_axis_servo_lag(pan_lag, tilt_lag);
+                let steady = self.cfg.output.steady_follow;
+                let dead = self.cfg.servo.dead_time_s;
+                let split = |l: f64| {
+                    if steady {
+                        // The correlation peak of a first-order servo sits near `dead + 0.55 * tau`,
+                        // so the whole span is longer than the peak (about 95 ms on runs 15-20, not 60).
+                        (dead, ((l - dead) / 0.55).clamp(0.015, 0.160))
+                    } else {
+                        (0.55 * l, 0.45 * l)
+                    }
+                };
+                self.gimbal.set_axis_servo_lag(p_raw.map(split), t_raw.map(split));
             }
             if bg.inliers >= 6
                 && bg.quality >= 0.55
@@ -1304,6 +1392,10 @@ impl TrackerCore {
             let outcome = self.imm.update_with_extra_sigma(t_meas, gp + pp, gt + pt, extra);
             imm_outcome = Some(outcome);
             if outcome != UpdateOutcome::Gated {
+                if matches!(outcome, UpdateOutcome::Initialized | UpdateOutcome::Reseeded) {
+                    self.steady = SteadyFollow::default();
+                }
+                self.steady.update(t_meas, (gp + pp).to_degrees(), (gt + pt).to_degrees());
                 self.stabilizer = stabilizer;
                 self.update_head_omega(&d);
                 self.last_meas_ns = Some(t_meas);
@@ -1358,15 +1450,25 @@ impl TrackerCore {
                     agility = target.agility;
                     let age_meas_s = ((now_ns - meas_t_ns) as f64 * 1e-9).max(0.0);
                     let lead_scale = if reliable_pose || head_pose { 1.0 } else { 0.25 };
-                    let (reference, lead_s) = self.projected_input(
-                        &ac,
-                        age_meas_s,
-                        step_dt_s,
-                        meas_t_ns,
-                        ce,
-                        target,
-                        lead_scale,
-                    );
+                    let (reference, lead_s) = if o.steady_follow {
+                        let servo = self.cfg.servo.dead_time_s + self.cfg.servo.tau_s;
+                        let h = (age_meas_s + servo).min(STEADY_HORIZON_MAX_S);
+                        let lead = h * STEADY_LEAD_FRAC * lead_scale;
+                        let (bp, bt) = self.active_boresight_deg();
+                        let pan_deg = self.steady.pan.command(lead, bp, self.last_cmd.0);
+                        let tilt_deg = self.steady.tilt.command(lead, bt, self.last_cmd.1);
+                        (AutoInput::Projected { pan_deg, tilt_deg }, h)
+                    } else {
+                        self.projected_input(
+                            &ac,
+                            age_meas_s,
+                            step_dt_s,
+                            meas_t_ns,
+                            ce,
+                            target,
+                            lead_scale,
+                        )
+                    };
                     horizon = lead_s;
                     reference
                 }
@@ -1651,6 +1753,27 @@ mod tests {
         let exposure_mid_ns = i * 16_666_667;
         let received_ns = exposure_mid_ns + 30_000_000;
         core.step(&[det], FrameTiming { exposure_mid_ns, received_ns }, received_ns)
+    }
+
+    #[test]
+    fn steady_follow_leads_a_sweep_holds_at_rest_and_restarts_after_a_gap() {
+        let mut f = SteadyFollow::default();
+        let ms = 1_000_000i64;
+        // A 60 deg/s sweep: the lead points ahead of the last measurement by v * lead.
+        for i in 0..120 {
+            f.update(i * 16 * ms, 0.96 * i as f64, 5.0);
+        }
+        let z = 0.96 * 119.0;
+        assert!((f.pan.command(0.1, 0.0, 0.0) - (z + 6.0)).abs() < 0.05);
+        // At rest a goal change inside the hold band moves nothing.
+        assert_eq!(f.tilt.command(0.1, 0.0, 5.2), 5.2);
+        assert!((f.tilt.command(0.1, 0.0, 6.0) - (5.0 + STEADY_HOLD_DEG)).abs() < 1e-9);
+        // An older frame changes nothing, and a long gap restarts from the measurement.
+        let before = f.pan.pos;
+        f.update(0, -50.0, 0.0);
+        assert_eq!(f.pan.pos, before);
+        f.update(119 * 16 * ms + STEADY_GAP_NS, -20.0, 1.0);
+        assert_eq!((f.pan.pos, f.pan.vel, f.pan.acc), (-20.0, 0.0, 0.0));
     }
 
     #[test]
