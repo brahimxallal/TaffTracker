@@ -243,23 +243,30 @@ pub struct StepOutput {
 }
 
 /// Memory of the steady-follow filter (s): longer is calmer, shorter follows turns sooner.
-const STEADY_TAU_S: f64 = 0.130;
-/// Share of the full predicted lead that is used. More follows closer, but turns any error in
-/// the servo model into swing: 0.60 stays calm with the real delay 45 ms shorter or 25 ms longer.
-const STEADY_LEAD_FRAC: f64 = 0.60;
-/// Cap on exposure age plus servo lag (s).
-const STEADY_HORIZON_MAX_S: f64 = 0.200;
+const STEADY_TAU_S: f64 = 0.070;
+/// How long an acceleration is believed to last (s), as in Singer's manoeuvring target model.
+const STEADY_ACC_FADE_S: f64 = 1.0;
+/// The lead is `T * (1 - exp(-delay / T))`: people turn, so a speed is not trusted for long.
+const STEADY_LEAD_T_S: f64 = 0.17;
+/// Pacing (20 ms) and ring shaping (30 ms) on top of the exposure age and the servo lag (s).
+const STEADY_PIPE_S: f64 = 0.050;
+/// Cap on the delay the lead covers (s).
+const STEADY_HORIZON_MAX_S: f64 = 0.250;
+/// While the target is missed, carry its motion on: the lead grows to this (s) with this time (s).
+const STEADY_COAST_LEAD_S: f64 = 0.22;
+const STEADY_COAST_T_S: f64 = 0.15;
+/// After this long without the target, hold (ns).
+const STEADY_COAST_NS: i64 = 800_000_000;
 /// Below about this rate (deg/s) the velocity lead fades out, so noise at rest is not amplified.
-const STEADY_REST_DPS: f64 = 6.0;
+const STEADY_REST_DPS: f64 = 9.0;
 /// At rest the command only follows goal changes beyond this (deg). Fades out by `STEADY_HOLD_DPS`.
-const STEADY_HOLD_DEG: f64 = 0.50;
+const STEADY_HOLD_DEG: f64 = 0.40;
 const STEADY_HOLD_DPS: f64 = 12.0;
 /// Restart from the measurement after a longer gap than this (ns).
 const STEADY_GAP_NS: i64 = 300_000_000;
 
 /// One axis of a critically damped third-order fading-memory (g-h-k) filter (deg, base frame).
-/// Position, velocity and acceleration come from the same filter, so the lead slows down
-/// before a turn instead of running past it.
+/// The acceleration keeps the speed estimate up to date in a turn.
 #[derive(Clone, Copy, Debug, Default)]
 struct SteadyAxis {
     pos: f64,
@@ -276,14 +283,14 @@ impl SteadyAxis {
         let e = z - self.pos;
         self.pos += (1.0 - th * th * th) * e;
         self.vel += 1.5 * q * q * (1.0 + th) * e / dt;
-        self.acc += q * q * q * e / (dt * dt);
+        self.acc = (self.acc + q * q * q * e / (dt * dt)) * (-dt / STEADY_ACC_FADE_S).exp();
     }
 
     /// Next command: the direction `lead_s` ahead, held still for small changes at rest.
     fn command(&self, lead_s: f64, boresight_deg: f64, prev_cmd: f64) -> f64 {
         let v = self.vel;
         let soft_v = v * v * v / (v * v + STEADY_REST_DPS * STEADY_REST_DPS);
-        let goal = self.pos + soft_v * lead_s + 0.5 * self.acc * lead_s * lead_s + boresight_deg;
+        let goal = self.pos + soft_v * lead_s + boresight_deg;
         let hold = STEADY_HOLD_DEG * (1.0 - (v.abs() / STEADY_HOLD_DPS).min(1.0));
         let step = goal - prev_cmd;
         prev_cmd + step.signum() * (step.abs() - hold).max(0.0)
@@ -295,6 +302,8 @@ struct SteadyFollow {
     pan: SteadyAxis,
     tilt: SteadyAxis,
     t_ns: Option<i64>,
+    /// When the target last steered the gimbal, and the lead used then (s).
+    steered: Option<(i64, f64)>,
 }
 
 impl SteadyFollow {
@@ -312,6 +321,45 @@ impl SteadyFollow {
             }
         }
         self.t_ns = Some(t_ns);
+    }
+
+    /// Lead for a target measured `delay_s` before the camera can point at it.
+    fn lead(&mut self, now_ns: i64, delay_s: f64, scale: f64) -> f64 {
+        let lead = scale * STEADY_LEAD_T_S * (1.0 - (-delay_s / STEADY_LEAD_T_S).exp());
+        self.steered = Some((now_ns, lead));
+        lead
+    }
+
+    /// Lead while the target is missed: it starts from the last one, so a single miss moves nothing oddly.
+    fn coast_lead(&self, now_ns: i64) -> Option<f64> {
+        let (t0, lead) = self.steered?;
+        let gap = now_ns - t0;
+        let share = 1.0 - (-(gap as f64 * 1e-9) / STEADY_COAST_T_S).exp();
+        (gap <= STEADY_COAST_NS).then(|| lead + (STEADY_COAST_LEAD_S - lead) * share)
+    }
+}
+
+/// Puts frame times back on the camera's own beat. The camera exposes evenly, while the time
+/// label of each phone frame bounces by about 4 ms, which reads as speed noise in fast motion.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameClock {
+    last_ns: Option<i64>,
+}
+
+impl FrameClock {
+    const PERIOD_NS: f64 = 1e9 / 60.0;
+
+    pub fn even(&mut self, raw_ns: i64) -> i64 {
+        let even = match self.last_ns {
+            Some(last) if (raw_ns - last).abs() < 500_000_000 => {
+                let frames = ((raw_ns - last) as f64 / Self::PERIOD_NS).round().max(0.0);
+                let beat = last + (frames * Self::PERIOD_NS) as i64;
+                (beat + (raw_ns - beat) / 20).max(last + 1_000)
+            }
+            _ => raw_ns,
+        };
+        self.last_ns = Some(even);
+        even
     }
 }
 
@@ -1432,6 +1480,8 @@ impl TrackerCore {
         let unseen_s = self.last_seen_ns.map_or(f64::INFINITY, |t| (t_exp - t) as f64 * 1e-9);
         let locked = self.assoc.is_locked();
         let (pmin, pmax, tmin, tmax) = self.mount_cal.limits_deg();
+        let coast_lead = if o.steady_follow { self.steady.coast_lead(now_ns) } else { None };
+        let mut steady_goal = false;
         let (phase, source, pan, tilt, vp, vt) = if let Some(mut ac) = self.cfg.auto_ctl {
             ac.pan_min_deg = Some(pmin);
             ac.pan_max_deg = Some(pmax);
@@ -1452,8 +1502,8 @@ impl TrackerCore {
                     let lead_scale = if reliable_pose || head_pose { 1.0 } else { 0.25 };
                     let (reference, lead_s) = if o.steady_follow {
                         let servo = self.cfg.servo.dead_time_s + self.cfg.servo.tau_s;
-                        let h = (age_meas_s + servo).min(STEADY_HORIZON_MAX_S);
-                        let lead = h * STEADY_LEAD_FRAC * lead_scale;
+                        let h = (age_meas_s + servo + STEADY_PIPE_S).min(STEADY_HORIZON_MAX_S);
+                        let lead = self.steady.lead(now_ns, h, lead_scale);
                         let (bp, bt) = self.active_boresight_deg();
                         let pan_deg = self.steady.pan.command(lead, bp, self.last_cmd.0);
                         let tilt_deg = self.steady.tilt.command(lead, bt, self.last_cmd.1);
@@ -1476,13 +1526,30 @@ impl TrackerCore {
                     self.was_projected = false;
                     AutoInput::Measured { pan_deg, tilt_deg }
                 }
+                None if locked && coast_lead.is_some() => {
+                    let lead = coast_lead.unwrap_or(0.0);
+                    let (bp, bt) = self.active_boresight_deg();
+                    AutoInput::Projected {
+                        pan_deg: self.steady.pan.command(lead, bp, self.last_cmd.0),
+                        tilt_deg: self.steady.tilt.command(lead, bt, self.last_cmd.1),
+                    }
+                }
                 None if locked && unseen_s <= self.cfg.hold_time_s => AutoInput::Hold,
                 None => {
                     self.was_projected = false;
                     AutoInput::Lost
                 }
             };
-            self.auto_step(&ac, input, t_exp)
+            let mut out = self.auto_step(&ac, input, t_exp);
+            if let (true, AutoInput::Projected { pan_deg, tilt_deg }) = (o.steady_follow, input) {
+                // The steady goal is final: the smoothing stages after it only add delay.
+                steady_goal = true;
+                (out.2, out.3) = (pan_deg, tilt_deg);
+                if !measured {
+                    (out.0, out.1) = (Phase::Coasting, StateSource::Prediction);
+                }
+            }
+            out
         } else if self.imm.is_initialized()
             && (measured
                 || (locked && unseen_s <= self.cfg.hold_time_s)
@@ -1531,13 +1598,13 @@ impl TrackerCore {
         let relock_gain =
             self.micro_relock.step(measured && phase == Phase::Tracking, now_ns, &o.micro_relock);
         let prev_cmd = self.last_cmd;
-        let (mut pan, mut tilt) = if relock_gain < 1.0 && phase == Phase::Tracking {
+        let (mut pan, mut tilt) = if relock_gain < 1.0 && phase == Phase::Tracking && !steady_goal {
             (prev_cmd.0 + (pan - prev_cmd.0) * relock_gain, prev_cmd.1 + (tilt - prev_cmd.1) * relock_gain)
         } else {
             (pan, tilt)
         };
         if let Some(f) = &mut self.euro {
-            if phase == Phase::Tracking || phase == Phase::Coasting {
+            if !steady_goal && (phase == Phase::Tracking || phase == Phase::Coasting) {
                 (pan, tilt) = f.filter(pan, tilt, now_ns);
             } else {
                 f.reset();
@@ -1764,7 +1831,12 @@ mod tests {
             f.update(i * 16 * ms, 0.96 * i as f64, 5.0);
         }
         let z = 0.96 * 119.0;
-        assert!((f.pan.command(0.1, 0.0, 0.0) - (z + 6.0)).abs() < 0.1);
+        assert!((f.pan.command(0.1, 0.0, 0.0) - (z + 6.0)).abs() < 0.2);
+        // A missed target carries on from the last lead, then the coast ends.
+        let lead = f.lead(0, 0.18, 1.0);
+        assert!((f.coast_lead(0).unwrap() - lead).abs() < 1e-9);
+        assert!(f.coast_lead(200 * ms).unwrap() > lead + 0.04);
+        assert_eq!(f.coast_lead(STEADY_COAST_NS + 1), None);
         // At rest a goal change inside the hold band moves nothing.
         assert_eq!(f.tilt.command(0.1, 0.0, 5.2), 5.2);
         assert!((f.tilt.command(0.1, 0.0, 6.0) - (5.0 + STEADY_HOLD_DEG)).abs() < 1e-9);
@@ -1774,6 +1846,22 @@ mod tests {
         assert_eq!(f.pan.pos, before);
         f.update(119 * 16 * ms + STEADY_GAP_NS, -20.0, 1.0);
         assert_eq!((f.pan.pos, f.pan.vel, f.pan.acc), (-20.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn frame_clock_evens_bouncing_labels_and_keeps_dropped_frames() {
+        let mut c = FrameClock::default();
+        let true_ns = |i: i64| i * 1_000_000_000 / 60;
+        let mut worst = 0;
+        for i in (0..600).filter(|i| i % 7 != 3) {
+            let even = c.even(true_ns(i) + if i % 2 == 0 { 4_000_000 } else { -4_000_000 });
+            if i > 200 {
+                worst = worst.max((even - true_ns(i)).abs());
+            }
+        }
+        assert!(worst < 1_500_000, "{worst}");
+        // A long pause starts again from the label.
+        assert_eq!(c.even(true_ns(6000)), true_ns(6000));
     }
 
     #[test]

@@ -65,6 +65,11 @@ pub struct PacerConfig {
     /// Cap on bounded inter-frame goal extrapolation (s). Keep 0.0 because
     /// `TrackerCore` already predicts to actuation time.
     pub max_extrap_s: f64,
+    /// Servo lag the speed and acceleration caps are set for (s). `None` follows the live estimate.
+    pub fixed_lag_s: Option<f64>,
+    /// Half the ringing period of the camera on its mount (s). The goal is averaged with itself this
+    /// long ago (a two-impulse zero-vibration shaper), so a move does not start the ringing. 0 = off.
+    pub ring_half_period_s: f64,
     /// Half-width of persistent inverse-play gear backlash pre-charge (deg).
     pub backlash_half_pan_deg: f64,
     pub backlash_half_tilt_deg: f64,
@@ -111,6 +116,8 @@ impl PacerConfig {
             // motion; because `update_goal_vel_gated` zeros `goal_vel_sm` immediately when
             // `goal` stops or reverses, extrapolation is strictly 0.0 at peaks/reversals.
             max_extrap_s: 0.010,
+            fixed_lag_s: None,
+            ring_half_period_s: 0.0,
             // Inverse-play backlash pre-charge calibrated against live MG996R hysteresis
             // (widens pocket automatically to 0.95 deg & 45 dps when running open-loop without gyro).
             backlash_half_pan_deg: 0.70,
@@ -483,6 +490,30 @@ struct Shared {
     snap: PacerSnapshot,
 }
 
+/// Two-impulse zero-vibration shaper on the pacer's ticks.
+pub(crate) struct RingShaper {
+    past: VecDeque<(f64, f64)>,
+    ticks: usize,
+}
+
+impl RingShaper {
+    pub(crate) fn new(half_period_s: f64, hz: u32) -> Self {
+        Self { past: VecDeque::new(), ticks: (half_period_s * f64::from(hz)).round() as usize }
+    }
+
+    pub(crate) fn shape(&mut self, pan: f64, tilt: f64) -> (f64, f64) {
+        if self.ticks == 0 {
+            return (pan, tilt);
+        }
+        self.past.push_back((pan, tilt));
+        if self.past.len() > self.ticks + 1 {
+            self.past.pop_front();
+        }
+        let old = self.past[0];
+        (0.5 * (pan + old.0), 0.5 * (tilt + old.1))
+    }
+}
+
 pub struct ServoPacer {
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
@@ -512,6 +543,7 @@ impl ServoPacer {
 
                 let mut pan = AxisState::new(false, 1.60, 2.0);
                 let mut tilt = AxisState::new(true, 1.00, 3.5);
+                let mut shaper = RingShaper::new(cfg.ring_half_period_s, cfg.hz);
                 let mut last_goal_ns = 0i64;
                 // Seed seq (100 Hz ticks) and timestamp_ms from wall-clock epoch on Packet #1
                 // (after any QR/START wait) so back-to-back launches stay strictly forward on
@@ -575,10 +607,11 @@ impl ServoPacer {
                     let extrap_s = (stale_ns.max(0) as f64 * 1e-9).min(cfg.max_extrap_s);
                     let goal_pan = (g.pan_deg + pan.goal_vel_sm * extrap_s).clamp(lims.0, lims.1);
                     let goal_tilt = (g.tilt_deg + tilt.goal_vel_sm * extrap_s).clamp(lims.2, lims.3);
+                    let (goal_pan, goal_tilt) = shaper.shape(goal_pan, goal_tilt);
                     let gyro_fresh = gyro.valid && t_ns.saturating_sub(gyro.t_ns) <= GYRO_ESO_STALE_NS;
                     let g_pan = if gyro_fresh { gyro.pan_dps } else { None };
                     let g_tilt = if gyro_fresh { gyro.tilt_dps } else { None };
-                    let lag_s = gyro.plant_lag_s.clamp(0.020, 0.280);
+                    let lag_s = cfg.fixed_lag_s.unwrap_or(gyro.plant_lag_s).clamp(0.020, 0.280);
 
                     let pan_p = AxisParams {
                         wn: cfg.wn_pan,
@@ -779,6 +812,20 @@ mod tests {
         assert!(max_pos <= 20.05, "overshot: {max_pos}");
         assert_eq!(ax.vel, 0.0, "settled velocity should snap cleanly to zero");
         assert!((ax.gear_bias - 0.70).abs() < 1e-3, "gear bias engaged on + tooth: {}", ax.gear_bias);
+    }
+
+    #[test]
+    fn ring_shaper_removes_8_hz_and_keeps_slow_moves() {
+        let swing = |hz: f64| {
+            let mut s = RingShaper::new(0.060, 100);
+            (0..300)
+                .map(|i| s.shape((std::f64::consts::TAU * hz * f64::from(i) * 0.01).sin(), 0.0).0)
+                .skip(100)
+                .fold(0.0, |m: f64, v| m.max(v.abs()))
+        };
+        assert!(swing(8.33) < 0.02 && swing(7.5) < 0.18 && swing(1.0) > 0.97);
+        let mut off = RingShaper::new(0.0, 100);
+        assert_eq!((off.shape(1.0, 2.0), off.shape(3.0, 4.0)), ((1.0, 2.0), (3.0, 4.0)));
     }
 
     #[test]

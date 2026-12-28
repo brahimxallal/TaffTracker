@@ -788,6 +788,13 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             // told about it, so it reads the push as the person moving.
             pcfg.backlash_half_pan_deg = 0.0;
             pcfg.backlash_half_tilt_deg = 0.0;
+            // The live lag here includes the phone's own gyro delay (up to 200 ms on run 22) and
+            // slowed the servos for no reason. The goal is already smooth, so arrive quickly.
+            pcfg.fixed_lag_s = Some(0.060);
+            pcfg.max_acc_pan_dpss *= 1.7;
+            pcfg.max_acc_tilt_dpss *= 1.7;
+            // The phone rings on its mount at about 8 Hz in every recorded run.
+            pcfg.ring_half_period_s = 0.060;
         }
         (None, Some(pacer::ServoPacer::spawn(pcfg, sink_raw)))
     } else {
@@ -912,6 +919,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
     let mut count = CaptureCount::default();
     let mut was_probing = false;
     let mut held_unmapped_logged = false;
+    let mut frame_clock = taff_core::pipeline::FrameClock::default();
     let mut link_warmed = link_ready.is_none();
 
     loop {
@@ -927,7 +935,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         } else {
             Duration::from_secs(5)
         };
-        let Some(frame) = cap.slot.take(wait_timeout)? else {
+        let Some(mut frame) = cap.slot.take(wait_timeout)? else {
             #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
             if let Some(core) = &mut tracker {
                 if let Some(p) = &pacer {
@@ -985,6 +993,13 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
             } else {
                 link_warmed = true;
             }
+        }
+        if tcfg.output.steady_follow
+            && a.source == SourceKind::PhoneRtc
+            && !frame.probing
+            && frame.timing_source != TimingSource::Unmapped
+        {
+            frame.timing.exposure_mid_ns = frame_clock.even(frame.timing.exposure_mid_ns);
         }
         if too_old(frame.timing.exposure_mid_ns, t_pick, budget_ns) {
             expired += usize::from(!frame.probing);
