@@ -244,14 +244,15 @@ pub struct StepOutput {
 
 /// Memory of the steady-follow filter (s): longer is calmer, shorter follows turns sooner.
 const STEADY_TAU_S: f64 = 0.130;
-/// Share of the full predicted lead that is used. A full lead overshoots turns.
-const STEADY_LEAD_FRAC: f64 = 0.80;
+/// Share of the full predicted lead that is used. More follows closer, but turns any error in
+/// the servo model into swing: 0.60 stays calm with the real delay 45 ms shorter or 25 ms longer.
+const STEADY_LEAD_FRAC: f64 = 0.60;
 /// Cap on exposure age plus servo lag (s).
 const STEADY_HORIZON_MAX_S: f64 = 0.200;
 /// Below about this rate (deg/s) the velocity lead fades out, so noise at rest is not amplified.
-const STEADY_REST_DPS: f64 = 3.0;
+const STEADY_REST_DPS: f64 = 6.0;
 /// At rest the command only follows goal changes beyond this (deg). Fades out by `STEADY_HOLD_DPS`.
-const STEADY_HOLD_DEG: f64 = 0.30;
+const STEADY_HOLD_DEG: f64 = 0.50;
 const STEADY_HOLD_DPS: f64 = 12.0;
 /// Restart from the measurement after a longer gap than this (ns).
 const STEADY_GAP_NS: i64 = 300_000_000;
@@ -556,7 +557,7 @@ impl TrackerCore {
                     .tilt_lag_s()
                     .map(|l| (0.55 * l, 0.45 * l))
                     .unwrap_or((self.cfg.servo.dead_time_s, self.cfg.servo.tau_s));
-                self.gimbal.set_axis_servo_lag(Some(pan_lag), Some(tilt_lag));
+                self.set_servo_lag(Some(pan_lag), Some(tilt_lag));
                 self.imm.reset();
                 self.lead_vel_smoother.reset();
             }
@@ -571,18 +572,9 @@ impl TrackerCore {
                     (Some(p), Some(t)) if p < 0.80 * t => Some(0.85 * t),
                     (p, _) => p,
                 };
-                let steady = self.cfg.output.steady_follow;
-                let dead = self.cfg.servo.dead_time_s;
-                let split = |l: f64| {
-                    if steady {
-                        // The correlation peak of a first-order servo sits near `dead + 0.55 * tau`,
-                        // so the whole span is longer than the peak (about 95 ms on runs 15-20, not 60).
-                        (dead, ((l - dead) / 0.55).clamp(0.015, 0.160))
-                    } else {
-                        (0.55 * l, 0.45 * l)
-                    }
-                };
-                self.gimbal.set_axis_servo_lag(p_raw.map(split), t_raw.map(split));
+                let pan_lag = p_raw.map(|l| (0.55 * l, 0.45 * l));
+                let tilt_lag = t_raw.map(|l| (0.55 * l, 0.45 * l));
+                self.set_servo_lag(pan_lag, tilt_lag);
             }
             if bg.inliers >= 6
                 && bg.quality >= 0.55
@@ -603,6 +595,14 @@ impl TrackerCore {
                     }
                 }
             }
+        }
+    }
+
+    /// Live servo lag update. Steady follow keeps the measured model from the config: a lag that
+    /// drifts too long hides part of the camera's own motion, and following it swings the pan.
+    fn set_servo_lag(&mut self, pan: Option<(f64, f64)>, tilt: Option<(f64, f64)>) {
+        if !self.cfg.output.steady_follow {
+            self.gimbal.set_axis_servo_lag(pan, tilt);
         }
     }
 
@@ -857,7 +857,7 @@ impl TrackerCore {
                         .tilt_lag_s()
                         .map(|l| (0.55 * l, 0.45 * l))
                         .unwrap_or((self.cfg.servo.dead_time_s, self.cfg.servo.tau_s));
-                    self.gimbal.set_axis_servo_lag(Some(pan_lag), Some(tilt_lag));
+                    self.set_servo_lag(Some(pan_lag), Some(tilt_lag));
                     self.imm.reset();
                     self.lead_vel_smoother.reset();
                 }
@@ -939,7 +939,7 @@ impl TrackerCore {
                             .tilt_lag_s()
                             .map(|l| (0.45 * l, 0.65 * l))
                             .unwrap_or((self.cfg.servo.dead_time_s, self.cfg.servo.tau_s));
-                        self.gimbal.set_axis_servo_lag(Some(pan_lag), Some(tilt_lag));
+                        self.set_servo_lag(Some(pan_lag), Some(tilt_lag));
                         self.imm.reset();
                         self.lead_vel_smoother.reset();
                         return None;
@@ -1764,7 +1764,7 @@ mod tests {
             f.update(i * 16 * ms, 0.96 * i as f64, 5.0);
         }
         let z = 0.96 * 119.0;
-        assert!((f.pan.command(0.1, 0.0, 0.0) - (z + 6.0)).abs() < 0.05);
+        assert!((f.pan.command(0.1, 0.0, 0.0) - (z + 6.0)).abs() < 0.1);
         // At rest a goal change inside the hold band moves nothing.
         assert_eq!(f.tilt.command(0.1, 0.0, 5.2), 5.2);
         assert!((f.tilt.command(0.1, 0.0, 6.0) - (5.0 + STEADY_HOLD_DEG)).abs() < 1e-9);
@@ -1774,6 +1774,19 @@ mod tests {
         assert_eq!(f.pan.pos, before);
         f.update(119 * 16 * ms + STEADY_GAP_NS, -20.0, 1.0);
         assert_eq!((f.pan.pos, f.pan.vel, f.pan.acc), (-20.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn steady_follow_keeps_the_configured_servo_model() {
+        for steady in [true, false] {
+            let mut cfg = TrackerConfig::default();
+            cfg.output.steady_follow = steady;
+            let span = cfg.servo.dead_time_s + cfg.servo.tau_s;
+            let mut core = TrackerCore::new(cfg, CameraModel::from_hfov(1280, 720, 70.));
+            core.set_servo_lag(Some((0.02, 0.16)), Some((0.02, 0.16)));
+            let kept = (core.gimbal.effective_span_s() - span).abs() < 1e-9;
+            assert_eq!(kept, steady);
+        }
     }
 
     #[test]

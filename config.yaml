@@ -171,9 +171,9 @@ gimbal:
   kp_far: 2.6            # kp when |error| > gain_schedule_threshold_deg
   kp_near: 1.0           # kp when |error| <= gain_schedule_threshold_deg
   gain_schedule_threshold_deg: 4.0
-  steady_follow: true    # Calm follow, tuned on the recorded iPhone runs 15-20. false = the earlier lead stack
-  servo_dead_time_s: 0.020  # Measured on runs 15-20 (command to camera motion). Remove both lines with steady_follow: false
-  servo_tau_s: 0.075
+  steady_follow: true    # Calm follow, tuned on the recorded iPhone runs 15-21. false = the earlier lead stack
+  servo_dead_time_s: 0.020  # Measured on runs 15-21 (command to camera motion). Remove both lines with steady_follow: false
+  servo_tau_s: 0.085     # Measured 0.075; the slow side is the safe side
   predictive_lead_s: 0.035  # Fixed lead; residual actuator delay only in measured_host mode
   predictive_lead_mode: fixed  # Opt into measured_host only after hardware validation
   predictive_lead_max_s: 0.1  # measured_host: cap host-read age + residual delay

@@ -784,6 +784,10 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         if tcfg.output.steady_follow {
             // The goal already carries its lead; a second one here overshoots every turn.
             pcfg.vel_ff_gain = 0.0;
+            // The gear-play push at reversals reaches the camera in full, but the tracker is never
+            // told about it, so it reads the push as the person moving.
+            pcfg.backlash_half_pan_deg = 0.0;
+            pcfg.backlash_half_tilt_deg = 0.0;
         }
         (None, Some(pacer::ServoPacer::spawn(pcfg, sink_raw)))
     } else {
