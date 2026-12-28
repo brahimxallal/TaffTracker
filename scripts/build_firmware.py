@@ -17,6 +17,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config = configparser.ConfigParser(interpolation=None)
     config.read(PROJECT / "platformio.ini", encoding="utf-8")
+    if "platformio" not in config:
+        config["platformio"] = {}
+    # Isolate credential-free verification outputs so they NEVER overwrite
+    # the real Wi-Fi-configured .pio/build/esp32s3/firmware.bin used for OTA.
+    config["platformio"]["build_dir"] = ".pio/verify-build"
     config["env:esp32s3"]["extra_scripts"] = ""
     destination = PROJECT / ".pio" / "verification-platformio.ini"
     destination.parent.mkdir(parents=True, exist_ok=True)

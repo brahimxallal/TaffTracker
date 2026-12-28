@@ -222,10 +222,10 @@ struct RunArgs {
     /// phone-rtc: optional local file path to write a 5-minute pairing QR JSON payload.
     #[arg(long)]
     phone_rtc_qr_out: Option<PathBuf>,
-    /// phone-rtc: serve the iPhone/browser WebRTC sender over HTTPS on the same LAN port.
+    /// phone-rtc: serve the universal browser WebRTC camera UI over HTTPS on the same LAN port.
     #[arg(long, conflicts_with = "phone_rtc_selftest")]
     phone_rtc_web: bool,
-    /// phone-rtc: write a 5-minute iPhone Safari pairing URL (`https://<lan>:<port>/?invite=...`) to this private local file.
+    /// phone-rtc: write a 5-minute universal phone pairing URL (`https://<lan>:<port>/?invite=...`) to this private local file.
     #[arg(long, requires = "phone_rtc_web")]
     phone_rtc_web_url_out: Option<PathBuf>,
     /// phone-rtc: use this camera mode, written as WIDTHxHEIGHT@FPS, instead of probing the phone's modes.
@@ -689,20 +689,27 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
     // Asymmetric bounds match platformio.ini (-22 deg pan / +41 deg tilt offsets in 0..180 deg servo).
     if channel == "udp" {
         if cfg.gimbal.servo_dead_time_s.is_none() {
-            tcfg.servo.dead_time_s = 0.085;
+            // Matched to empirically measured 60 Hz / 500 Hz zero-copy ESP32-S3 + 6.00 V MG996R
+            // (`Td = 35 ms, tau = 25 ms`, 60 ms span); `VideoPlantLagId` auto-adapts upward for
+            // sluggish 4.8 V packs or down for STS3215.
+            tcfg.servo.dead_time_s = 0.035;
         }
         if cfg.gimbal.servo_tau_s.is_none() {
-            tcfg.servo.tau_s = 0.085;
+            tcfg.servo.tau_s = 0.025;
         }
         if a.lead_s.is_none() {
             // Interpolated zero-slope sweet spot between 35 ms (+17 ms lag) and 80 ms (-25 ms over-lead).
             tcfg.output.actuation_lead_s = tcfg.output.actuation_lead_s.max(0.055);
         }
-        tcfg.output.lead_max_s = tcfg.output.lead_max_s.max(0.165);
+        tcfg.output.lead_max_s = tcfg.output.lead_max_s.max(0.185);
         tcfg.output.pan_min_deg = Some(-tcfg.output.pan_limit_deg.min(105.0));
         tcfg.output.pan_max_deg = Some(tcfg.output.pan_limit_deg.min(60.0));
         tcfg.output.tilt_min_deg = Some(-tcfg.output.tilt_limit_deg.min(49.0));
         tcfg.output.tilt_max_deg = Some(tcfg.output.tilt_limit_deg.min(73.0));
+        // Honest open-loop wireless servo lag uncertainty (38 ms vs 6 ms wired default)
+        // prevents IMM from hallucinating ±80 dps velocity spikes from backlash/lag phase error
+        // whenever real-time gyro is absent; gyro-fused mode still uses 1.5 ms.
+        tcfg.gimbal_timing_sigma_s = tcfg.gimbal_timing_sigma_s.max(0.038);
     }
     if a.source == SourceKind::PhoneRtc && live_output {
         // Ride through transient Android/iOS Wi-Fi keyframe bursts (~250-300 ms) smoothly in
@@ -718,12 +725,16 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         tcfg.rolling_shutter_readout_s = 0.008;
     }
     if use_pacer {
-        // The 100 Hz C² pacer owns output smoothing + inverse-play backlash pre-charge and
-        // feeds its optical trajectory back into GimbalEstimator. Balanced OneEuro rejects
-        // 3-4 Hz pose noise while keeping phase lag low (~12 ms).
+        // The 100 Hz C² pacer owns trajectory smoothing + inverse-play backlash pre-charge and
+        // feeds its optical trajectory back into GimbalEstimator. Speed-adaptive OneEuro
+        // (3.2 Hz quiet -> 120+ Hz fast) + responsive velocity smoother (alpha=0.55, db=4.5 dps)
+        // cut host filter lag during fast sweeps while `hold_scale` keeps standstill statue-still.
         tcfg.output.external_command_feed = true;
         tcfg.output.backlash.enabled = false;
-        tcfg.output.one_euro = Some((8.0, 0.75, 1.0));
+        tcfg.output.one_euro = Some((4.2, 1.80, 1.0));
+        tcfg.output.velocity_smoother.alpha = tcfg.output.velocity_smoother.alpha.max(0.55);
+        tcfg.output.velocity_smoother.deadband_dps =
+            tcfg.output.velocity_smoother.deadband_dps.max(4.5);
     }
     let budget_ns = frame_age_budget_ns(&a, channel);
     if let Some(l) = a.lead_s {
@@ -755,6 +766,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
     let mut det = open_detector(&a, &cfg, imgsz, num_kp)?;
     let sink_raw = output::open(channel, &cfg.comms, a.serial.as_deref())?;
     let sink_name = sink_raw.name();
+    let link_ready = sink_raw.readiness();
     let (mut direct_sink, pacer) = if use_pacer {
         let pmin = tcfg.output.pan_min_deg.unwrap_or(-tcfg.output.pan_limit_deg);
         let pmax = tcfg.output.pan_max_deg.unwrap_or(tcfg.output.pan_limit_deg);
@@ -790,6 +802,8 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
     let (web_imu_tx, web_imu_rx) = mpsc::sync_channel::<phone_rtc::signalling::WebImuSample>(512);
     #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
     let mut web_imu_clock = clock::OffsetEstimator::with(5_000_000_000, 2_000_000);
+    #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+    let mut web_imu_buf: Vec<phone_rtc::signalling::WebImuSample> = Vec::with_capacity(64);
     #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
     let mut web_imu_logged = false;
 
@@ -890,6 +904,7 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
     let mut count = CaptureCount::default();
     let mut was_probing = false;
     let mut held_unmapped_logged = false;
+    let mut link_warmed = link_ready.is_none();
 
     loop {
         if frames_limit.is_some_and(|n| stats.len() + expired >= n) {
@@ -913,21 +928,14 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                         core.record_actual_command(t_s, sp, st, vp, vt);
                     }
                 }
-                while let Ok(s) = web_imu_rx.try_recv() {
-                    let t_host = web_imu_clock.map_to_host((s.phone_ms * 1e6) as i64, s.arrived_ns);
-                    let raw = taff_core::autocal::RawImuSample {
-                        t_ns: t_host,
-                        gyro_dps: s.gyro_dps,
-                        accel_mps2: s.accel_mps2,
-                    };
-                    if let Some((gp_dps, gt_dps)) = core.observe_phone_imu(raw) {
-                        if let Some(p) = &pacer {
-                            let st = core.phone_imu_status();
-                            let lag = (st.pan_lag_ms > 0.0).then_some(st.pan_lag_ms * 1e-3);
-                            p.feed_gyro(t_host, gp_dps, gt_dps, lag);
-                        }
-                    }
-                }
+                drain_web_imu(
+                    &web_imu_rx,
+                    &mut web_imu_buf,
+                    &mut web_imu_clock,
+                    core,
+                    pacer.as_ref(),
+                    &mut web_imu_logged,
+                );
             }
             if wait_timeout < Duration::from_secs(1) {
                 // Keep GTX 1650 SUPER clocks pinned in P0 (~4.6 ms vs 14-60 ms P5/P8 downshift)
@@ -956,6 +964,19 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         if delivered.is_none() && !frame.probing {
             delivered = Some((frame.width, frame.height, frame.format));
             first_frame = (count.so_far(&cap.slot).0, count.clock(t_pick));
+        }
+        if !frame.probing && !link_warmed {
+            if let Some(rdy) = &link_ready {
+                let t_wait = std::time::Instant::now();
+                let _ = rdy.wait(Duration::from_secs(11));
+                link_warmed = true;
+                if t_wait.elapsed() > Duration::from_millis(50) {
+                    cap.slot.recycle(frame);
+                    continue;
+                }
+            } else {
+                link_warmed = true;
+            }
         }
         if too_old(frame.timing.exposure_mid_ns, t_pick, budget_ns) {
             expired += usize::from(!frame.probing);
@@ -1025,38 +1046,40 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                     }
                 }
                 #[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
-                while let Ok(s) = web_imu_rx.try_recv() {
-                    let t_host = web_imu_clock.map_to_host((s.phone_ms * 1e6) as i64, s.arrived_ns);
-                    let raw = taff_core::autocal::RawImuSample {
-                        t_ns: t_host,
-                        gyro_dps: s.gyro_dps,
-                        accel_mps2: s.accel_mps2,
-                    };
-                    if let Some((gp_dps, gt_dps)) = core.observe_phone_imu(raw) {
-                        let st = core.phone_imu_status();
-                        if !web_imu_logged {
-                            web_imu_logged = true;
-                            eprintln!(
-                                "phone-imu: auto-locked (pan_sign={}, tilt_sign={}, clamp_roll={:+.1} deg, lag={:.0} ms, scale={:.2})",
-                                st.pan_sign, st.tilt_sign, st.clamp_roll_deg, st.pan_lag_ms, st.gyro_scale
-                            );
-                        }
-                        if let Some(p) = &pacer {
-                            let lag = (st.pan_lag_ms > 0.0).then_some(st.pan_lag_ms * 1e-3);
-                            p.feed_gyro(t_host, gp_dps, gt_dps, lag);
-                        }
-                    }
-                }
+                drain_web_imu(
+                    &web_imu_rx,
+                    &mut web_imu_buf,
+                    &mut web_imu_clock,
+                    core,
+                    pacer.as_ref(),
+                    &mut web_imu_logged,
+                );
                 // Online universal self-calibration (works on any phone, crooked clamp, even without laser).
                 let mut detected_laser: Option<(f64, f64, f64)> = None;
                 let mut bg_meas = None;
                 if !frame.probing && gate == FrameOutputGate::TrackAndSend {
-                    bg_meas = bg_flow.update(&frame, core.camera(), core.subject_box());
+                    // Always mask any foreground subject — including during `--self-cal` before
+                    // `TrackerCore` has acquired lock — using the highest-confidence YOLO box.
+                    // The upgraded 10x6 T-silhouette `bg_flow` maintains 80-98% static-wall
+                    // coverage on close-ups while preventing a moving person in front of the
+                    // lens from ever causing a false self-cal polarity flip (Take 19 fix).
+                    let bg_mask = core.subject_box().or_else(|| {
+                        dets.as_slice()
+                            .iter()
+                            .filter(|d| d.score >= 0.45)
+                            .max_by(|a, b| a.score.total_cmp(&b.score))
+                            .map(|d| d.bbox)
+                    });
+                    bg_meas = bg_flow.update(&frame, core.camera(), bg_mask);
                     if let Some(bg) = bg_meas {
                         core.observe_background_motion(bg);
                         if let Some(p) = &pacer {
                             let (pmin, pmax, tmin, tmax) = core.active_limits_deg();
                             p.set_limits(pmin, pmax, tmin, tmax);
+                            let (vlp, _) = core.video_lag_ms();
+                            if vlp > 0.0 {
+                                p.set_plant_lag(vlp * 1e-3);
+                            }
                         }
                     }
                     // Online 1D epipolar laser-dot closed-loop boresight trim when laser is physically energized.
@@ -1076,7 +1099,8 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                 // falls back to tracked subject optical motion on featureless blank walls!
                 let cal_cmd = if gate == FrameOutputGate::TrackAndSend && !frame.probing {
                     if let Some(sc) = &mut startup_cal {
-                        if bg_meas.is_none() {
+                        let imu_stationary = core.imu_projected_speed().is_some_and(|s| s < 5.0);
+                        if bg_meas.is_none() && !imu_stationary {
                             if let Some(best) = dets
                                 .as_slice()
                                 .iter()
@@ -1111,11 +1135,16 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
                         } else {
                             let mc = core.mount_cal_status();
                             let imu_st = core.phone_imu_status();
+                            let (vlag_p, vlag_t) = core.video_lag_ms();
+                            let (g_lagged, g_delay_ms) = core.gyro_video_delay_ms();
                             eprintln!(
-                                "self-cal: complete | sign=({:+},{:+}) roll={:+.1}d skew={:+.1}d scale=({:.2},{:.2}) updates={} flips={} | imu_lag=({:.0},{:.0})ms",
+                                "self-cal: complete | sign=({:+},{:+}) roll={:+.1}d skew={:+.1}d scale=({:.2},{:.2}) updates={} flips={} | vid_lag=({:.0},{:.0})ms imu_lag=({:.0},{:.0})ms imu_sign=({:+},{:+}) vis=({},{}) imu_cont={} imu_fuse={} gyro_vs_vid={:+.0}ms(lagged={})",
                                 mc.pan_sign, mc.tilt_sign, mc.roll_deg, mc.skew_deg,
                                 mc.scale_pan, mc.scale_tilt, mc.updates, mc.polarity_flips,
-                                imu_st.pan_lag_ms, imu_st.tilt_lag_ms,
+                                vlag_p, vlag_t, imu_st.pan_lag_ms, imu_st.tilt_lag_ms,
+                                imu_st.pan_sign, imu_st.tilt_sign,
+                                imu_st.pan_vis_verified, imu_st.tilt_vis_verified,
+                                core.imu_continuous(), core.imu_fusion_allowed(), g_delay_ms, g_lagged,
                             );
                             core.reset_motion_after_self_cal();
                             startup_cal = None;
@@ -1365,6 +1394,59 @@ fn run(a: RunArgs, latency_test: bool) -> Result<()> {
         bail!("{send_errors} packets failed to send");
     }
     Ok(())
+}
+
+/// Drain queued browser 6-DOF IMU samples, de-skewing batched HTTP arrival timestamps
+/// relative to the newest sample in each batch so oldest samples in a burst never
+/// corrupt `OffsetEstimator` by +150..250 ms. Passes raw `arrived_ns` into `TrackerCore`
+/// so bursty HTTP transports stay safely gated off real-time gyro fusion.
+#[cfg(all(feature = "phone-rtc-gst", feature = "phone-rtc-ws"))]
+fn drain_web_imu(
+    rx: &mpsc::Receiver<phone_rtc::signalling::WebImuSample>,
+    buf: &mut Vec<phone_rtc::signalling::WebImuSample>,
+    clock: &mut clock::OffsetEstimator,
+    core: &mut TrackerCore,
+    pacer: Option<&pacer::ServoPacer>,
+    logged: &mut bool,
+) {
+    buf.clear();
+    while let Ok(s) = rx.try_recv() {
+        buf.push(s);
+    }
+    let mut i = 0usize;
+    while i < buf.len() {
+        let batch_arrived = buf[i].arrived_ns;
+        let mut j = i + 1;
+        while j < buf.len() && buf[j].arrived_ns == batch_arrived {
+            j += 1;
+        }
+        let newest_phone_ns = (buf[j - 1].phone_ms * 1e6) as i64;
+        for s in &buf[i..j] {
+            let phone_ns = (s.phone_ms * 1e6) as i64;
+            let eff_arrived = batch_arrived - (newest_phone_ns - phone_ns).max(0);
+            let t_host = clock.map_to_host(phone_ns, eff_arrived);
+            let raw = taff_core::autocal::RawImuSample {
+                t_ns: t_host,
+                gyro_dps: s.gyro_dps,
+                accel_mps2: s.accel_mps2,
+            };
+            if let Some((gp_opt, gt_opt)) = core.observe_phone_imu_axes_with_arrival(raw, batch_arrived) {
+                let st = core.phone_imu_status();
+                if !*logged {
+                    *logged = true;
+                    eprintln!(
+                        "phone-imu: auto-locked (pan_sign={}, tilt_sign={}, vis=({},{}), clamp_roll={:+.1} deg, lag={:.0} ms, scale={:.2}, cont={})",
+                        st.pan_sign, st.tilt_sign, st.pan_vis_verified, st.tilt_vis_verified, st.clamp_roll_deg, st.pan_lag_ms, st.gyro_scale, core.imu_continuous()
+                    );
+                }
+                if let Some(p) = pacer {
+                    let lag = (st.pan_lag_ms > 0.0).then_some(st.pan_lag_ms * 1e-3);
+                    p.feed_gyro_axes(t_host, gp_opt, gt_opt, lag);
+                }
+            }
+        }
+        i = j;
+    }
 }
 
 #[cfg(test)]

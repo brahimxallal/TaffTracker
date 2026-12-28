@@ -1,22 +1,24 @@
 //! Fast, zero-dependency static-background optical flow on raw decoded frames.
 //!
-//! Downsamples the luma plane by 4x (e.g. 1280x720 -> 320x180) into reusable
-//! buffers (~0.08 ms), tracks up to 12 high-texture static-background patches
-//! (strictly masking the tracked subject box and the right-hand barrel mount),
-//! and returns consensus camera rotation `BackgroundMotion` in nominal pinhole
-//! radians so `OnlineMountCal` can learn any phone's roll, HFOV/VFOV, and
-//! physical end-stops online without a laser or checkerboard.
+//! Downsamples the luma plane to ~213x120 (`ds=6` @ 1280x720, `ds=3` @ 640x360)
+//! into reusable buffers (~0.08 ms), tracks spatially uniform static-background
+//! patches across a unified `+-16` working-pixel window (`+-96` full px/frame =
+//! `+-315 dps @ 60 fps`, `+-130 dps @ 25 fps`) with per-patch boundary clamping
+//! and a T-shaped close-up subject mask, and converts each patch via exact
+//! spherical `(azimuth, elevation)` rays so wide-angle edge stretch and corner
+//! pan-to-tilt keystone distortion cancel identically to zero.
 
 use taff_core::autocal::BackgroundMotion;
 use taff_core::camera::CameraModel;
 
 use crate::capture::{Frame, PixelFormat};
 
-const DS: usize = 4; // 4x downsample (1280x720 -> 320x180)
-const HALF_PATCH: isize = 5; // 11x11 patch in downsampled pixels (44x44 full px)
-const SEARCH_R: isize = 10; // +-10 downsampled px = +-40 full px per frame
+const HALF_PATCH: isize = 4; // Dense 9x9 working patch (= 54x54 full px @ 1280x720, zero stride-2 aliasing)
+const SEARCH_RX: isize = 16; // +-16 working px = +-96 full px/frame (~315 dps @ 60 fps, ~130 dps @ 25 fps)
+const SEARCH_RY: isize = 10; // +-10 working px = +-60 full px/frame (~200 dps @ 60 fps, ~85 dps @ 25 fps)
 
 pub struct BgFlowEstimator {
+    ds: usize,
     sw: usize,
     sh: usize,
     prev_y: Vec<u8>,
@@ -33,15 +35,15 @@ impl Default for BgFlowEstimator {
 
 impl BgFlowEstimator {
     pub fn new() -> Self {
-        Self { sw: 0, sh: 0, prev_y: Vec::new(), curr_y: Vec::new(), prev_t_ns: None, prev_conn: 0 }
+        Self { ds: 6, sw: 0, sh: 0, prev_y: Vec::new(), curr_y: Vec::new(), prev_t_ns: None, prev_conn: 0 }
     }
 
     pub fn reset(&mut self) {
         self.prev_t_ns = None;
     }
 
-    /// Extract 4x-downsampled luma into `self.curr_y` and estimate static background
-    /// rotation against the previous frame, masking out `subject_box` (full-res `[x1,y1,x2,y2]`).
+    /// Extract ~213x120 working luma and estimate static background rotation against the
+    /// previous frame, masking out `subject_box` (full-res `[x1, y1, x2, y2]`).
     pub fn update(
         &mut self,
         frame: &Frame,
@@ -50,12 +52,16 @@ impl BgFlowEstimator {
     ) -> Option<BackgroundMotion> {
         let w = frame.width as usize;
         let h = frame.height as usize;
-        let sw = w / DS;
-        let sh = h / DS;
-        if sw < 40 || sh < 30 {
+        // Target ~213x120 working luma (`ds=6` @ 1280x720, `ds=3` @ 640x360) for large
+        // anti-slip patches + +-96 full-px unified search range with zero pyramid heuristics.
+        let ds = (w / 210).clamp(1, 8);
+        let sw = w / ds;
+        let sh = h / ds;
+        if sw < 48 || sh < 32 {
             return None;
         }
-        if sw != self.sw || sh != self.sh || frame.connection != self.prev_conn {
+        if ds != self.ds || sw != self.sw || sh != self.sh || frame.connection != self.prev_conn {
+            self.ds = ds;
             self.sw = sw;
             self.sh = sh;
             self.prev_y.resize(sw * sh, 0);
@@ -63,7 +69,7 @@ impl BgFlowEstimator {
             self.prev_t_ns = None;
             self.prev_conn = frame.connection;
         }
-        if !downsample_luma(frame, sw, sh, &mut self.curr_y) {
+        if !downsample_luma(frame, ds, sw, sh, &mut self.curr_y) {
             return None;
         }
         let t_curr = frame.timing.exposure_mid_ns;
@@ -91,61 +97,104 @@ impl BgFlowEstimator {
     ) -> Option<BackgroundMotion> {
         let sw = self.sw as isize;
         let sh = self.sh as isize;
-        let margin = HALF_PATCH + SEARCH_R + 2;
-        if sw <= 2 * margin + 4 || sh <= 2 * margin + 4 {
+        let ds_f = self.ds as f32;
+        // Source patches only need `HALF_PATCH + 2` (~36 full px) border margin; search
+        // windows clamp per-patch so left/right/top room walls stay usable during close-ups!
+        let src_margin = HALF_PATCH + 2;
+        if sw <= 2 * src_margin + 8 || sh <= 2 * src_margin + 8 {
             return None;
         }
-        // Exclude right-hand barrel/mount zone (x >= 0.70 W).
-        let max_valid_x = ((self.sw as f32 * 0.70) as isize).min(sw - margin);
+        // Exclude the compact right-hand rigid laser barrel band (`x >= 0.74 W, y in [0.20 H, 0.56 H]`)
+        // which moves rigidly with the camera (0 px flow), keeping upper/lower right walls open.
+        let barrel_x = (self.sw as f32 * 0.74) as isize;
+        let barrel_y0 = (self.sh as f32 * 0.20) as isize;
+        let barrel_y1 = (self.sh as f32 * 0.56) as isize;
+        let in_barrel = |x: isize, y: isize| x >= barrel_x && y >= barrel_y0 && y <= barrel_y1;
 
-        // Expand subject box by 25% margin in downsampled coords.
+        // T-shaped human silhouette mask inside `subject_box`:
+        // - Full torso/shoulders (`y >= y1 + 0.36 * bh`) across `[x1 - mx, x2 + mx]`
+        // - Center head column (`[x1 + 0.24 * bw, x2 - 0.24 * bw]`) from `y1 - my` down to torso
+        // Keeps the two upper-corner room-wall triangles beside the head open during close-ups.
         let excl = subject_box.map(|[x1, y1, x2, y2]| {
             let bw = (x2 - x1).max(20.0);
             let bh = (y2 - y1).max(20.0);
+            let mx = (0.08 * bw).min(20.0);
+            let my = (0.05 * bh).min(12.0);
+            let wide_closeup = bw > (self.sw as f32 * ds_f) * 0.38 && bh > (self.sh as f32 * ds_f) * 0.50;
             (
-                ((x1 - 0.25 * bw) / DS as f32) as isize,
-                ((y1 - 0.25 * bh) / DS as f32) as isize,
-                ((x2 + 0.25 * bw) / DS as f32) as isize,
-                ((y2 + 0.25 * bh) / DS as f32) as isize,
+                ((x1 - mx) / ds_f) as isize,
+                ((y1 - my) / ds_f) as isize,
+                ((x2 + mx) / ds_f) as isize,
+                ((y2 + my) / ds_f) as isize,
+                ((y1 + 0.36 * bh) / ds_f) as isize,
+                ((x1 + 0.24 * bw) / ds_f) as isize,
+                ((x2 - 0.24 * bw) / ds_f) as isize,
+                wide_closeup,
             )
         });
+        let in_subject = |x: isize, y: isize| -> bool {
+            let Some((ex1, ey1, ex2, ey2, y_sh, hx1, hx2, wide)) = excl else {
+                return false;
+            };
+            if x < ex1 || x > ex2 || y < ey1 || y > ey2 {
+                return false;
+            }
+            if !wide {
+                return true;
+            }
+            y >= y_sh || (x >= hx1 && x <= hx2)
+        };
 
-        // 6x4 candidate static background grid (keeps >=6 unmasked patches even with close subject)
-        let mut dxs = [0.0f64; 24];
-        let mut dys = [0.0f64; 24];
+        // Spatially uniform 10x6 candidate static-background grid (zero gradient-sort bias so
+        // smooth room walls dominate over any high-contrast foreground/mount edges, while still
+        // finding >=4 patches in narrow open wall strips during 65%-width close-ups).
+        let mut dp_rads = [0.0f64; 60];
+        let mut dt_rads = [0.0f64; 60];
         let mut n = 0usize;
 
-        let cols = 6isize;
-        let rows = 4isize;
-        let x_span = (max_valid_x - margin).max(1);
-        let y_span = (sh - 2 * margin).max(1);
+        let cols = 10isize;
+        let rows = 6isize;
+        let x_span = (sw - 2 * src_margin).max(1);
+        let y_span = (sh - 2 * src_margin).max(1);
+        let ds_d = self.ds as f64;
 
         for r in 0..rows {
             for c in 0..cols {
-                if n >= dxs.len() {
+                if n >= dp_rads.len() {
                     break;
                 }
-                let cx = margin + (x_span * (2 * c + 1)) / (2 * cols);
-                let cy = margin + (y_span * (2 * r + 1)) / (2 * rows);
-                if cx + HALF_PATCH + SEARCH_R >= sw || cy + HALF_PATCH + SEARCH_R >= sh {
+                let cx = src_margin + (x_span * (2 * c + 1)) / (2 * cols);
+                let cy = src_margin + (y_span * (2 * r + 1)) / (2 * rows);
+                if in_barrel(cx, cy) || in_subject(cx, cy) {
                     continue;
                 }
-                if let Some((ex1, ey1, ex2, ey2)) = excl {
-                    if cx >= ex1 && cx <= ex2 && cy >= ey1 && cy <= ey2 {
-                        continue;
-                    }
-                }
-                // Pick the strongest corner/edge pixel inside a small 9x9 local search around (cx, cy).
-                let (px, py, grad) = best_textured_center(&self.prev_y, self.sw, cx, cy, 4);
-                if grad < 8 {
+                let (px, py, grad) = best_textured_center(&self.prev_y, self.sw, self.sh, cx, cy, 4);
+                if grad < 7 {
                     continue;
                 }
-                if px < margin || px >= max_valid_x || py < margin || py >= sh - margin {
+                if px < src_margin
+                    || px >= sw - src_margin
+                    || py < src_margin
+                    || py >= sh - src_margin
+                    || in_barrel(px, py)
+                    || in_subject(px, py)
+                {
                     continue;
                 }
-                if let Some((dx, dy)) = match_patch(&self.prev_y, &self.curr_y, self.sw, px, py) {
-                    dxs[n] = dx;
-                    dys[n] = dy;
+                if let Some((dx, dy)) =
+                    match_patch(&self.prev_y, &self.curr_y, self.sw, self.sh, px, py)
+                {
+                    let u0 = px as f64 * ds_d;
+                    let v0 = py as f64 * ds_d;
+                    let u1 = u0 + dx * ds_d;
+                    let v1 = v0 + dy * ds_d;
+                    // Exact spherical `(azimuth, elevation)` from camera rays so BOTH
+                    // wide-angle edge stretch `1 + (x/fx)^2` AND pan-induced corner keystone
+                    // vertical shift `-(x*y/fx)*d_pan` cancel identically to zero!
+                    let (p0, t0) = ray_az_el(cam, u0, v0);
+                    let (p1, t1) = ray_az_el(cam, u1, v1);
+                    dp_rads[n] = -(p1 - p0);
+                    dt_rads[n] = -(t1 - t0);
                     n += 1;
                 }
             }
@@ -154,51 +203,59 @@ impl BgFlowEstimator {
             return None;
         }
 
-        let med_x = median(&mut dxs[..n]);
-        let med_y = median(&mut dys[..n]);
-        // Recompute mean of tight inliers (within 1.0 downsampled px = 4 full px).
-        let (mut sx, mut sy, mut inl) = (0.0, 0.0, 0u32);
+        let mut tmp_p = dp_rads;
+        let mut tmp_t = dt_rads;
+        let med_p = median(&mut tmp_p[..n]);
+        let med_t = median(&mut tmp_t[..n]);
+        let mag_deg = med_p.hypot(med_t).to_degrees();
+        let tol_rad = (0.32 + 0.08 * mag_deg).clamp(0.32, 0.85).to_radians();
+        let (mut sp, mut st, mut inl) = (0.0, 0.0, 0u32);
         for i in 0..n {
-            if (dxs[i] - med_x).abs() <= 1.0 && (dys[i] - med_y).abs() <= 1.0 {
-                sx += dxs[i];
-                sy += dys[i];
+            if (dp_rads[i] - med_p).abs() <= tol_rad && (dt_rads[i] - med_t).abs() <= tol_rad {
+                sp += dp_rads[i];
+                st += dt_rads[i];
                 inl += 1;
             }
         }
         if inl < 4 {
             return None;
         }
-        let du_full = (sx / f64::from(inl)) * DS as f64;
-        let dv_full = (sy / f64::from(inl)) * DS as f64;
-        // Convert pixel shift of static background into nominal camera rotation:
-        // pixel_to_angle(cx + du, cy + dv) - pixel_to_angle(cx, cy) = d_cam;
-        // camera rotated opposite to background shift -> rot = -d_cam.
-        let cx = cam.width * 0.5;
-        let cy = cam.height * 0.5;
-        let (p0, t0) = cam.pixel_to_angle(cx, cy);
-        let (p1, t1) = cam.pixel_to_angle(cx + du_full, cy + dv_full);
-        let rot_pan_rad = -(p1 - p0);
-        let rot_tilt_rad = -(t1 - t0);
+        let rot_pan_rad = sp / f64::from(inl);
+        let rot_tilt_rad = st / f64::from(inl);
         let quality = (f64::from(inl) / (n as f64).max(1.0)).clamp(0.0, 1.0);
         Some(BackgroundMotion { t_prev_ns, t_curr_ns, rot_pan_rad, rot_tilt_rad, inliers: inl, quality })
     }
 }
 
-fn downsample_luma(frame: &Frame, sw: usize, sh: usize, out: &mut [u8]) -> bool {
+/// Exact spherical `(azimuth, elevation)` (rad) for pixel `(u, v)` in camera space.
+/// Under pure horizontal yaw (pan), `az` shifts uniformly by `-d_pan` everywhere and `el`
+/// is strictly invariant (`dv = -(x*y/fx)*d_pan` keystone cancels identically to 0.0).
+#[inline]
+fn ray_az_el(cam: &CameraModel, u: f64, v: f64) -> (f64, f64) {
+    let (p_rect, t_rect) = cam.pixel_to_angle(u, v);
+    let nx = p_rect.tan();
+    let ny = t_rect.tan();
+    let az = nx.atan();
+    let el = ny.atan2(nx.hypot(1.0));
+    (az, el)
+}
+
+fn downsample_luma(frame: &Frame, ds: usize, sw: usize, sh: usize, out: &mut [u8]) -> bool {
     let w = frame.width as usize;
     let h = frame.height as usize;
+    let half = (ds / 2).max(1);
     match frame.format {
         PixelFormat::Nv12 | PixelFormat::Nv21 | PixelFormat::I420 => {
             if frame.data.len() < w * h {
                 return false;
             }
             for sy in 0..sh {
-                let r0 = sy * DS * w;
-                let r1 = (sy * DS + 2) * w;
+                let r0 = sy * ds * w;
+                let r1 = (sy * ds + half).min(h - 1) * w;
                 let dst_row = sy * sw;
                 for sx in 0..sw {
-                    let x0 = sx * DS;
-                    let x1 = x0 + 2;
+                    let x0 = sx * ds;
+                    let x1 = (x0 + half).min(w - 1);
                     let sum = u16::from(frame.data[r0 + x0])
                         + u16::from(frame.data[r0 + x1])
                         + u16::from(frame.data[r1 + x0])
@@ -213,10 +270,10 @@ fn downsample_luma(frame: &Frame, sw: usize, sh: usize, out: &mut [u8]) -> bool 
                 return false;
             }
             for sy in 0..sh {
-                let row = sy * DS * w * 3;
+                let row = sy * ds * w * 3;
                 let dst_row = sy * sw;
                 for sx in 0..sw {
-                    let i = row + sx * DS * 3;
+                    let i = row + sx * ds * 3;
                     let y = (u16::from(frame.data[i]) * 77
                         + u16::from(frame.data[i + 1]) * 150
                         + u16::from(frame.data[i + 2]) * 29)
@@ -229,68 +286,92 @@ fn downsample_luma(frame: &Frame, sw: usize, sh: usize, out: &mut [u8]) -> bool 
     }
 }
 
-fn best_textured_center(img: &[u8], sw: usize, cx: isize, cy: isize, rad: isize) -> (isize, isize, i32) {
+fn best_textured_center(
+    img: &[u8],
+    sw: usize,
+    sh: usize,
+    cx: isize,
+    cy: isize,
+    rad: isize,
+) -> (isize, isize, i32) {
     let mut best = (cx, cy, 0i32);
+    let min_x = HALF_PATCH + 1;
+    let max_x = sw as isize - HALF_PATCH - 2;
+    let min_y = HALF_PATCH + 1;
+    let max_y = sh as isize - HALF_PATCH - 2;
     for dy in (-rad..=rad).step_by(2) {
-        let y = (cy + dy) as usize;
+        let yy = cy + dy;
+        if yy < min_y || yy > max_y {
+            continue;
+        }
+        let y = yy as usize;
         for dx in (-rad..=rad).step_by(2) {
-            let x = (cx + dx) as usize;
+            let xx = cx + dx;
+            if xx < min_x || xx > max_x {
+                continue;
+            }
+            let x = xx as usize;
             let gx = (i32::from(img[y * sw + x + 1]) - i32::from(img[y * sw + x - 1])).abs();
             let gy = (i32::from(img[(y + 1) * sw + x]) - i32::from(img[(y - 1) * sw + x])).abs();
-            let g = gx.max(gy) + gx.min(gy) / 2; // tracks door frames/wall edges as well as 2D corners
+            let g = gx.max(gy) + gx.min(gy) / 2;
             if g > best.2 {
-                best = (cx + dx, cy + dy, g);
+                best = (xx, yy, g);
             }
         }
     }
     best
 }
 
-fn patch_sad(prev: &[u8], curr: &[u8], sw: usize, px: isize, py: isize, dx: isize, dy: isize) -> u32 {
+#[inline]
+fn patch_sad_capped(
+    prev: &[u8],
+    curr: &[u8],
+    sw: usize,
+    pos: (isize, isize),
+    shift: (isize, isize),
+    cap: u32,
+) -> u32 {
+    let (px, py) = pos;
+    let (dx, dy) = shift;
     let mut sad = 0u32;
-    for oy in (-HALF_PATCH..=HALF_PATCH).step_by(2) {
+    for oy in -HALF_PATCH..=HALF_PATCH {
         let r_prev = ((py + oy) as usize) * sw;
         let r_curr = ((py + oy + dy) as usize) * sw;
-        for ox in (-HALF_PATCH..=HALF_PATCH).step_by(2) {
+        for ox in -HALF_PATCH..=HALF_PATCH {
             let a = prev[r_prev + (px + ox) as usize];
             let b = curr[r_curr + (px + ox + dx) as usize];
             sad += u32::from(a.abs_diff(b));
+        }
+        if sad >= cap {
+            return sad;
         }
     }
     sad
 }
 
-/// Coarse-to-fine SAD match with parabolic sub-pixel refinement and uniqueness check.
-fn match_patch(prev: &[u8], curr: &[u8], sw: usize, px: isize, py: isize) -> Option<(f64, f64)> {
-    // 1. Coarse step-2 search across [-SEARCH_R, +SEARCH_R]
-    let mut best_c = (0isize, 0isize, u32::MAX);
-    for dy in (-SEARCH_R..=SEARCH_R).step_by(2) {
-        for dx in (-SEARCH_R..=SEARCH_R).step_by(2) {
-            let s = patch_sad(prev, curr, sw, px, py, dx, dy);
-            if s < best_c.2 {
-                best_c = (dx, dy, s);
-            }
-        }
+/// Exact 1-working-pixel global dense 9x9 SAD search with per-patch boundary clamping,
+/// uniqueness check, and exact L2 SSD parabolic sub-pixel refinement (zero stride-2 aliasing).
+fn match_patch(
+    prev: &[u8],
+    curr: &[u8],
+    sw: usize,
+    sh: usize,
+    px: isize,
+    py: isize,
+) -> Option<(f64, f64)> {
+    let min_dx = (-SEARCH_RX).max(HALF_PATCH - px);
+    let max_dx = SEARCH_RX.min(sw as isize - 1 - HALF_PATCH - px);
+    let min_dy = (-SEARCH_RY).max(HALF_PATCH - py);
+    let max_dy = SEARCH_RY.min(sh as isize - 1 - HALF_PATCH - py);
+    if max_dx - min_dx < 6 || max_dy - min_dy < 4 {
+        return None;
     }
-    // Check uniqueness only against distant candidates (>2 downsampled px away) so
-    // smooth room edges adjacent to the true minimum are not falsely rejected.
-    let mut far_second = u32::MAX;
-    for dy in (-SEARCH_R..=SEARCH_R).step_by(2) {
-        for dx in (-SEARCH_R..=SEARCH_R).step_by(2) {
-            if (dx - best_c.0).abs() <= 2 && (dy - best_c.1).abs() <= 2 {
-                continue;
-            }
-            let s = patch_sad(prev, curr, sw, px, py, dx, dy);
-            if s < far_second {
-                far_second = s;
-            }
-        }
-    }
-    // 2. Fine 1-pixel refinement around coarse minimum
-    let (mut bx, mut by, mut bs) = (best_c.0, best_c.1, u32::MAX);
-    for dy in (best_c.1 - 1).max(-SEARCH_R)..=(best_c.1 + 1).min(SEARCH_R) {
-        for dx in (best_c.0 - 1).max(-SEARCH_R)..=(best_c.0 + 1).min(SEARCH_R) {
-            let s = patch_sad(prev, curr, sw, px, py, dx, dy);
+    // 1. Exact 1-pixel global search on dense 9x9 (81 pixels, zero stride-2 aliasing)
+    let max_accept_sad = 81 * 24u32;
+    let (mut bx, mut by, mut bs) = (0isize, 0isize, max_accept_sad + 1);
+    for dy in min_dy..=max_dy {
+        for dx in min_dx..=max_dx {
+            let s = patch_sad_capped(prev, curr, sw, (px, py), (dx, dy), bs);
             if s < bs {
                 bs = s;
                 bx = dx;
@@ -298,26 +379,62 @@ fn match_patch(prev: &[u8], curr: &[u8], sw: usize, px: isize, py: isize) -> Opt
             }
         }
     }
-    // Reject flat / periodic / occluded patches.
-    if bs > 36 * 22 || (far_second < u32::MAX && bs * 10 > far_second * 8 && far_second > 120) {
+    if bs > max_accept_sad {
         return None;
     }
-    // 3. Parabolic sub-pixel interpolation
-    let sub = |s_m: u32, s_0: u32, s_p: u32| -> f64 {
-        let denom = (s_m as f64 - 2.0 * s_0 as f64 + s_p as f64).abs();
-        if denom < 1.0 {
+    // 2. Reject flat / periodic / occluded patches by checking uniqueness >= 2 working px away
+    //    (skipped for near-exact matches `bs <= 230`, early-exits on first ambiguous distant peak).
+    if bs > 230 {
+        let dup_limit = (bs * 10) / 8;
+        let mut dy = min_dy;
+        while dy <= max_dy {
+            let mut dx = min_dx;
+            while dx <= max_dx {
+                if (dx - bx).abs() <= 2 && (dy - by).abs() <= 2 {
+                    dx += 2;
+                    continue;
+                }
+                let s = patch_sad_capped(prev, curr, sw, (px, py), (dx, dy), dup_limit);
+                if s < dup_limit && s > 290 {
+                    return None;
+                }
+                dx += 2;
+            }
+            dy += 2;
+        }
+    }
+    // 3. Exact L2 (SSD) parabolic sub-pixel refinement on the dense 9x9 patch.
+    //    SSD is locally quadratic (C^2) around the true sub-pixel shift and does not drift
+    //    under inter-frame auto-exposure / brightness shifts or 1D wall edges.
+    let patch_ssd = |dx: isize, dy: isize| -> f64 {
+        let mut ssd = 0u64;
+        for oy in -HALF_PATCH..=HALF_PATCH {
+            let r_prev = ((py + oy) as usize) * sw;
+            let r_curr = ((py + oy + dy) as usize) * sw;
+            for ox in -HALF_PATCH..=HALF_PATCH {
+                let d = i32::from(prev[r_prev + (px + ox) as usize])
+                    - i32::from(curr[r_curr + (px + ox + dx) as usize]);
+                ssd += (d * d) as u64;
+            }
+        }
+        ssd as f64
+    };
+    let sub = |s_m: f64, s_0: f64, s_p: f64| -> f64 {
+        let denom = s_m - 2.0 * s_0 + s_p;
+        if denom <= 1.0 {
             0.0
         } else {
-            (0.5 * (s_m as f64 - s_p as f64) / denom).clamp(-0.5, 0.5)
+            (0.5 * (s_m - s_p) / denom).clamp(-0.5, 0.5)
         }
     };
-    let fx = if bx > -SEARCH_R && bx < SEARCH_R {
-        sub(patch_sad(prev, curr, sw, px, py, bx - 1, by), bs, patch_sad(prev, curr, sw, px, py, bx + 1, by))
+    let s0 = patch_ssd(bx, by);
+    let fx = if bx > min_dx && bx < max_dx {
+        sub(patch_ssd(bx - 1, by), s0, patch_ssd(bx + 1, by))
     } else {
         0.0
     };
-    let fy = if by > -SEARCH_R && by < SEARCH_R {
-        sub(patch_sad(prev, curr, sw, px, py, bx, by - 1), bs, patch_sad(prev, curr, sw, px, py, bx, by + 1))
+    let fy = if by > min_dy && by < max_dy {
+        sub(patch_ssd(bx, by - 1), s0, patch_ssd(bx, by + 1))
     } else {
         0.0
     };

@@ -165,8 +165,8 @@ gimbal:
   kd: 0.2               # Stability-first: lower damping spike during noisy detections
   deadband_deg: 0.65    # Precision preset: tighter aim deadband for laser-on-target tracking
   integral_decay_rate: 0.2  # Gentle integral bleed inside deadband (/s)
-  slew_limit_dps: 125.0 # Precision preset: let the gimbal catch moving targets faster
-  tilt_scale: 0.35      # Tilt ego-motion feedback is stronger than pan
+  slew_limit_dps: 205.0 # Matched to loaded 6.00-6.40V MG996R (~190 dps pan / ~135 dps tilt): zero rate-saturation desync
+  tilt_scale: 0.68      # Responsive loaded tilt authority (~139 dps cap) matching MG996R vertical inertia
   velocity_feedforward_gain: 0.0  # Disabled until lock is stable
   kp_far: 2.6            # kp when |error| > gain_schedule_threshold_deg
   kp_near: 1.0           # kp when |error| <= gain_schedule_threshold_deg
@@ -206,7 +206,7 @@ runtime:
 servo_control:
   manual_response_velocity_floor_dps: 80.0
   manual_command_slew_limit_dps: 620.0  # Faster manual response; above coarse keyboard request
-  auto_command_slew_limit_dps: 130.0    # Precision preset: lower output lag on moving targets
+  auto_command_slew_limit_dps: 215.0    # Aligned to loaded 6.00-6.40V MG996R + pacer rate ceiling (zero overshoot windup)
   manual_fine_speed_dps: 220.0          # ZQSD manual speed
   manual_coarse_speed_dps: 520.0        # Arrow-key manual speed
   manual_accel_time_s: 0.025            # Shorter ramp to full manual speed

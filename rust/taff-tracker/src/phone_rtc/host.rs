@@ -21,8 +21,8 @@ use super::probe::ModeProbe;
 use super::proto::{self, Body, Envelope, Peer};
 use super::receiver::{decoder, Modes, Options, Receiver, SessionInput, MAX_QUEUED_INPUTS};
 use super::signalling::{
-    unix_now_ns, AcceptedSession, PairingState, PairingStore, QrPayload, ServerIdentity, SessionSender,
-    SignallingServer, WebImuSample, FAREWELL_TIMEOUT,
+    spawn_trust_http_server, unix_now_ns, AcceptedSession, PairingState, PairingStore, QrPayload,
+    ServerIdentity, SessionSender, SignallingServer, WebImuSample, FAREWELL_TIMEOUT,
 };
 use super::types::Size;
 use crate::capture::{Frame, InferenceCounts, Source};
@@ -67,6 +67,7 @@ pub struct HostOptions {
 pub struct PairedSource {
     /// The first field, so that the service is withdrawn before the server closes.
     announcer: Option<Announcer>,
+    trust_http: Option<JoinHandle<()>>,
     server: SignallingServer,
     pairing: Arc<Mutex<PairingState>>,
     opts: HostOptions,
@@ -127,6 +128,7 @@ impl PairedSource {
         let identity = open_identity(opts, bind_addr)?;
         let cert_sha256 = *identity.cert_sha256();
         let cert_sha256_b64 = identity.cert_sha256_b64();
+        let ca_cert_der = identity.ca_cert_der().map(|b| b.to_vec());
         let pairing = Arc::new(Mutex::new(PairingState::with_store(cert_sha256, store)));
         decoder()?;
 
@@ -157,12 +159,14 @@ impl PairedSource {
         };
 
         let port = server.local_port();
+        let mut issued_invite_token: Option<String> = None;
         if opts.qr_out_path.is_some() || opts.web_url_out.is_some() {
             let issued = pairing
                 .lock()
                 .map_err(|_| anyhow::anyhow!("pairing state poisoned"))?
                 .issue_invitation(unix_now_ns(), DEFAULT_INVITE_TTL_NS)
                 .map_err(|e| anyhow::anyhow!("invitation failed: {e}"))?;
+            issued_invite_token = Some(issued.token_b64().to_owned());
             if let Some(qr_path) = &opts.qr_out_path {
                 let qr = issued
                     .to_qr_payload(bind_addr, port, &cert_sha256)
@@ -175,19 +179,44 @@ impl PairedSource {
                 let url = format!("https://{bind_addr}:{port}/?invite={}\n", issued.token_b64());
                 write_private_file(url_path, url.as_bytes()).context("writing phone-rtc web pairing URL")?;
                 eprintln!(
-                    "phone-rtc: iPhone Safari WebRTC ready on port {port} (pairing URL written to {})",
+                    "phone-rtc: Universal WebRTC camera ready on port {port} (pairing URL written to {})",
                     url_path.display()
                 );
             }
         } else if opts.web_ui {
             eprintln!(
-                "phone-rtc: iPhone Safari WebRTC listening on port {port} (pass --phone-rtc-web-url-out <path> for a fresh invite URL)"
+                "phone-rtc: Universal WebRTC camera listening on port {port} (pass --phone-rtc-web-url-out <path> for a fresh invite URL)"
             );
         } else {
             eprintln!(
                 "phone-rtc: listening for paired device (pass --phone-rtc-qr-out <path> to issue a fresh pairing invite)"
             );
         }
+
+        // Plain-HTTP 1-time CA trust helper on `port + 1` (e.g. :9445) in live web-UI mode:
+        // zero browser warning, 1-tap iOS .mobileconfig & Android .crt install -> green padlock forever.
+        let trust_http = if opts.web_ui && opts.port > 0 {
+            ca_cert_der.and_then(|ca_der| {
+                let trust_port = port.checked_add(1)?;
+                let h = spawn_trust_http_server(
+                    bind_addr,
+                    trust_port,
+                    port,
+                    opts.receiver.policy,
+                    ca_der,
+                    issued_invite_token,
+                    Arc::clone(&stop),
+                );
+                if h.is_some() {
+                    eprintln!(
+                        "phone-rtc: 1-time zero-warning CA trust helper listening on HTTP port {trust_port}"
+                    );
+                }
+                h
+            })
+        } else {
+            None
+        };
 
         // Only a convenience: without it the phone keeps the address it knows.
         let announcer = opts
@@ -197,11 +226,16 @@ impl PairedSource {
 
         Ok(Self {
             announcer,
+            trust_http,
             server,
             pairing,
             opts: opts.clone(),
             stop,
-            approvals: Approvals { lines, prompted: None },
+            approvals: Approvals {
+                lines,
+                prompted: None,
+                auto_approve_fresh_invite: opts.web_ui && opts.web_url_out.is_some(),
+            },
             modes: Arc::new(Mutex::new(load_modes(opts))),
             live: None,
             waiting: None,
@@ -293,6 +327,9 @@ impl Drop for PairedSource {
         if let Some(live) = self.live.take() {
             live.close();
         }
+        if let Some(h) = self.trust_http.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -317,7 +354,7 @@ fn open_identity(opts: &HostOptions, bind_addr: std::net::Ipv4Addr) -> Result<Se
             opts.reset_identity,
         )?;
         if created {
-            eprintln!("phone-rtc: created a 365-day iOS-compatible web TLS identity");
+            eprintln!("phone-rtc: created a 365-day CA-signed universal browser TLS identity");
         }
         return Ok(identity);
     }
@@ -404,6 +441,9 @@ struct Approvals {
     lines: mpsc::Receiver<String>,
     /// The key that the last question was about.
     prompted: Option<String>,
+    /// Auto-approve brand-new devices presenting a fresh 5-minute single-use web QR invite
+    /// (revoked devices and identity changes still require explicit operator confirmation).
+    auto_approve_fresh_invite: bool,
 }
 
 impl Approvals {
@@ -414,6 +454,23 @@ impl Approvals {
             self.prompted = None;
             return Ok(());
         };
+        if self.auto_approve_fresh_invite && !req.was_revoked && !req.is_identity_change {
+            let mut guard = pairing.lock().map_err(|_| anyhow::anyhow!("pairing state poisoned"))?;
+            guard
+                .approve(&req.device_id, &req.key_fingerprint_short, unix_now_ns())
+                .map_err(|e| anyhow::anyhow!("approval failed: {e}"))?;
+            if let Some(path) = store_path {
+                let json =
+                    guard.store().to_json().map_err(|e| anyhow::anyhow!("store serialize failed: {e}"))?;
+                write_private_file(path, json.as_bytes()).context("saving phone-rtc pairing store")?;
+            }
+            eprintln!(
+                "phone-rtc: auto-approved QR-invited browser device key_fp={}",
+                req.key_fingerprint_short
+            );
+            self.prompted = None;
+            return Ok(());
+        }
         if self.prompted.as_deref() != Some(req.key_fingerprint_short.as_str()) {
             self.prompted = Some(req.key_fingerprint_short.clone());
             // What was typed before the question does not answer it.
@@ -754,7 +811,7 @@ mod tests {
     fn a_line_typed_before_the_question_does_not_answer_it() {
         let pairing = Mutex::new(asking("phone-a", &gen_p256_key()));
         let (operator, lines) = mpsc::channel();
-        let mut approvals = Approvals { lines, prompted: None };
+        let mut approvals = Approvals { lines, prompted: None, auto_approve_fresh_invite: false };
         let mut asks_after = |line: &str| {
             operator.send(line.into()).unwrap();
             (0..3).for_each(|_| approvals.poll(&pairing, None).unwrap());

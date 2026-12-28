@@ -1,7 +1,9 @@
 #include "ota_server.h"
+#include "comm_task.h"
 #include "config.h"
 #include "control_task.h"
 #include "servo_driver.h"
+#include "wifi_portal.h"
 
 #include <ctype.h>
 #include <stdbool.h>
@@ -16,6 +18,7 @@
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
@@ -91,7 +94,10 @@ static void reboot_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(600));
-    ESP_LOGI(TAG, "Rebooting into new OTA image...");
+    ESP_LOGI(TAG, "Disconnecting WiFi cleanly and rebooting into new OTA image...");
+    (void)esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(150));
+    (void)esp_wifi_stop();
     esp_restart();
 }
 
@@ -105,14 +111,27 @@ static esp_err_t status_handler(httpd_req_t *req)
         (void)esp_ota_get_state_partition(running, &img_st);
     }
 
-    char body[512];
+    char ap_ssid[32] = {0};
+    wifi_portal_build_ap_ssid(ap_ssid, sizeof(ap_ssid));
+
+    control_perf_stats_t cperf = {0};
+    comm_perf_stats_t    nperf = {0};
+    control_get_perf_stats(&cperf);
+    comm_get_perf_stats(&nperf);
+
+    char body[960];
     snprintf(body, sizeof(body),
              "{\"ok\":true,\"project\":\"%s\",\"version\":\"%s\","
              "\"compile_date\":\"%s\",\"compile_time\":\"%s\","
              "\"running_slot\":\"%s\",\"next_slot\":\"%s\","
              "\"ota_state\":\"%s\",\"rollback_verified\":%s,"
+             "\"wifi_configured\":%s,\"ap_active\":%s,\"ap_ssid\":\"%s\","
              "\"auth_required\":%s,\"ota_busy\":%s,"
              "\"pins\":{\"relay\":%d,\"pan\":%d,\"tilt\":%d,\"laser\":%d},"
+             "\"pwm_hz\":%lu,\"pwm_res_ns\":%lu,\"phase_interleaved\":%s,\"ctrl_hz\":%d,"
+             "\"perf\":{\"udp_rx_ok\":%lu,\"udp_rx_bad\":%lu,\"usb_rx_ok\":%lu,"
+             "\"rx_to_pwm_ema_us\":%lu,\"rx_to_pwm_max_us\":%lu,\"ctrl_exec_max_us\":%lu,"
+             "\"wifi_rssi\":%d},"
              "\"pulse_us\":[%lu,%lu],\"attached\":[%s,%s],\"uptime_ms\":%lld}",
              app ? app->project_name : OTA_PROJECT_NAME,
              app ? app->version : "unknown",
@@ -122,9 +141,23 @@ static esp_err_t status_handler(httpd_req_t *req)
              next ? next->label : "none",
              ota_state_str(img_st),
              s_rollback_confirmed ? "true" : "false",
+             (WIFI_SSID[0] != '\0') ? "true" : "false",
+             wifi_portal_is_ap_active() ? "true" : "false",
+             ap_ssid,
              (OTA_TOKEN[0] != '\0') ? "true" : "false",
              s_ota_busy ? "true" : "false",
              PIN_RELAY, PIN_SERVO_PAN, PIN_SERVO_TILT, PIN_LASER,
+             (unsigned long)SERVO_FREQ_HZ,
+             (unsigned long)(1000UL / MCPWM_TICKS_PER_US),
+             servo_is_phase_interleaved() ? "true" : "false",
+             TAFFF_CONTROL_HZ,
+             (unsigned long)nperf.udp_rx_ok,
+             (unsigned long)nperf.udp_rx_bad,
+             (unsigned long)nperf.usb_rx_ok,
+             (unsigned long)cperf.rx_to_pwm_ema_us,
+             (unsigned long)cperf.rx_to_pwm_max_us,
+             (unsigned long)cperf.ctrl_exec_max_us,
+             (int)nperf.wifi_rssi,
              (unsigned long)servo_get_pulse_us(SERVO_CH_PAN),
              (unsigned long)servo_get_pulse_us(SERVO_CH_TILT),
              servo_is_attached(SERVO_CH_PAN) ? "true" : "false",
@@ -331,9 +364,10 @@ esp_err_t ota_server_start(void)
         return ESP_OK;
     }
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.server_port      = TAFFF_OTA_PORT;
-    cfg.core_id          = 0;      /* Core 0 isolation — never preempt Core 1 servo loop */
-    cfg.stack_size       = 8192;
+    cfg.server_port       = TAFFF_OTA_PORT;
+    cfg.core_id           = 0;      /* Core 0 isolation — never preempt Core 1 servo loop */
+    cfg.stack_size        = 8192;
+    cfg.max_uri_handlers  = 12;
     cfg.recv_wait_timeout = 10;
     cfg.send_wait_timeout = 10;
     cfg.lru_purge_enable  = true;
@@ -356,10 +390,22 @@ esp_err_t ota_server_start(void)
     };
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, &uri_status));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, &uri_ota));
+    wifi_portal_register_routes(s_httpd);
 
-    ESP_LOGI(TAG, "OTA HTTP server ready on port %d (Core 0, GET /status, POST /ota, auth=%s)",
+    ESP_LOGI(TAG, "OTA & Setup HTTP server ready on port %d (Core 0, /status, /ota, /setup, auth=%s)",
              TAFFF_OTA_PORT, (OTA_TOKEN[0] != '\0') ? "token" : "header+sha256");
     return ESP_OK;
+}
+
+bool ota_is_pending_verify(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (!running) {
+        return false;
+    }
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    return (esp_ota_get_state_partition(running, &state) == ESP_OK &&
+            state == ESP_OTA_IMG_PENDING_VERIFY);
 }
 
 void ota_confirm_running_app(void)
@@ -382,4 +428,20 @@ void ota_confirm_running_app(void)
         ESP_LOGI(TAG, "Running from partition '%s' (state=%s)",
                  running->label, ota_state_str(state));
     }
+}
+
+void ota_rollback_if_pending(const char *reason)
+{
+    if (!ota_is_pending_verify()) {
+        return;
+    }
+    ESP_LOGE(TAG, "OTA verification failed (%s) — rolling back to previous slot!",
+             reason ? reason : "unhealthy");
+    gpio_set_level(PIN_RELAY, RELAY_IDLE_LEVEL);
+    gpio_set_level(PIN_LASER, LASER_IDLE_LEVEL);
+    control_stop();
+    servo_detach(SERVO_CH_PAN);
+    servo_detach(SERVO_CH_TILT);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_ota_mark_app_invalid_rollback_and_reboot();
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include "esp_err.h"
 
 /**
@@ -15,7 +16,19 @@
 esp_err_t ota_server_start(void);
 
 /**
- * Confirm the running OTA image after safe GPIO, MCPWM, comms, and control-loop
+ * Returns true if the currently running partition is a freshly OTA-flashed image
+ * still in ESP_OTA_IMG_PENDING_VERIFY state awaiting Wi-Fi/health confirmation.
+ */
+bool ota_is_pending_verify(void);
+
+/**
+ * Confirm the running OTA image after safe GPIO, MCPWM, Wi-Fi/OTA, and control-loop
  * startup succeed, cancelling automatic bootloader rollback.
  */
 void ota_confirm_running_app(void);
+
+/**
+ * If the running image is still in ESP_OTA_IMG_PENDING_VERIFY state, force safe
+ * hardware idle, mark the image invalid, and reboot into the previous working slot.
+ */
+void ota_rollback_if_pending(const char *reason);

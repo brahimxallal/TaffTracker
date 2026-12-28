@@ -3,7 +3,7 @@
 
 #define USB_PRIORITY_WINDOW_US 50000
 #define RESTART_QUIET_US 2000000
-#define RESTART_CONFIRM_US 100000
+#define RESTART_CONFIRM_US 1000000
 
 uint16_t crc16_ccitt(const uint8_t *data, size_t len)
 {
@@ -133,8 +133,6 @@ bool protocol_receiver_accept(protocol_receiver_t *receiver,
     if ((channel != CHANNEL_USB && channel != CHANNEL_WIFI) || now_us < 0 ||
         (receiver->seen && now_us < receiver->last_seen_us)) return false;
     bool quiet = receiver->seen && now_us - receiver->last_seen_us > RESTART_QUIET_US;
-    receiver->seen = true;
-    receiver->last_seen_us = now_us;
     if (channel == CHANNEL_WIFI && receiver->usb_seen &&
         now_us - receiver->usb_accepted_at_us < USB_PRIORITY_WINDOW_US) return false;
 
@@ -148,16 +146,20 @@ bool protocol_receiver_accept(protocol_receiver_t *receiver,
         if (receiver->restart_pending &&
             now_us - receiver->restart_started_us <= RESTART_CONFIRM_US &&
             sequence_forward(pkt->sequence, receiver->restart_sequence) &&
-            timestamp_forward(pkt->timestamp_ms, receiver->restart_timestamp_ms, false)) {
+            timestamp_forward(pkt->timestamp_ms, receiver->restart_timestamp_ms, true)) {
             forward = true;
         } else if (quiet) {
             receiver->restart_pending = true;
             receiver->restart_sequence = pkt->sequence;
             receiver->restart_timestamp_ms = pkt->timestamp_ms;
             receiver->restart_started_us = now_us;
+            receiver->seen = true;
+            receiver->last_seen_us = now_us;
         }
     }
     if (!forward) return false;
+    receiver->seen = true;
+    receiver->last_seen_us = now_us;
     receiver->valid = true;
     receiver->restart_pending = false;
     receiver->sequence = pkt->sequence;

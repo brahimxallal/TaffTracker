@@ -97,7 +97,7 @@ def _load_default_host(http_port: int = 8080) -> str:
     if cfg_path.exists():
         import re
         txt = cfg_path.read_text(encoding="utf-8", errors="ignore")
-        for m in re.finditer(r"^\s*(?:host|ip)\s*:\s*['\"]?(\d+\.\d+\.\d+\.\d+)['\"]?", txt, re.M):
+        for m in re.finditer(r"^\s*(?:udp_host|host|ip)\s*:\s*['\"]?(\d+\.\d+\.\d+\.\d+)['\"]?", txt, re.M):
             if m.group(1) not in candidates:
                 candidates.append(m.group(1))
     # Fallback 2: probe ARP cache + local /24 subnet concurrently on port 8080 for GET /status

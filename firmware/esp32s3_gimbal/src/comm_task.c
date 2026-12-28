@@ -1,6 +1,9 @@
 #include "comm_task.h"
 #include "config.h"
+#include "control_task.h"
+#include "ota_server.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <math.h>
 #include "freertos/FreeRTOS.h"
@@ -12,8 +15,14 @@
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "esp_netif_net_stack.h"
 #include "nvs_flash.h"
-#include "lwip/sockets.h"
+#include "lwip/etharp.h"
+#include "lwip/ip_addr.h"
+#include "lwip/netif.h"
+#include "lwip/pbuf.h"
+#include "lwip/tcpip.h"
+#include "lwip/udp.h"
 
 static const char *TAG = "comm";
 
@@ -131,6 +140,9 @@ esp_err_t comm_nvs_init(void)
 static portMUX_TYPE s_cmd_lock = portMUX_INITIALIZER_UNLOCKED;
 static tracking_command_t s_latest_cmd;
 static volatile bool s_cmd_valid = false;
+static volatile uint32_t s_udp_rx_ok  = 0;
+static volatile uint32_t s_udp_rx_bad = 0;
+static volatile uint32_t s_usb_rx_ok  = 0;
 
 /* One freshness history spans USB and UDP, including redundant packets. */
 static protocol_receiver_t s_receiver;
@@ -138,12 +150,33 @@ static protocol_receiver_t s_receiver;
 static void publish_command(const tracking_packet_v2_t *packet, int channel)
 {
     int64_t now_us = esp_timer_get_time();
+    bool accepted = false;
     portENTER_CRITICAL(&s_cmd_lock);
     if (protocol_receiver_accept(&s_receiver, packet, channel, now_us)) {
         packet_to_command(packet, &s_latest_cmd, now_us);
         s_cmd_valid = true;
+        accepted = true;
     }
     portEXIT_CRITICAL(&s_cmd_lock);
+    if (accepted) {
+        if (channel == CHANNEL_WIFI) s_udp_rx_ok++;
+        else if (channel == CHANNEL_USB) s_usb_rx_ok++;
+        /* Instant Core 0 -> Core 1 wake-up: MCPWM shadow register latches in < 150 us */
+        control_notify_new_command();
+    }
+}
+
+void comm_get_perf_stats(comm_perf_stats_t *out)
+{
+    if (!out) return;
+    out->udp_rx_ok  = s_udp_rx_ok;
+    out->udp_rx_bad = s_udp_rx_bad;
+    out->usb_rx_ok  = s_usb_rx_ok;
+    out->wifi_rssi  = 0;
+    wifi_ap_record_t ap_info;
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        out->wifi_rssi = ap_info.rssi;
+    }
 }
 
 bool comm_get_latest_command(tracking_command_t *out)
@@ -253,42 +286,147 @@ esp_err_t comm_usb_start(void)
     return ESP_OK;
 }
 
-/* ── WiFi event handling ─────────────────────────────────────────────── */
+/* ── WiFi event handling, Auto-AP fallback & live provisioning test ──── */
 
-static EventGroupHandle_t s_wifi_event_group;
+static EventGroupHandle_t s_wifi_event_group = NULL;
+static esp_netif_t       *s_sta_netif        = NULL;
+static esp_netif_t       *s_ap_netif         = NULL;
+static esp_timer_handle_t s_reconn_timer     = NULL;
+static esp_timer_handle_t s_arp_timer        = NULL;
+static portMUX_TYPE       s_wifi_lock        = portMUX_INITIALIZER_UNLOCKED;
+
+static volatile bool      s_reconnect_paused = false;
+static volatile bool      s_testing_creds    = false;
+static volatile uint8_t   s_last_disc_reason = 0;
+static char               s_active_ssid[33]  = {0};
+static char               s_sta_ip_str[16]   = {0};
+
 #define WIFI_CONNECTED_BIT BIT0
+#define WIFI_TEST_FAIL_BIT BIT1
+#define WIFI_FALLBACK_MS   12000
+#define ARP_KEEPALIVE_US   45000000ULL /* 45 s: prevents 300 s router L2 FDB / Windows NUD aging */
+
+static void arp_keepalive_tcpip_cb(void *arg)
+{
+    (void)arg;
+    if (!s_sta_netif) return;
+    struct netif *lwip_netif = (struct netif *)esp_netif_get_netif_impl(s_sta_netif);
+    if (lwip_netif && netif_is_up(lwip_netif) && !ip4_addr_isany_val(*netif_ip4_addr(lwip_netif))) {
+        (void)etharp_gratuitous(lwip_netif);
+    }
+}
+
+static void arp_keepalive_timer_cb(void *arg)
+{
+    (void)arg;
+    if (s_wifi_event_group && (xEventGroupGetBits(s_wifi_event_group) & WIFI_CONNECTED_BIT)) {
+        (void)tcpip_callback_with_block(arp_keepalive_tcpip_cb, NULL, 0);
+    }
+}
+
+static void reconn_timer_cb(void *arg)
+{
+    (void)arg;
+    if (!s_reconnect_paused && !s_testing_creds && s_active_ssid[0] != '\0') {
+        (void)esp_wifi_connect();
+    }
+}
+
+static bool is_auth_failure_reason(uint8_t reason)
+{
+    switch (reason) {
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_MIC_FAILURE:
+    case WIFI_REASON_AKMP_INVALID:
+    case WIFI_REASON_PAIRWISE_CIPHER_INVALID:
+    case WIFI_REASON_GROUP_CIPHER_INVALID:
+    case WIFI_REASON_ASSOC_FAIL:
+        return true;
+    default:
+        return false;
+    }
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t base,
                                int32_t event_id, void *event_data)
 {
+    (void)arg;
     if (base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "WiFi disconnected, reconnecting in 1s...");
+        wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)event_data;
+        uint8_t reason = ev ? ev->reason : 0;
+        s_last_disc_reason = reason;
+
         xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        esp_wifi_connect();
+        if (s_arp_timer) (void)esp_timer_stop(s_arp_timer);
+        portENTER_CRITICAL(&s_wifi_lock);
+        s_sta_ip_str[0] = '\0';
+        portEXIT_CRITICAL(&s_wifi_lock);
+
+        if (s_testing_creds) {
+            if (reason == WIFI_REASON_NO_AP_FOUND || is_auth_failure_reason(reason)) {
+                xEventGroupSetBits(s_wifi_event_group, WIFI_TEST_FAIL_BIT);
+            } else if (s_reconn_timer) {
+                (void)esp_timer_stop(s_reconn_timer);
+                (void)esp_timer_start_once(s_reconn_timer, 1500000ULL);
+            }
+            return;
+        }
+
+        if (!s_reconnect_paused && s_active_ssid[0] != '\0' && s_reconn_timer) {
+            uint64_t backoff_us = wifi_portal_is_ap_active() ? 15000000ULL : 2000000ULL;
+            ESP_LOGW(TAG, "WiFi disconnected (reason=%u), retry in %ums...",
+                     (unsigned)reason, (unsigned)(backoff_us / 1000ULL));
+            (void)esp_timer_stop(s_reconn_timer);
+            (void)esp_timer_start_once(s_reconn_timer, backoff_us);
+        }
     } else if (base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        char ip_buf[16] = {0};
+        snprintf(ip_buf, sizeof(ip_buf), IPSTR, IP2STR(&event->ip_info.ip));
+        portENTER_CRITICAL(&s_wifi_lock);
+        snprintf(s_sta_ip_str, sizeof(s_sta_ip_str), "%s", ip_buf);
+        portEXIT_CRITICAL(&s_wifi_lock);
+
+        /* Re-assert zero power-save on every STA IP acquisition / reconnect / AP-stop */
+        (void)esp_wifi_set_ps(WIFI_PS_NONE);
+        ESP_LOGI(TAG, "Got IP: %s (WIFI_PS_NONE active, 45s gratuitous ARP keepalive)", ip_buf);
+        xEventGroupClearBits(s_wifi_event_group, WIFI_TEST_FAIL_BIT);
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        (void)tcpip_callback_with_block(arp_keepalive_tcpip_cb, NULL, 0);
+        if (s_arp_timer) {
+            (void)esp_timer_stop(s_arp_timer);
+            (void)esp_timer_start_periodic(s_arp_timer, ARP_KEEPALIVE_US);
+        }
     }
 }
 
-static esp_err_t apply_static_wifi_ip(esp_netif_t *netif)
+static esp_err_t apply_sta_ip_config(esp_netif_t *netif,
+                                     const char *static_ip,
+                                     const char *gateway,
+                                     const char *netmask)
 {
-    if (WIFI_STATIC_IP[0] == '\0') {
+    if (!static_ip || static_ip[0] == '\0') {
+        esp_err_t derr = esp_netif_dhcpc_start(netif);
+        if (derr != ESP_OK && derr != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+            ESP_LOGW(TAG, "DHCP client start note: %s", esp_err_to_name(derr));
+        }
         return ESP_OK;
     }
 
-    if (WIFI_GATEWAY[0] == '\0' || WIFI_NETMASK[0] == '\0') {
+    if (!gateway || gateway[0] == '\0' || !netmask || netmask[0] == '\0') {
         ESP_LOGW(TAG, "Static WiFi IP requested but gateway/netmask missing; using DHCP");
+        (void)esp_netif_dhcpc_start(netif);
         return ESP_OK;
     }
 
     esp_netif_ip_info_t ip_info = {0};
-    if (esp_netif_str_to_ip4(WIFI_STATIC_IP, &ip_info.ip) != ESP_OK ||
-        esp_netif_str_to_ip4(WIFI_GATEWAY, &ip_info.gw) != ESP_OK ||
-        esp_netif_str_to_ip4(WIFI_NETMASK, &ip_info.netmask) != ESP_OK) {
+    if (esp_netif_str_to_ip4(static_ip, &ip_info.ip) != ESP_OK ||
+        esp_netif_str_to_ip4(gateway, &ip_info.gw) != ESP_OK ||
+        esp_netif_str_to_ip4(netmask, &ip_info.netmask) != ESP_OK) {
         ESP_LOGW(TAG, "Invalid static WiFi IP settings; using DHCP");
+        (void)esp_netif_dhcpc_start(netif);
         return ESP_OK;
     }
 
@@ -309,82 +447,126 @@ static esp_err_t apply_static_wifi_ip(esp_netif_t *netif)
         if (esp_netif_str_to_ip4(WIFI_DNS, &dns_info.ip.u_addr.ip4) == ESP_OK) {
             dns_info.ip.type = ESP_IPADDR_TYPE_V4;
             esp_netif_set_dns_info(netif, ESP_NETIF_DNS_MAIN, &dns_info);
-        } else {
-            ESP_LOGW(TAG, "Invalid static WiFi DNS '%s'; continuing without DNS override", WIFI_DNS);
         }
     }
 
     ESP_LOGI(TAG, "Using static WiFi IP %s gateway %s netmask %s",
-             WIFI_STATIC_IP, WIFI_GATEWAY, WIFI_NETMASK);
+             static_ip, gateway, netmask);
     return ESP_OK;
 }
 
-/* ── WiFi UDP receive task ───────────────────────────────────────────── */
+/* ── Auto-Fallback Setup AP Monitor (Core 0) ─────────────────────────── */
 
-static void udp_rx_task(void *arg)
+static void wifi_fallback_task(void *arg)
 {
-    /* Cold WiFi association can exceed 10s; keep UDP alive until STA has an IP. */
-    while (1) {
-        EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT,
-                            pdFALSE, pdTRUE, pdMS_TO_TICKS(10000));
+    (void)arg;
+    /* Give configured STA 12 s to join home Wi-Fi cleanly before opening Setup AP.
+     * During a fresh PENDING_VERIFY OTA boot, keep pure STA mode for the full 30 s
+     * rollback gate so APSTA channel-hopping + 15 s AP backoff never starves STA join. */
+    uint32_t wait_ms = ota_is_pending_verify() ? 32000U : WIFI_FALLBACK_MS;
+    EventBits_t bits = xEventGroupWaitBits(
+        s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(wait_ms)
+    );
+    if (bits & WIFI_CONNECTED_BIT) {
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGW(TAG, "WiFi STA not connected after %ds — opening local Setup AP automatically",
+             WIFI_FALLBACK_MS / 1000);
+    (void)wifi_portal_start_ap();
+
+    /* Stay alert until STA acquires an IP (either auto-healed or via Setup Portal),
+     * then close Setup AP cleanly after a short grace window for UI confirmation. */
+    while (wifi_portal_is_ap_active()) {
+        bits = xEventGroupWaitBits(
+            s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(2000)
+        );
         if (bits & WIFI_CONNECTED_BIT) {
+            wifi_portal_schedule_ap_stop(4500);
             break;
         }
-        ESP_LOGW(TAG, "WiFi not connected yet; UDP RX still waiting");
     }
+    vTaskDelete(NULL);
+}
 
-    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock < 0) {
-        ESP_LOGE(TAG, "Socket creation failed");
-        vTaskDelete(NULL);
-        return;
-    }
+/* ── Zero-Copy lwIP Raw UDP Receive Callback (runs in Core 0 tiT IRAM) ─ */
 
-    struct sockaddr_in addr = {
-        .sin_family = AF_INET,
-        .sin_port = htons(UDP_PORT),
-        .sin_addr.s_addr = htonl(INADDR_ANY),
-    };
-    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        ESP_LOGE(TAG, "Socket bind failed");
-        close(sock);
-        vTaskDelete(NULL);
-        return;
-    }
+static struct udp_pcb *s_udp_pcb = NULL;
 
-    /* 1ms receive timeout — keep tight for low-latency control */
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 1000 };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+static void udp_raw_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+                            const ip_addr_t *addr, u16_t port)
+{
+    (void)arg;
+    (void)pcb;
+    (void)addr;
+    (void)port;
+    if (!p) return;
 
-    uint8_t buf[64];
-    ESP_LOGI(TAG, "UDP RX listening on port %d", UDP_PORT);
-
-    while (1) {
-        int n = recvfrom(sock, buf, sizeof(buf), 0, NULL, NULL);
-        if (n == PROTO_PACKET_SIZE) {
+    if (p->tot_len == PROTO_PACKET_SIZE) {
+        uint8_t buf[PROTO_PACKET_SIZE];
+        if (pbuf_copy_partial(p, buf, PROTO_PACKET_SIZE, 0) == PROTO_PACKET_SIZE) {
             tracking_packet_v2_t pkt;
-            if (packet_parse(buf, n, &pkt)) {
+            if (packet_parse(buf, PROTO_PACKET_SIZE, &pkt)) {
                 publish_command(&pkt, CHANNEL_WIFI);
+            } else {
+                s_udp_rx_bad++;
             }
+        } else {
+            s_udp_rx_bad++;
         }
+    } else {
+        s_udp_rx_bad++;
     }
+    pbuf_free(p);
+}
+
+static void udp_raw_init_cb(void *arg)
+{
+    esp_err_t *res = (esp_err_t *)arg;
+    struct udp_pcb *pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
+    if (!pcb) {
+        *res = ESP_ERR_NO_MEM;
+        return;
+    }
+    err_t lerr = udp_bind(pcb, IP_ANY_TYPE, UDP_PORT);
+    if (lerr != ERR_OK) {
+        udp_remove(pcb);
+        *res = ESP_FAIL;
+        return;
+    }
+    udp_recv(pcb, udp_raw_recv_cb, NULL);
+    s_udp_pcb = pcb;
+    *res = ESP_OK;
 }
 
 esp_err_t comm_wifi_start(void)
 {
     s_wifi_event_group = xEventGroupCreate();
-
-    /* NVS is already initialized by comm_nvs_init() in app_main */
+    if (!s_wifi_event_group) return ESP_ERR_NO_MEM;
 
     esp_err_t err;
-
     err = esp_netif_init();
     if (err != ESP_OK) return err;
     err = esp_event_loop_create_default();
     if (err != ESP_OK) return err;
-    esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
-    if (sta_netif == NULL) return ESP_FAIL;
-    err = apply_static_wifi_ip(sta_netif);
+
+    s_sta_netif = esp_netif_create_default_wifi_sta();
+    s_ap_netif  = esp_netif_create_default_wifi_ap();
+    if (s_sta_netif == NULL || s_ap_netif == NULL) return ESP_FAIL;
+
+    const esp_timer_create_args_t rt_args = {
+        .callback = reconn_timer_cb,
+        .name = "wifi_reconn",
+    };
+    err = esp_timer_create(&rt_args, &s_reconn_timer);
+    if (err != ESP_OK) return err;
+
+    const esp_timer_create_args_t arp_args = {
+        .callback = arp_keepalive_timer_cb,
+        .name = "arp_keepalive",
+    };
+    err = esp_timer_create(&arp_args, &s_arp_timer);
     if (err != ESP_OK) return err;
 
     wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -398,29 +580,169 @@ esp_err_t comm_wifi_start(void)
                                      &wifi_event_handler, NULL);
     if (err != ESP_OK) return err;
 
-    wifi_config_t sta_cfg = {
-        .sta = {
-            .ssid = WIFI_SSID,
-            .password = WIFI_PASS,
-        },
-    };
-    err = esp_wifi_set_mode(WIFI_MODE_STA);
-    if (err != ESP_OK) return err;
-    err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-    if (err != ESP_OK) return err;
-    err = esp_wifi_start();
-    if (err != ESP_OK) return err;
-    esp_wifi_set_ps(WIFI_PS_NONE);  /* Best-effort: disable power save */
-    err = esp_wifi_connect();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "WiFi connect failed: %s — continuing USB-only", esp_err_to_name(err));
-        return err;
+    wifi_creds_t creds;
+    bool has_creds = wifi_portal_load_creds(&creds);
+
+    if (has_creds) {
+        portENTER_CRITICAL(&s_wifi_lock);
+        snprintf(s_active_ssid, sizeof(s_active_ssid), "%s", creds.ssid);
+        portEXIT_CRITICAL(&s_wifi_lock);
+
+        (void)apply_sta_ip_config(s_sta_netif, creds.static_ip, creds.gateway, creds.netmask);
+
+        wifi_config_t sta_cfg = { 0 };
+        size_t slen = strlen(creds.ssid);
+        if (slen > sizeof(sta_cfg.sta.ssid)) slen = sizeof(sta_cfg.sta.ssid);
+        memcpy(sta_cfg.sta.ssid, creds.ssid, slen);
+        size_t plen = strlen(creds.password);
+        if (plen > sizeof(sta_cfg.sta.password)) plen = sizeof(sta_cfg.sta.password);
+        memcpy(sta_cfg.sta.password, creds.password, plen);
+        memset(&creds.password, 0, sizeof(creds.password));
+
+        err = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (err != ESP_OK) return err;
+        err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+        if (err != ESP_OK) return err;
+        /* Drop legacy 1 Mbps 802.11b fallback & lock clean HT20 for minimal air jitter */
+        (void)esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+        (void)esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+        err = esp_wifi_start();
+        if (err != ESP_OK) return err;
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        (void)esp_wifi_connect();
+        ESP_LOGI(TAG, "WiFi STA connecting to '%s' (11g/n HT20, PS=NONE, auto-AP fallback=%ds)...",
+                 s_active_ssid, WIFI_FALLBACK_MS / 1000);
+
+        (void)xTaskCreatePinnedToCore(wifi_fallback_task, "wifi_fb", 3072, NULL, 2, NULL, 0);
+    } else {
+        ESP_LOGW(TAG, "No WiFi credentials in NVS or firmware — opening Setup AP immediately");
+        err = wifi_portal_start_ap();
+        if (err != ESP_OK) return err;
     }
 
-    ESP_LOGI(TAG, "WiFi STA connecting to %s (PS=NONE)...", WIFI_SSID);
+    esp_err_t udp_res = ESP_FAIL;
+    if (tcpip_callback_with_block(udp_raw_init_cb, &udp_res, 1) != ERR_OK || udp_res != ESP_OK) {
+        ESP_LOGE(TAG, "Zero-copy lwIP raw UDP bind on port %d failed", UDP_PORT);
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "Zero-copy lwIP raw UDP listening on port %d (Core 0 IRAM, STA + AP)", UDP_PORT);
+    return ESP_OK;
+}
 
-    BaseType_t ret = xTaskCreatePinnedToCore(
-        udp_rx_task, "udp_rx", 4096, NULL, 5, NULL, 0 /* Core 0 */
+bool comm_wifi_wait_connected(uint32_t timeout_ms)
+{
+    if (!s_wifi_event_group) {
+        return false;
+    }
+    EventBits_t bits = xEventGroupWaitBits(
+        s_wifi_event_group,
+        WIFI_CONNECTED_BIT,
+        pdFALSE,
+        pdTRUE,
+        pdMS_TO_TICKS(timeout_ms)
     );
-    return (ret == pdPASS) ? ESP_OK : ESP_FAIL;
+    return (bits & WIFI_CONNECTED_BIT) != 0;
+}
+
+bool comm_wifi_is_connected(void)
+{
+    if (!s_wifi_event_group) return false;
+    return (xEventGroupGetBits(s_wifi_event_group) & WIFI_CONNECTED_BIT) != 0;
+}
+
+void comm_wifi_pause_reconnect(bool paused)
+{
+    s_reconnect_paused = paused;
+    if (paused && s_reconn_timer) {
+        (void)esp_timer_stop(s_reconn_timer);
+    }
+}
+
+void comm_wifi_get_info(bool *connected, char *ssid, size_t ssid_len, char *ip, size_t ip_len)
+{
+    if (connected) *connected = comm_wifi_is_connected();
+    portENTER_CRITICAL(&s_wifi_lock);
+    if (ssid && ssid_len > 0) snprintf(ssid, ssid_len, "%s", s_active_ssid);
+    if (ip && ip_len > 0) snprintf(ip, ip_len, "%s", s_sta_ip_str);
+    portEXIT_CRITICAL(&s_wifi_lock);
+}
+
+bool comm_wifi_test_and_connect(const wifi_creds_t *creds,
+                                uint32_t timeout_ms,
+                                char *ip_out, size_t ip_len,
+                                char *err_out, size_t err_len)
+{
+    if (!creds || creds->ssid[0] == '\0' || !s_sta_netif || !s_wifi_event_group) {
+        if (err_out && err_len) snprintf(err_out, err_len, "Wi-Fi subsystem not ready");
+        return false;
+    }
+
+    s_reconnect_paused = true;
+    s_testing_creds    = true;
+    s_last_disc_reason = 0;
+    if (s_reconn_timer) (void)esp_timer_stop(s_reconn_timer);
+
+    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_TEST_FAIL_BIT);
+    (void)esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    (void)apply_sta_ip_config(s_sta_netif, creds->static_ip, creds->gateway, creds->netmask);
+
+    wifi_config_t sta_cfg = { 0 };
+    size_t slen = strlen(creds->ssid);
+    if (slen > sizeof(sta_cfg.sta.ssid)) slen = sizeof(sta_cfg.sta.ssid);
+    memcpy(sta_cfg.sta.ssid, creds->ssid, slen);
+    size_t plen = strlen(creds->password);
+    if (plen > sizeof(sta_cfg.sta.password)) plen = sizeof(sta_cfg.sta.password);
+    memcpy(sta_cfg.sta.password, creds->password, plen);
+
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+    if (err != ESP_OK) {
+        s_testing_creds = false;
+        s_reconnect_paused = false;
+        if (err_out && err_len) snprintf(err_out, err_len, "Wi-Fi config rejected (%s)", esp_err_to_name(err));
+        return false;
+    }
+
+    err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        s_testing_creds = false;
+        s_reconnect_paused = false;
+        if (err_out && err_len) snprintf(err_out, err_len, "Wi-Fi connect start failed");
+        return false;
+    }
+
+    EventBits_t bits = xEventGroupWaitBits(
+        s_wifi_event_group,
+        WIFI_CONNECTED_BIT | WIFI_TEST_FAIL_BIT,
+        pdFALSE,
+        pdFALSE,
+        pdMS_TO_TICKS(timeout_ms)
+    );
+
+    s_testing_creds = false;
+    if (bits & WIFI_CONNECTED_BIT) {
+        portENTER_CRITICAL(&s_wifi_lock);
+        snprintf(s_active_ssid, sizeof(s_active_ssid), "%s", creds->ssid);
+        if (ip_out && ip_len) snprintf(ip_out, ip_len, "%s", s_sta_ip_str);
+        portEXIT_CRITICAL(&s_wifi_lock);
+
+        (void)wifi_portal_save_creds(creds);
+        s_reconnect_paused = false;
+        return true;
+    }
+
+    /* Failed: keep Setup AP open and report exact failure reason */
+    (void)esp_wifi_disconnect();
+    s_reconnect_paused = false;
+    if (err_out && err_len) {
+        if (s_last_disc_reason == WIFI_REASON_NO_AP_FOUND) {
+            snprintf(err_out, err_len, "Network '%s' not found (ESP32-S3 requires 2.4 GHz)", creds->ssid);
+        } else if (is_auth_failure_reason(s_last_disc_reason)) {
+            snprintf(err_out, err_len, "Authentication failed — check your Wi-Fi password");
+        } else {
+            snprintf(err_out, err_len, "Timed out waiting for router IP (check password / 2.4 GHz)");
+        }
+    }
+    return false;
 }

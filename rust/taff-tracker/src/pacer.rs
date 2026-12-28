@@ -97,17 +97,22 @@ impl PacerConfig {
             pan_max_deg,
             tilt_min_deg,
             tilt_max_deg,
-            // Critically-damped responsive C² follower (~15 ms lag, zero 4 Hz chatter).
-            wn_pan: 32.0,
-            wn_tilt: 26.0,
-            max_acc_pan_dpss: 950.0,
-            max_acc_tilt_dpss: 650.0,
-            max_vel_pan_dps: 170.0,
-            max_vel_tilt_dps: 100.0,
-            vel_ff_gain: 0.75,
-            max_extrap_s: 0.0,
+            // Critically-damped agile C² follower matched to 6.00-6.40 V MG996R & STS3215:
+            // wn=46/36 & max_acc=2600/1700 eliminates turnaround drag while auto-softening
+            // via `slow_frac` to 32/26 & 950/650 on sluggish 4.8 V / worn packs.
+            wn_pan: 46.0,
+            wn_tilt: 36.0,
+            max_acc_pan_dpss: 2600.0,
+            max_acc_tilt_dpss: 1700.0,
+            max_vel_pan_dps: 340.0,
+            max_vel_tilt_dps: 220.0,
+            vel_ff_gain: 0.78,
+            // Bounded 10 ms inter-frame glide bridges one 100 Hz pacer tick during smooth
+            // motion; because `update_goal_vel_gated` zeros `goal_vel_sm` immediately when
+            // `goal` stops or reverses, extrapolation is strictly 0.0 at peaks/reversals.
+            max_extrap_s: 0.010,
             // Inverse-play backlash pre-charge calibrated against live MG996R hysteresis
-            // with a 0.45 deg anti-chatter pocket so micro-noise never flips gear bias.
+            // (widens pocket automatically to 0.95 deg & 45 dps when running open-loop without gyro).
             backlash_half_pan_deg: 0.70,
             backlash_half_tilt_deg: 0.30,
             backlash_pocket_deg: 0.45,
@@ -149,8 +154,8 @@ pub struct PacerSnapshot {
 #[derive(Clone, Copy, Debug, Default)]
 struct GyroFeed {
     t_ns: i64,
-    pan_dps: f64,
-    tilt_dps: f64,
+    pan_dps: Option<f64>,
+    tilt_dps: Option<f64>,
     plant_lag_s: f64,
     valid: bool,
 }
@@ -177,6 +182,10 @@ pub(crate) struct AxisState {
     pub(crate) pos: f64,
     pub(crate) vel: f64,
     pub(crate) goal_vel_sm: f64,
+    /// Last received goal setpoint and timestamp (ns) so stale IMM velocity feedforward
+    /// is gated to actual `d(goal)/dt` and drops to 0.0 instantly when `goal` peaks/reverses.
+    pub(crate) last_goal_pos: Option<f64>,
+    pub(crate) last_goal_ns: i64,
     /// Persistent gear-tooth contact bias in `[-half_play, +half_play]`.
     pub(crate) gear_bias: f64,
     /// Bounded Gyro-ESO stiction/deadband disturbance compensation in `[-eso_max, +eso_max]`.
@@ -214,6 +223,8 @@ impl AxisState {
             pos: 0.0,
             vel: 0.0,
             goal_vel_sm: 0.0,
+            last_goal_pos: None,
+            last_goal_ns: 0,
             gear_bias: 0.0,
             eso_bias: 0.0,
             eso_target: 0.0,
@@ -237,6 +248,39 @@ impl AxisState {
         self.goal_vel_sm = 0.45 * self.goal_vel_sm + 0.55 * soft;
     }
 
+    /// Update feedforward velocity gated by the actual rate of change of the tracked goal
+    /// setpoint `d(goal)/dt`. Prevents stale IMM target velocity (e.g. `+93 dps` after
+    /// `rtilt` has already peaked and reversed downward) from driving pacer overshoot.
+    pub(crate) fn update_goal_vel_gated(
+        &mut self,
+        goal_pos: f64,
+        raw_vel: f64,
+        t_ns: i64,
+        max_vel: f64,
+    ) {
+        let gated_vel = if let Some(prev) = self.last_goal_pos {
+            let dt_s = (t_ns - self.last_goal_ns) as f64 * 1e-9;
+            if dt_s > 0.002 && dt_s < 0.20 {
+                let v_act = ((goal_pos - prev) / dt_s).clamp(-max_vel, max_vel);
+                if v_act * raw_vel <= 0.0 {
+                    // Goal stopped or reversed relative to IMM velocity -> cut feedforward immediately!
+                    self.goal_vel_sm = 0.0;
+                    self.last_goal_pos = Some(goal_pos);
+                    self.last_goal_ns = t_ns;
+                    return;
+                }
+                raw_vel.signum() * raw_vel.abs().min(v_act.abs())
+            } else {
+                raw_vel
+            }
+        } else {
+            raw_vel
+        };
+        self.last_goal_pos = Some(goal_pos);
+        self.last_goal_ns = t_ns;
+        self.update_goal_vel(gated_vel, max_vel);
+    }
+
     pub(crate) fn step(
         &mut self,
         goal: f64,
@@ -251,16 +295,35 @@ impl AxisState {
         if err.abs() < 0.05 && self.vel.abs() < 0.30 && self.goal_vel_sm.abs() < 0.4 {
             self.vel = 0.0;
         } else {
-            let kp = (p.wn * 0.85).min(0.38 / dt);
+            // Adapt pacer acceleration, bandwidth, and cruise ceiling smoothly to the physical
+            // servo's identified lag:
+            // - Fast digital bus servos (`<= 42 ms`, e.g. STS3215): full `p.max_vel` (340/220 dps).
+            // - Loaded 6.0-6.4 V MG996R (`>= 58 ms`): cap cruise velocity to ~190 dps pan / ~135 dps
+            //   tilt so kinematic stopping distance `v^2/(2a)` drops 2.5x (`17.3 -> 6.5 deg`) and
+            //   the physical 200 g-loaded servo never enters rate-saturation desync (Take 20 fix).
+            // - Sluggish 4.8 V / worn packs (`>= 125 ms`): soften further to 160/110 dps & 960/630.
+            let analog_frac = ((plant_lag_s - 0.038) / 0.014).clamp(0.0, 1.0);
+            let slow_frac = ((plant_lag_s - 0.085) / 0.040).clamp(0.0, 1.0);
+            let analog_vel_cap =
+                if p.max_vel > 250.0 { 210.0 - 50.0 * slow_frac } else { 140.0 - 30.0 * slow_frac };
+            let eff_max_vel = p.max_vel.min(p.max_vel + (analog_vel_cap - p.max_vel) * analog_frac);
+            let eff_wn = p.wn * (1.0 - 0.30 * slow_frac);
+            let eff_acc = p.max_acc * (1.0 - 0.63 * slow_frac);
+            let kp = (eff_wn * (1.00 - 0.15 * slow_frac)).min(0.45 / dt);
             let linear_v = kp * err.abs();
-            let brake_v = (2.0 * 0.72 * p.max_acc * err.abs()).sqrt();
+            // Conservative stopping curve (`0.72 * eff_acc`) for approach, paired with full
+            // `eff_acc` braking on reversals/decel so abrupt goal peaks never plow past `goal`.
+            let brake_v = (2.0 * 0.72 * eff_acc * err.abs()).sqrt();
             let v_track = err.signum() * linear_v.min(brake_v);
-            let v_des = (v_track + p.ff * self.goal_vel_sm).clamp(-p.max_vel, p.max_vel);
+            let eff_ff = p.ff * (1.0 - 0.05 * slow_frac);
+            let v_ff = eff_ff * self.goal_vel_sm;
+            let v_des = (v_track + v_ff).clamp(-eff_max_vel, eff_max_vel);
+            let base_alpha = 1.0 - (-2.4 * eff_wn * dt).exp();
             let braking = (v_des - self.vel) * self.vel < 0.0 || v_des.abs() < self.vel.abs();
-            let alpha = if braking { 1.0 } else { 1.0 - (-2.4 * p.wn * dt).exp() };
+            let alpha = if braking { 1.0 } else { base_alpha };
             let dv_des = (v_des - self.vel) * alpha;
-            let max_dv = p.max_acc * dt;
-            self.vel = (self.vel + dv_des.clamp(-max_dv, max_dv)).clamp(-p.max_vel, p.max_vel);
+            let max_dv = eff_acc * dt;
+            self.vel = (self.vel + dv_des.clamp(-max_dv, max_dv)).clamp(-eff_max_vel, eff_max_vel);
             self.pos = (self.pos + self.vel * dt).clamp(p.min_deg, p.max_deg);
         }
 
@@ -302,31 +365,44 @@ impl AxisState {
         } else {
             p.half_play.max(1.50)
         };
+        // Stability theorem for inverse-play backlash (`H <= B`): unconditional open-loop
+        // `gear_bias` must stay strictly <= true mechanical half-play `B` (`0.48 * learned`,
+        // leaving any extra stiction/wear to dead-time-paced Gyro-ESO) so `P + 2(H - B) <= P`
+        // and standstill bang-bang ping-pong is mathematically impossible on every gearbox.
         let eff_half_play = if let Some(learned) = self.backlash_id.learned_half_play_deg() {
-            (learned * 0.70).clamp(0.0, digital_cap)
+            (learned * 0.48).clamp(0.0, digital_cap)
         } else if gyro_dps.is_some() && plant_lag_s < 0.060 {
             digital_cap
         } else {
             p.half_play
         };
         if eff_half_play > 0.0 {
+            // Stability-guaranteed reversal pocket: require >= `1.10 * H` (1.30 * H open-loop)
+            // so inverse-play can NEVER self-excite a standstill bang-bang limit cycle (`+H <-> -H`)
+            // while still allowing clean sub-degree settling from step acquisitions.
+            let eff_pocket = if gyro_dps.is_some() {
+                p.pocket_deg.max(1.10 * eff_half_play)
+            } else {
+                p.pocket_deg.max(1.30 * eff_half_play)
+            };
+            let eff_bl_slew = if gyro_dps.is_some() { p.bl_slew_dps } else { p.bl_slew_dps.min(45.0) };
             let dpos = self.pos - prev_pos;
             if self.contact_dir == 0 {
                 let disp = self.pos - self.pocket_anchor;
-                if disp.abs() >= p.pocket_deg {
+                if disp.abs() >= eff_pocket {
                     self.contact_dir = if disp > 0.0 { 1 } else { -1 };
                     self.pocket_anchor = self.pos;
                 }
             } else if self.contact_dir > 0 {
                 if self.pos > self.pocket_anchor {
                     self.pocket_anchor = self.pos;
-                } else if self.pocket_anchor - self.pos >= p.pocket_deg {
+                } else if self.pocket_anchor - self.pos >= eff_pocket {
                     self.contact_dir = -1;
                     self.pocket_anchor = self.pos;
                 }
             } else if self.pos < self.pocket_anchor {
                 self.pocket_anchor = self.pos;
-            } else if self.pos - self.pocket_anchor >= p.pocket_deg {
+            } else if self.pos - self.pocket_anchor >= eff_pocket {
                 self.contact_dir = 1;
                 self.pocket_anchor = self.pos;
             }
@@ -335,7 +411,7 @@ impl AxisState {
                 let target_bias = f64::from(self.contact_dir) * eff_half_play;
                 let diff = target_bias - self.gear_bias;
                 if diff.abs() > 1e-4 {
-                    let max_step = p.bl_slew_dps * dt;
+                    let max_step = eff_bl_slew * dt;
                     let step = diff.clamp(-max_step, max_step);
                     if dpos * f64::from(self.contact_dir) >= -1e-4 {
                         self.gear_bias = (self.gear_bias + step).clamp(-eff_half_play, eff_half_play);
@@ -418,7 +494,7 @@ impl ServoPacer {
         let shared = Arc::new(Mutex::new(Shared {
             goal: None,
             limits: (cfg.pan_min_deg, cfg.pan_max_deg, cfg.tilt_min_deg, cfg.tilt_max_deg),
-            gyro: GyroFeed { plant_lag_s: 0.140, ..GyroFeed::default() },
+            gyro: GyroFeed { plant_lag_s: 0.065, ..GyroFeed::default() },
             sent: VecDeque::with_capacity(SENT_HISTORY_CAP),
             snap: PacerSnapshot::default(),
         }));
@@ -437,7 +513,13 @@ impl ServoPacer {
                 let mut pan = AxisState::new(false, 1.60, 2.0);
                 let mut tilt = AxisState::new(true, 1.00, 3.5);
                 let mut last_goal_ns = 0i64;
+                // Seed seq (100 Hz ticks) and timestamp_ms from wall-clock epoch on Packet #1
+                // (after any QR/START wait) so back-to-back launches stay strictly forward on
+                // Packet #1 even if the process sat idle for minutes before tracking began.
                 let mut seq = 0u16;
+                let mut ts_epoch_ms = 0u32;
+                let mut first_t_ms = 0i64;
+                let mut first_pkt = true;
                 let mut last_ts_ms = 0u32;
                 let mut pkt_buf = [0u8; PACKET_V2_SIZE];
                 let mut next_tick = Instant::now();
@@ -476,16 +558,26 @@ impl ServoPacer {
 
                     if g.updated_ns != last_goal_ns {
                         last_goal_ns = g.updated_ns;
-                        pan.update_goal_vel(g.pan_vel_dps, cfg.max_vel_pan_dps);
-                        tilt.update_goal_vel(g.tilt_vel_dps, cfg.max_vel_tilt_dps);
+                        pan.update_goal_vel_gated(
+                            g.pan_deg,
+                            g.pan_vel_dps,
+                            g.updated_ns,
+                            cfg.max_vel_pan_dps,
+                        );
+                        tilt.update_goal_vel_gated(
+                            g.tilt_deg,
+                            g.tilt_vel_dps,
+                            g.updated_ns,
+                            cfg.max_vel_tilt_dps,
+                        );
                     }
 
                     let extrap_s = (stale_ns.max(0) as f64 * 1e-9).min(cfg.max_extrap_s);
                     let goal_pan = (g.pan_deg + pan.goal_vel_sm * extrap_s).clamp(lims.0, lims.1);
                     let goal_tilt = (g.tilt_deg + tilt.goal_vel_sm * extrap_s).clamp(lims.2, lims.3);
                     let gyro_fresh = gyro.valid && t_ns.saturating_sub(gyro.t_ns) <= GYRO_ESO_STALE_NS;
-                    let g_pan = gyro_fresh.then_some(gyro.pan_dps);
-                    let g_tilt = gyro_fresh.then_some(gyro.tilt_dps);
+                    let g_pan = if gyro_fresh { gyro.pan_dps } else { None };
+                    let g_tilt = if gyro_fresh { gyro.tilt_dps } else { None };
                     let lag_s = gyro.plant_lag_s.clamp(0.020, 0.280);
 
                     let pan_p = AxisParams {
@@ -520,14 +612,25 @@ impl ServoPacer {
                     let wire_pan = pan.wire_pos(lims.0, lims.1);
                     let wire_tilt = tilt.wire_pos(lims.2, lims.3);
 
-                    seq = seq.wrapping_add(1);
-                    let raw_ms = (t_ns.div_euclid(1_000_000) & 0xFFFF_FFFF) as u32;
-                    let ts_ms = if seq == 1
-                        || raw_ms.wrapping_sub(last_ts_ms) < 0x8000_0000 && raw_ms != last_ts_ms
-                    {
-                        raw_ms
+                    let t_ms = t_ns.div_euclid(1_000_000);
+                    let ts_ms = if first_pkt {
+                        let unix_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0u128, |d| d.as_millis());
+                        seq = ((unix_ms / 10) & 0xFFFF) as u16;
+                        ts_epoch_ms = (unix_ms & 0xFFFF_FFFF) as u32;
+                        first_t_ms = t_ms;
+                        first_pkt = false;
+                        ts_epoch_ms
                     } else {
-                        last_ts_ms.wrapping_add(1)
+                        seq = seq.wrapping_add(1);
+                        let rel_ms = (t_ms.saturating_sub(first_t_ms) & 0xFFFF_FFFF) as u32;
+                        let raw_ms = ts_epoch_ms.wrapping_add(rel_ms);
+                        if raw_ms.wrapping_sub(last_ts_ms) < 0x8000_0000 && raw_ms != last_ts_ms {
+                            raw_ms
+                        } else {
+                            last_ts_ms.wrapping_add(1)
+                        }
                     };
                     last_ts_ms = ts_ms;
 
@@ -576,7 +679,20 @@ impl ServoPacer {
     }
 
     /// Feed live calibrated phone gyro rates into the 100 Hz cascaded ESO inner loop.
+    #[allow(dead_code)]
     pub fn feed_gyro(&self, t_ns: i64, pan_dps: f64, tilt_dps: f64, plant_lag_s: Option<f64>) {
+        self.feed_gyro_axes(t_ns, Some(pan_dps), Some(tilt_dps), plant_lag_s);
+    }
+
+    /// Feed per-axis visually-verified phone gyro rates (`None` keeps that axis cleanly
+    /// open-loop without feeding fake 0 dps stalls into BacklashId/PPEC/ESO).
+    pub fn feed_gyro_axes(
+        &self,
+        t_ns: i64,
+        pan_dps: Option<f64>,
+        tilt_dps: Option<f64>,
+        plant_lag_s: Option<f64>,
+    ) {
         let mut lock = self.shared.lock().unwrap();
         lock.gyro.t_ns = t_ns;
         lock.gyro.pan_dps = pan_dps;
@@ -584,7 +700,16 @@ impl ServoPacer {
         if let Some(lag) = plant_lag_s {
             lock.gyro.plant_lag_s = lag.clamp(0.020, 0.280);
         }
-        lock.gyro.valid = true;
+        lock.gyro.valid = pan_dps.is_some() || tilt_dps.is_some();
+    }
+
+    /// Update the live-identified servo plant lag (s) even when running open-loop without gyro,
+    /// so pacer agility adapts automatically between fast 6.00 V / STS3215 and sluggish 4.8 V packs.
+    pub fn set_plant_lag(&self, plant_lag_s: f64) {
+        if plant_lag_s.is_finite() && plant_lag_s > 0.0 {
+            let mut lock = self.shared.lock().unwrap();
+            lock.gyro.plant_lag_s = plant_lag_s.clamp(0.020, 0.280);
+        }
     }
 
     /// Update asymmetric physical limits learned online by `OnlineMountCal`.

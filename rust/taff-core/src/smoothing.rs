@@ -46,8 +46,16 @@ impl VelocityAxis {
         };
         if cfg.slew_dps_per_s > 0.0 && dt_s > 0.0 {
             let max_step = cfg.slew_dps_per_s * dt_s;
-            let delta = (ema - self.prev).clamp(-max_step, max_step);
-            ema = self.prev + delta;
+            if ema * self.prev < 0.0 {
+                // Reversing across zero: drop stale opposite-sign velocity immediately to 0
+                // (never refuse to brake!), and cap only the new opposite-direction kick.
+                ema = ema.clamp(-max_step, max_step);
+            } else if ema.abs() > self.prev.abs() {
+                // Accelerating away from zero: apply spike slew cap.
+                let delta = (ema - self.prev).clamp(-max_step, max_step);
+                ema = self.prev + delta;
+            }
+            // Decelerating toward zero (`same sign && |ema| <= |prev|`): never handcuff braking!
         }
         if ema.abs() < cfg.deadband_dps.max(0.0) {
             ema = 0.0;
@@ -240,6 +248,29 @@ mod tests {
         // Sudden 300 dps single-frame spike is both EMA-damped and slew-capped (1800 * 1/30 = 60 dps).
         let (vp, _) = sm.smooth(300.0, 0.0, 1.0 / 30.0, &cfg);
         assert!((vp - 60.0).abs() < 1e-9, "got {vp}");
+    }
+
+    #[test]
+    fn velocity_smoother_brakes_immediately_on_stop_or_reversal_without_slew_handcuff() {
+        let cfg =
+            VelocitySmootherConfig { enabled: true, alpha: 0.85, deadband_dps: 6.0, slew_dps_per_s: 1800.0 };
+        let mut sm = VelocitySmoother2::default();
+        // Ramp cleanly up to -200 dps cruise.
+        let mut v0 = 0.0;
+        for _ in 0..10 {
+            v0 = sm.smooth(-200.0, 0.0, 0.016, &cfg).0;
+        }
+        assert!(v0 <= -195.0, "expected -200 dps cruise, got {v0}");
+        // Sudden dead stop (`0.0 dps`): must brake straight to EMA (~-30 dps), NOT handcuffed to -171 dps!
+        let (v1, _) = sm.smooth(0.0, 0.0, 0.016, &cfg);
+        assert!(v1.abs() < 35.0, "stop must brake immediately without 1800 dps^2 lag, got {v1}");
+        // Reversal (`-200 -> +200`): must cross zero immediately while capping only the new +kick.
+        let mut sm2 = VelocitySmoother2::default();
+        for _ in 0..10 {
+            let _ = sm2.smooth(-200.0, 0.0, 0.016, &cfg);
+        }
+        let (vr, _) = sm2.smooth(200.0, 0.0, 0.016, &cfg);
+        assert!(vr > 0.0 && vr <= 1800.0 * 0.016 + 1e-9, "reversal must cross zero and cap kick: {vr}");
     }
 
     #[test]

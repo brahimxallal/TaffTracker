@@ -222,10 +222,10 @@ impl AutoController {
                 let target =
                     (clamp_pan_ctl(c, pan_deg * c.pan_sign), clamp_tilt_ctl(c, tilt_deg * c.tilt_sign));
                 let cur = self.command();
-                // Ease into the deadband and cap single-frame step fraction at ~30/s
-                // bandwidth instead of a 1-frame deadbeat jump, preserving phase margin
-                // against real servo/Wi-Fi actuator lag without slowing final settling.
-                let max_frac = if dt > 0.0 { 1.0 - (-30.0 * dt).exp() } else { 1.0 };
+                // Ease into the deadband and cap single-frame step fraction at ~50/s
+                // bandwidth (halving AutoController ramp drag on 60 fps streams) while
+                // keeping phase margin against real servo/Wi-Fi actuator lag.
+                let max_frac = if dt > 0.0 { 1.0 - (-50.0 * dt).exp() } else { 1.0 };
                 let advance = |pos: f64, goal: f64, scale: f64| {
                     let error = goal - pos;
                     let gain = (error.abs() / (error.abs() + c.deadband_deg).max(f64::EPSILON)).min(max_frac);

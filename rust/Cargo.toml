@@ -14,5 +14,14 @@ codegen-units = 1
 panic = "abort"
 debug = 1
 
+# Fast iterative opt-level=3 profile (~5 s incremental vs ~135 s fat-LTO) for live tuning;
+# keep `[profile.release]` (fat LTO) for final validated builds.
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+debug = 0
+
 [profile.bench]
 inherits = "release"

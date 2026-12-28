@@ -381,9 +381,11 @@ impl ModeProbe {
         decoder: &str,
     ) -> Result<(Goal, Candidate, Vec<Candidate>), String> {
         if let Some((size, fps)) = self.fixed {
-            let mode = [false, true]
+            let rotated = Size { width: size.height, height: size.width };
+            let mode = [size, rotated]
                 .into_iter()
-                .find_map(|high_speed| offered(caps, lens, size, fps, high_speed, &self.policy))
+                .flat_map(|s| [false, true].into_iter().map(move |hs| (s, hs)))
+                .find_map(|(s, high_speed)| offered(caps, lens, s, fps, high_speed, &self.policy))
                 .ok_or_else(|| {
                     let all = offered_modes(caps, lens, &self.policy);
                     format!("the phone does not offer {}x{}@{fps}; it offers: {all}", size.width, size.height)
@@ -1476,6 +1478,23 @@ mod tests {
     fn a_fixed_mode_opts_in_to_high_speed_only_if_no_ordinary_mode_fits() {
         assert_eq!(Rig::fixed(size(1280, 720), 60).selects, ["720@60"]);
         assert_eq!(Rig::fixed(size(1280, 720), 120).selects, ["720@120 hs"]);
+    }
+
+    #[test]
+    fn a_fixed_mode_matches_portrait_rotated_dimensions() {
+        let mut portrait = caps();
+        for m in &mut portrait.lenses[0].modes {
+            m.size = Size { width: m.size.height, height: m.size.width };
+        }
+        for e in &mut portrait.encoders {
+            for s in &mut e.sizes {
+                s.size = Size { width: s.size.height, height: s.size.width };
+            }
+        }
+        let rig = Rig::with(SelectPolicy::default(), Some((size(1280, 720), 60)), probed_cache())
+            .connect(&portrait);
+        assert_eq!(rig.selects, ["1280@60"]);
+        assert!(rig.end.is_none());
     }
 
     #[test]

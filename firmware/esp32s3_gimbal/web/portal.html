@@ -1,0 +1,631 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f4f4f0">
+<title>TAFF-01 // WI-FI SETUP</title>
+<style>
+:root{
+  --bg:#f4f4f0;
+  --surface:#ffffff;
+  --band:#ecece6;
+  --ink:#0e0e0d;
+  --ink-2:#4a4a45;
+  --ink-3:#6b6b64;
+  --rule:#d4d4cc;
+  --rule-strong:#0e0e0d;
+  --signal:#d92b1b;
+  --signal-bg:#fdf0ee;
+  --ok:#0a7b46;
+  --ok-bg:#edf7f1;
+  --ease:cubic-bezier(.2,0,0,1);
+  --sans:-apple-system,BlinkMacSystemFont,"Helvetica Neue","Segoe UI",sans-serif;
+  --mono:"SF Mono","Cascadia Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html{
+  -webkit-font-smoothing:antialiased;
+  -moz-osx-font-smoothing:grayscale;
+  text-rendering:optimizeLegibility;
+}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--ink);font-family:var(--sans)}
+body{
+  display:flex;justify-content:center;align-items:flex-start;
+  padding:max(12px,env(safe-area-inset-top)) 12px max(24px,env(safe-area-inset-bottom));
+}
+
+/* ── Sharp Architectural Frame (0px radius, hairline construction) ── */
+.frame{
+  width:100%;max-width:440px;
+  background:var(--surface);
+  border:1px solid var(--rule-strong);
+}
+
+/* ── Header Band ── */
+.hdr{
+  display:grid;grid-template-columns:1fr auto;align-items:end;gap:12px;
+  padding:18px 18px 14px;
+  border-bottom:1px solid var(--rule-strong);
+  background:var(--surface);
+}
+.kicker{
+  font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.14em;
+  text-transform:uppercase;color:var(--ink-2);margin-bottom:4px;
+}
+h1{
+  margin:0;font-size:28px;font-weight:800;letter-spacing:-.04em;line-height:.96;
+  text-wrap:balance;
+}
+.state-box{
+  text-align:right;font-family:var(--mono);
+  font-variant-numeric:tabular-nums;font-feature-settings:"zero" 1,"ss02" 1;
+}
+.state-tag{
+  display:inline-block;padding:3px 7px;
+  font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;
+  background:var(--ink);color:#fff;
+  transition-property:background-color,color;transition-duration:.2s;transition-timing-function:var(--ease);
+}
+[data-state="connected"] .state-tag{background:var(--ok)}
+[data-state="failed"] .state-tag{background:var(--signal)}
+[data-state="connecting"] .state-tag{background:var(--ink-2)}
+.state-addr{
+  margin-top:5px;font-size:11.5px;font-weight:600;color:var(--ink-2);
+}
+
+/* ── Hardware Spec Strip ── */
+.spec{
+  display:grid;grid-template-columns:1fr 1fr 1fr;
+  border-bottom:1px solid var(--rule);
+  background:var(--bg);
+}
+.spec-cell{
+  padding:9px 14px;min-width:0;
+  font-family:var(--mono);font-variant-numeric:tabular-nums;
+  font-feature-settings:"zero" 1,"ss02" 1;
+}
+.spec-cell+.spec-cell{border-left:1px solid var(--rule)}
+.spec-cell:first-child{padding-left:18px}
+.spec-cell:last-child{padding-right:18px}
+.sk{font-size:9px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3)}
+.sv{margin-top:2px;font-size:12px;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ── Primary Utility Bar: QR Wi-Fi Scan + Spectrum Rescan ── */
+.tools{
+  display:grid;grid-template-columns:1fr auto;
+  border-bottom:1px solid var(--rule-strong);
+}
+.tool-btn{
+  appearance:none;border:0;background:var(--surface);color:var(--ink);
+  min-height:48px;padding:0 16px;cursor:pointer;
+  font-family:var(--mono);font-size:11.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+  display:inline-flex;align-items:center;justify-content:center;gap:9px;
+  transition-property:background-color,color,transform;transition-duration:.13s;transition-timing-function:var(--ease);
+}
+.tool-btn:hover{background:var(--band)}
+.tool-btn:active{transform:scale(.98)}
+.tool-btn:focus-visible{outline:2px solid var(--ink);outline-offset:-2px}
+.tool-btn:disabled{opacity:.5;cursor:default;transform:none}
+.tool-btn.qr{justify-content:flex-start;padding-left:18px}
+.tool-btn.scan{border-left:1px solid var(--rule);padding:0 18px}
+.tool-btn svg{width:16px;height:16px;flex-shrink:0}
+
+/* ── Section Header ── */
+.sec-bar{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:9px 18px;background:var(--bg);border-bottom:1px solid var(--rule);
+  font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-2);
+}
+.sec-bar span:last-child{font-variant-numeric:tabular-nums;color:var(--ink-3)}
+
+/* ── Tabular 2.4 GHz Network List ── */
+.net-list{max-height:216px;overflow-y:auto;border-bottom:1px solid var(--rule-strong)}
+.net{
+  appearance:none;border:0;border-bottom:1px solid var(--rule);
+  width:100%;text-align:left;cursor:pointer;
+  background:var(--surface);color:var(--ink);
+  min-height:48px;padding:10px 18px;
+  display:grid;grid-template-columns:1fr auto;align-items:center;gap:12px;
+  border-left:3px solid transparent;
+  transition-property:background-color,border-color,transform;transition-duration:.13s;transition-timing-function:var(--ease);
+}
+.net:last-child{border-bottom:0}
+.net:hover{background:var(--bg)}
+.net:active{transform:scale(.99)}
+.net:focus-visible{outline:2px solid var(--ink);outline-offset:-2px}
+.net.sel{background:var(--band);border-left-color:var(--ink)}
+.net-ssid{font-size:14px;font-weight:700;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.net-meta{
+  margin-top:2px;font-family:var(--mono);font-size:10.5px;color:var(--ink-2);
+  font-variant-numeric:tabular-nums;display:flex;gap:10px;
+}
+.net-rf{display:flex;align-items:center;gap:10px}
+.dbm{
+  font-family:var(--mono);font-size:11.5px;font-weight:700;color:var(--ink);
+  font-variant-numeric:tabular-nums;font-feature-settings:"zero" 1;
+}
+/* Sharp rectangular RF level bars — zero dots, zero radius */
+.rf-bars{display:flex;align-items:flex-end;gap:2px;height:15px}
+.rf-bars i{display:block;width:3px;background:var(--rule)}
+.rf-bars i.on{background:var(--ink)}
+.net.sel .rf-bars i.on{background:var(--signal)}
+.rf-bars i:nth-child(1){height:4px}
+.rf-bars i:nth-child(2){height:7px}
+.rf-bars i:nth-child(3){height:11px}
+.rf-bars i:nth-child(4){height:15px}
+.empty{padding:20px 18px;font-family:var(--mono);font-size:11.5px;color:var(--ink-2)}
+
+/* ── Live QR Camera Viewfinder (HTTPS/localhost only; HTTP uses native camera capture) ── */
+.cam-box{display:none;border-bottom:1px solid var(--rule-strong);background:#000;position:relative}
+.cam-box.open{display:block}
+.cam-box video{display:block;width:100%;max-height:240px;object-fit:cover}
+.cam-bar{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:8px 14px;background:var(--ink);color:#fff;
+  font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;
+}
+.cam-close{
+  appearance:none;border:1px solid rgba(255,255,255,.35);background:transparent;color:#fff;
+  min-height:32px;padding:0 10px;font-family:var(--mono);font-size:10.5px;font-weight:700;cursor:pointer;
+}
+
+/* ── Credential Form ── */
+.form{padding:18px}
+.field{margin-bottom:14px}
+.field label{
+  display:flex;justify-content:space-between;align-items:center;
+  margin-bottom:6px;
+  font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.11em;text-transform:uppercase;color:var(--ink-2);
+}
+.field label span:last-child{color:var(--ink-3);font-weight:600}
+.in-row{display:flex;align-items:stretch}
+input[type="text"],input[type="password"]{
+  width:100%;height:46px;padding:0 12px;
+  border:1px solid var(--rule);border-radius:0;
+  background:var(--surface);color:var(--ink);
+  font-family:var(--sans);font-size:15px;font-weight:500;
+  outline:none;
+  transition-property:border-color,background-color;transition-duration:.13s;transition-timing-function:var(--ease);
+}
+input.mono{font-family:var(--mono);font-size:13px;font-variant-numeric:tabular-nums;font-feature-settings:"zero" 1,"ss02" 1}
+input::placeholder{color:var(--ink-3);font-weight:400}
+input:focus{border-color:var(--ink);background:var(--bg)}
+input:focus-visible{outline:2px solid var(--ink);outline-offset:-1px}
+
+.btn-vis{
+  appearance:none;border:1px solid var(--rule);border-left:0;border-radius:0;
+  background:var(--bg);color:var(--ink);min-width:62px;min-height:46px;padding:0 10px;cursor:pointer;
+  font-family:var(--mono);font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+  transition-property:background-color,transform;transition-duration:.13s;transition-timing-function:var(--ease);
+}
+.btn-vis:hover{background:var(--band)}
+.btn-vis:active{transform:scale(.97)}
+.btn-vis:focus-visible{outline:2px solid var(--ink);outline-offset:-2px}
+
+details.adv{margin-top:6px;border-top:1px solid var(--rule)}
+details.adv summary{
+  list-style:none;cursor:pointer;min-height:42px;
+  display:flex;align-items:center;justify-content:space-between;
+  font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2);
+}
+details.adv summary::-webkit-details-marker{display:none}
+.adv-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding-bottom:10px}
+.adv-grid .field{margin:0}
+.adv-grid .field:first-child{grid-column:1 / -1}
+
+/* ── Status Notice (Never color-only: explicit OK / ERR / INFO tags) ── */
+.notice{
+  display:none;margin:10px 0 14px;padding:11px 12px;
+  border:1px solid var(--rule-strong);border-left-width:4px;
+  background:var(--bg);color:var(--ink);
+  font-size:12.5px;line-height:1.45;text-wrap:pretty;
+}
+.notice.show{display:block}
+.notice.ok{border-color:var(--ok);background:var(--ok-bg);color:#064a2a}
+.notice.err{border-color:var(--signal);background:var(--signal-bg);color:#7a160c}
+.ip-bar{
+  margin-top:8px;padding:7px 10px;border:1px solid rgba(10,123,70,.35);background:#fff;
+  font-family:var(--mono);font-size:12px;font-weight:700;color:var(--ink);
+  font-variant-numeric:tabular-nums;display:flex;justify-content:space-between;gap:8px;
+}
+
+/* ── Primary Submit Action ── */
+.btn-submit{
+  width:100%;height:50px;border:1px solid var(--ink);border-radius:0;cursor:pointer;
+  background:var(--ink);color:#fff;padding:0 16px;
+  font-family:var(--mono);font-size:12.5px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;
+  display:flex;align-items:center;justify-content:space-between;
+  transition-property:background-color,transform,opacity;transition-duration:.13s;transition-timing-function:var(--ease);
+}
+.btn-submit:hover{background:#242422}
+.btn-submit:active{transform:scale(.98)}
+.btn-submit:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.btn-submit:disabled{opacity:.5;cursor:default;transform:none}
+
+/* ── Footer Bar ── */
+.foot{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:8px 18px;border-top:1px solid var(--rule);background:var(--bg);
+  font-family:var(--mono);font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-2);
+}
+.btn-forget{
+  appearance:none;border:0;background:transparent;color:var(--ink-2);cursor:pointer;
+  font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+  min-height:40px;padding:0 4px;text-decoration:underline;text-underline-offset:3px;
+  transition-property:color;transition-duration:.13s;transition-timing-function:var(--ease);
+}
+.btn-forget:hover{color:var(--signal)}
+.btn-forget:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+</style>
+</head>
+<body>
+<main class="frame" id="app" data-state="ap_setup">
+
+  <header class="hdr">
+    <div>
+      <div class="kicker">ESP32-S3-N16R8 // PROVISIONING</div>
+      <h1>TAFF-01 LINK</h1>
+    </div>
+    <div class="state-box">
+      <div class="state-tag" id="stateTag">SETUP AP</div>
+      <div class="state-addr" id="mIp">192.168.4.1</div>
+    </div>
+  </header>
+
+  <section class="spec" aria-label="Board telemetry">
+    <div class="spec-cell"><div class="sk">AP SSID</div><div class="sv" id="mAp">TAFF-Setup</div></div>
+    <div class="spec-cell"><div class="sk">OTA SLOT</div><div class="sv" id="mSlot">--</div></div>
+    <div class="spec-cell"><div class="sk">CONTROL</div><div class="sv">200 HZ / 1US</div></div>
+  </section>
+
+  <section class="tools" aria-label="Provisioning actions">
+    <button type="button" class="tool-btn qr" id="btnQr">
+      <svg aria-hidden="true" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6">
+        <path d="M2 2h5v5H2zM11 2h5v5h-5zM2 11h5v5H2z"/>
+        <path d="M4 4h1v1H4zM13 4h1v1h-1zM4 13h1v1H4zM11 11h2v2h-2zM14 14h2v2h-2zM14 11h2M11 15h2"/>
+      </svg>
+      <span>SCAN WI-FI QR</span>
+    </button>
+    <button type="button" class="tool-btn scan" id="btnScan">RESCAN</button>
+    <input id="qrFile" class="sr-only" type="file" accept="image/*" capture="environment" aria-label="Capture or select Wi-Fi QR code photo">
+  </section>
+
+  <div class="cam-box" id="camBox">
+    <video id="camVid" playsinline muted></video>
+    <div class="cam-bar">
+      <span>POINT AT ROUTER WI-FI QR</span>
+      <button type="button" class="cam-close" id="btnCamClose">CLOSE</button>
+    </div>
+  </div>
+
+  <div class="sec-bar">
+    <span>2.4 GHZ NETWORKS</span>
+    <span id="netCount">SCANNING</span>
+  </div>
+  <div class="net-list" id="netList" role="listbox" aria-label="Detected 2.4 GHz Wi-Fi networks">
+    <div class="empty">SCANNING 2.4 GHZ SPECTRUM...</div>
+  </div>
+
+  <form class="form" id="wifiForm" autocomplete="off">
+    <div class="field">
+      <label for="ssid"><span>NETWORK SSID</span><span id="secBadge">2.4 GHZ</span></label>
+      <input id="ssid" name="ssid" type="text" maxlength="32" required placeholder="Select network, scan QR, or type SSID">
+    </div>
+
+    <div class="field">
+      <label for="pass"><span>PASSPHRASE</span><span>WPA2 / OPEN</span></label>
+      <div class="in-row">
+        <input id="pass" name="pass" type="password" maxlength="64" placeholder="Leave blank for open network">
+        <button type="button" class="btn-vis" id="btnVis" aria-pressed="false">SHOW</button>
+      </div>
+    </div>
+
+    <details class="adv">
+      <summary><span>STATIC IPV4 OVERRIDE</span><span>DHCP AUTO [+]</span></summary>
+      <div class="adv-grid">
+        <div class="field"><label for="sip">STATIC IP</label><input id="sip" class="mono" type="text" placeholder="192.168.1.120"></div>
+        <div class="field"><label for="sgw">GATEWAY</label><input id="sgw" class="mono" type="text" placeholder="192.168.1.1"></div>
+        <div class="field"><label for="snm">NETMASK</label><input id="snm" class="mono" type="text" placeholder="255.255.255.0"></div>
+      </div>
+    </details>
+
+    <div class="notice" id="notice" role="status" aria-live="polite"></div>
+
+    <button type="submit" class="btn-submit" id="btnConnect">
+      <span>CONNECT &amp; SAVE TO GIMBAL</span>
+      <span aria-hidden="true">-&gt;</span>
+    </button>
+  </form>
+
+  <footer class="foot">
+    <span>UDP :6000 · OTA :8080</span>
+    <button type="button" class="btn-forget" id="btnForget">FORGET WI-FI</button>
+  </footer>
+</main>
+
+<script>
+(()=>{
+const $=id=>document.getElementById(id);
+const app=$('app'),list=$('netList'),ssidIn=$('ssid'),passIn=$('pass'),
+      notice=$('notice'),btnScan=$('btnScan'),btnConn=$('btnConnect'),
+      btnVis=$('btnVis'),btnForget=$('btnForget'),btnQr=$('btnQr'),
+      qrFile=$('qrFile'),camBox=$('camBox'),camVid=$('camVid');
+let selected='',forgetArm=0,camStream=null,camRaf=0,jsqrPromise=null;
+
+function setState(st,tag){
+  app.dataset.state=st;
+  if(tag)$('stateTag').textContent=tag;
+}
+function showNotice(kind,prefix,html){
+  notice.className='notice show'+(kind?' '+kind:'');
+  notice.innerHTML='<strong>'+esc(prefix)+'</strong> '+html;
+}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function rfBars(rssi){
+  const n=rssi>=-55?4:rssi>=-67?3:rssi>=-78?2:1;
+  let h='<span class="rf-bars" aria-hidden="true">';
+  for(let i=1;i<=4;i++)h+='<i'+(i<=n?' class="on"':'')+'></i>';
+  return h+'</span>';
+}
+
+/* Parse standard ZXing/iOS/Android Wi-Fi QR string: WIFI:T:WPA;S:MyNet;P:Secret;; */
+function parseWifiQr(raw){
+  if(!raw||typeof raw!=='string')return null;
+  const s=raw.trim();
+  if(!/^WIFI:/i.test(s))return null;
+  const out={ssid:'',pass:'',type:''};
+  let i=5;
+  while(i<s.length){
+    if(s[i]===';'){i++;continue;}
+    const k=s[i];
+    if(s[i+1]!==':')break;
+    i+=2;
+    let v='';
+    while(i<s.length&&s[i]!==';'){
+      if(s[i]==='\\'&&i+1<s.length){i++;v+=s[i++];}
+      else{v+=s[i++];}
+    }
+    if(k==='S'||k==='s')out.ssid=v;
+    else if(k==='P'||k==='p')out.pass=v;
+    else if(k==='T'||k==='t')out.type=v.toUpperCase();
+    i++;
+  }
+  return out.ssid?out:null;
+}
+
+function applyQrText(text){
+  const parsed=parseWifiQr(text);
+  if(!parsed){
+    showNotice('err','ERR:','QR code is not a Wi-Fi network QR (expected <code>WIFI:T:WPA;S:...;P:...;;</code>).');
+    return false;
+  }
+  ssidIn.value=parsed.ssid;
+  passIn.value=parsed.pass;
+  selected=parsed.ssid;
+  $('secBadge').textContent=(parsed.type==='NOPASS'||!parsed.pass)?'OPEN':'WPA2';
+  list.querySelectorAll('.net').forEach(x=>x.classList.toggle('sel',x.dataset.ssid===selected));
+  showNotice('ok','QR LOADED:','Loaded <b>'+esc(parsed.ssid)+'</b>'+(parsed.pass?' + passphrase':' (open)')+'. Tap <b>CONNECT &amp; SAVE</b> to verify and link.');
+  btnConn.focus();
+  return true;
+}
+
+function loadJsQr(){
+  if(window.jsQR)return Promise.resolve(window.jsQR);
+  if(jsqrPromise)return jsqrPromise;
+  jsqrPromise=new Promise((resolve,reject)=>{
+    const sc=document.createElement('script');
+    sc.src='/jsqr.js';
+    sc.onload=()=>window.jsQR?resolve(window.jsQR):reject(new Error('decoder load failed'));
+    sc.onerror=()=>reject(new Error('offline QR decoder unavailable'));
+    document.head.appendChild(sc);
+  });
+  return jsqrPromise;
+}
+
+async function decodeImageSource(img,w,h){
+  if('BarcodeDetector' in window){
+    try{
+      const bd=new window.BarcodeDetector({formats:['qr_code']});
+      const res=await bd.detect(img);
+      if(res&&res.length&&res[0].rawValue)return res[0].rawValue;
+    }catch(_){}
+  }
+  const jsQR=await loadJsQr();
+  const maxDim=960;
+  const scale=Math.min(1,maxDim/Math.max(w,h,1));
+  const cw=Math.max(1,Math.round(w*scale)),ch=Math.max(1,Math.round(h*scale));
+  const cv=document.createElement('canvas');
+  cv.width=cw;cv.height=ch;
+  const ctx=cv.getContext('2d',{willReadFrequently:true});
+  ctx.drawImage(img,0,0,cw,ch);
+  const id=ctx.getImageData(0,0,cw,ch);
+  const code=jsQR(id.data,cw,ch,{inversionAttempts:'attemptBoth'});
+  return code?code.data:null;
+}
+
+function stopCamera(){
+  if(camRaf){cancelAnimationFrame(camRaf);camRaf=0;}
+  if(camStream){camStream.getTracks().forEach(t=>t.stop());camStream=null;}
+  camBox.classList.remove('open');
+}
+
+async function startLiveQrOrCapture(){
+  /* Over HTTPS/localhost use live viewfinder; over plain HTTP (192.168.4.1)
+     native <input capture="environment"> opens the phone camera directly. */
+  if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&window.isSecureContext){
+    try{
+      camStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+      camVid.srcObject=camStream;
+      await camVid.play();
+      camBox.classList.add('open');
+      let lastTry=0;
+      const tick=async ts=>{
+        if(!camStream)return;
+        if(ts-lastTry>240&&camVid.videoWidth>0){
+          lastTry=ts;
+          try{
+            const raw=await decodeImageSource(camVid,camVid.videoWidth,camVid.videoHeight);
+            if(raw){stopCamera();applyQrText(raw);return;}
+          }catch(_){}
+        }
+        camRaf=requestAnimationFrame(tick);
+      };
+      camRaf=requestAnimationFrame(tick);
+      return;
+    }catch(_){stopCamera();}
+  }
+  qrFile.value='';
+  qrFile.click();
+}
+
+btnQr.onclick=startLiveQrOrCapture;
+$('btnCamClose').onclick=stopCamera;
+
+qrFile.onchange=async()=>{
+  const file=qrFile.files&&qrFile.files[0];
+  if(!file)return;
+  showNotice('','QR:','Decoding Wi-Fi QR locally on device...');
+  try{
+    const url=URL.createObjectURL(file);
+    const img=new Image();
+    await new Promise((res,rej)=>{img.onload=res;img.onerror=rej;img.src=url;});
+    URL.revokeObjectURL(url);
+    const raw=await decodeImageSource(img,img.naturalWidth,img.naturalHeight);
+    if(raw){applyQrText(raw);}
+    else{showNotice('err','ERR:','No QR code found in image. Hold camera closer to the Wi-Fi QR and try again.');}
+  }catch(e){
+    showNotice('err','ERR:',esc(e.message||'Could not decode image'));
+  }
+};
+
+/* Accept pasted WIFI:S:...;P:...;; directly in SSID input (Postel's Law) */
+ssidIn.addEventListener('input',()=>{
+  if(/^WIFI:/i.test(ssidIn.value.trim())&&ssidIn.value.includes(';;'))applyQrText(ssidIn.value);
+});
+
+async function loadStatus(){
+  try{
+    const r=await fetch('/api/wifi/status',{cache:'no-store'});
+    const d=await r.json();
+    $('mSlot').textContent=(d.slot||'--').toUpperCase();
+    $('mAp').textContent=d.ap_ssid||'TAFF-Setup';
+    $('mIp').textContent=d.sta_ip||(d.ap_active?'192.168.4.1':'OFFLINE');
+    if(d.sta_connected&&d.sta_ip){setState('connected','LAN LIVE');}
+    else if(d.ap_active){setState('ap_setup','SETUP AP');}
+    if(d.sta_ssid&&!ssidIn.value){ssidIn.value=d.sta_ssid;if(!selected)selected=d.sta_ssid;}
+  }catch(_){}
+}
+
+async function scan(){
+  btnScan.disabled=true;
+  $('netCount').textContent='SCANNING';
+  try{
+    const r=await fetch('/api/scan',{cache:'no-store'});
+    const d=await r.json();
+    const nets=d.networks||[];
+    $('netCount').textContent=nets.length+' FOUND';
+    if(!nets.length){
+      list.innerHTML='<div class="empty">NO 2.4 GHZ NETWORKS DETECTED — TAP RESCAN OR SCAN WI-FI QR</div>';
+      return;
+    }
+    list.innerHTML=nets.map(n=>{
+      const sel=n.ssid===selected?' sel':'';
+      const ch=String(n.ch).padStart(2,'0');
+      const sec=n.open?'OPEN':'WPA2';
+      return '<button type="button" role="option" aria-selected="'+(sel?'true':'false')+'" class="net'+sel+'" data-ssid="'+esc(n.ssid)+'" data-open="'+(n.open?1:0)+'">'
+        +'<div style="min-width:0"><div class="net-ssid">'+esc(n.ssid)+'</div>'
+        +'<div class="net-meta"><span>CH '+ch+'</span><span>'+sec+'</span></div></div>'
+        +'<div class="net-rf"><span class="dbm">'+n.rssi+' dBm</span>'+rfBars(n.rssi)+'</div></button>';
+    }).join('');
+    list.querySelectorAll('.net').forEach(el=>{
+      el.onclick=()=>{
+        selected=el.dataset.ssid;
+        list.querySelectorAll('.net').forEach(x=>{
+          const on=x===el;
+          x.classList.toggle('sel',on);
+          x.setAttribute('aria-selected',on?'true':'false');
+        });
+        ssidIn.value=selected;
+        $('secBadge').textContent=el.dataset.open==='1'?'OPEN':'WPA2';
+        if(el.dataset.open==='1'){passIn.value='';btnConn.focus();}else{passIn.focus();}
+      };
+    });
+  }catch(_){
+    $('netCount').textContent='BUSY';
+    list.innerHTML='<div class="empty">RADIO BUSY — TAP RESCAN</div>';
+  }finally{
+    btnScan.disabled=false;
+  }
+}
+
+btnVis.onclick=()=>{
+  const show=passIn.type==='password';
+  passIn.type=show?'text':'password';
+  btnVis.textContent=show?'HIDE':'SHOW';
+  btnVis.setAttribute('aria-pressed',show?'true':'false');
+};
+
+btnScan.onclick=scan;
+
+$('wifiForm').onsubmit=async e=>{
+  e.preventDefault();
+  const ssid=ssidIn.value.trim();
+  if(!ssid){ssidIn.focus();return;}
+  btnConn.disabled=true;
+  setState('connecting','VERIFYING');
+  showNotice('','TESTING:','Connecting to <b>'+esc(ssid)+'</b> while holding Setup AP open (up to 12 s)...');
+  try{
+    const r=await fetch('/api/wifi',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        ssid,
+        password:passIn.value,
+        static_ip:$('sip').value.trim(),
+        gateway:$('sgw').value.trim(),
+        netmask:$('snm').value.trim()
+      })
+    });
+    const d=await r.json();
+    if(r.ok&&d.ok){
+      $('mIp').textContent=d.ip||'ONLINE';
+      setState('connected','VERIFIED');
+      showNotice('ok','OK:','Saved to NVS flash. Setup AP closes in 4.5 s to enter low-latency STA mode.'
+        +'<div class="ip-bar"><span>'+esc(d.ip)+'</span><span>UDP :6000 · OTA :8080</span></div>');
+      passIn.value='';
+    }else{
+      setState('failed','FAILED');
+      showNotice('err','ERR:',esc(d.error||'Connection failed')+' — Setup AP stays open.');
+    }
+  }catch(_){
+    setState('failed','HANDOFF');
+    showNotice('','INFO:','Request interrupted during Wi-Fi switch. Reconnect your phone to your LAN or tap Rescan.');
+  }finally{
+    btnConn.disabled=false;
+  }
+};
+
+btnForget.onclick=async()=>{
+  const now=Date.now();
+  if(now>forgetArm){
+    forgetArm=now+4000;
+    btnForget.textContent='CONFIRM CLEAR';
+    setTimeout(()=>{if(Date.now()>=forgetArm)btnForget.textContent='FORGET WI-FI';},4100);
+    return;
+  }
+  forgetArm=0;btnForget.textContent='CLEARING...';
+  try{
+    await fetch('/api/wifi/reset',{method:'POST'});
+    ssidIn.value='';passIn.value='';selected='';
+    showNotice('','INFO:','Saved NVS Wi-Fi credentials cleared.');
+  }catch(_){}
+  btnForget.textContent='FORGET WI-FI';
+};
+
+loadStatus().then(scan);
+})();
+</script>
+</body>
+</html>

@@ -4,86 +4,253 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>TAFF Cam (WebRTC)</title>
+<meta name="theme-color" content="#07080a">
+<title>TAFF-01 // CAM LINK</title>
 <style>
-  :root { --bg:#0c0f14; --card:#161b24; --ink:#eef2f7; --mut:#94a3b8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --acc:#38bdf8; }
+  :root {
+    --bg:#07080a;
+    --glass:rgba(10,12,15,.64);
+    --glass-strong:rgba(10,12,15,.88);
+    --ink:#f4f5f7;
+    --ink-2:#b4bcc8;
+    --ink-3:#7c8594;
+    --line:rgba(255,255,255,.14);
+    --line-strong:rgba(255,255,255,.28);
+    --ok:#16a34a;
+    --warn:#d97706;
+    --err:#dc2626;
+    --ease:cubic-bezier(.2,0,0,1);
+    --sans:-apple-system,BlinkMacSystemFont,"Helvetica Neue","Segoe UI",sans-serif;
+    --mono:"SF Mono","Cascadia Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+  }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
-  body { margin:0; padding:env(safe-area-inset-top) 14px env(safe-area-inset-bottom); background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif; }
-  .wrap { max-width:520px; margin:10px auto; display:flex; flex-direction:column; gap:10px; }
-  .hdr { display:flex; justify-content:space-between; align-items:center; }
-  .hdr h1 { font-size:18px; margin:0; letter-spacing:0.3px; }
-  .pill { font-size:12px; font-weight:600; padding:4px 10px; border-radius:999px; background:#1f2937; color:var(--mut); }
-  .pill.ok { background:rgba(34,197,94,.18); color:var(--ok); }
-  .pill.warn { background:rgba(245,158,11,.18); color:var(--warn); }
-  .pill.err { background:rgba(239,68,68,.18); color:var(--err); }
-  .card { background:var(--card); border:1px solid #242c3a; border-radius:14px; padding:12px; }
-  .video-box { position:relative; width:100%; aspect-ratio:16/9; background:#05070a; border-radius:10px; overflow:hidden; }
-  video { width:100%; height:100%; object-fit:cover; display:block; }
-  .reticle { position:absolute; inset:0; pointer-events:none; display:flex; align-items:center; justify-content:center; }
-  .reticle::before { content:""; width:28px; height:2px; background:rgba(56,189,248,.65); position:absolute; }
-  .reticle::after { content:""; width:2px; height:28px; background:rgba(56,189,248,.65); position:absolute; }
-  .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
-  .stat { background:#0f141c; border-radius:10px; padding:8px 10px; }
-  .stat .k { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:.4px; }
-  .stat .v { font-size:15px; font-weight:600; margin-top:2px; font-variant-numeric:tabular-nums; }
-  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  select, input { flex:1; min-width:130px; background:#0f141c; color:var(--ink); border:1px solid #2c3547; border-radius:10px; padding:10px; font-size:14px; }
-  button { border:0; border-radius:12px; padding:14px 16px; font-size:15px; font-weight:700; cursor:pointer; width:100%; }
-  .btn-go { background:var(--ok); color:#052e16; }
-  .btn-stop { background:var(--err); color:#fff; }
-  .btn-sub { background:#1f2937; color:var(--ink); padding:10px 12px; font-size:13px; width:auto; }
-  .log { font-family:ui-monospace,Menlo,monospace; font-size:11px; color:var(--mut); max-height:110px; overflow:auto; white-space:pre-wrap; line-height:1.35; }
-  .hint { font-size:12px; color:var(--mut); line-height:1.4; }
+  html {
+    -webkit-font-smoothing:antialiased;
+    -moz-osx-font-smoothing:grayscale;
+    text-rendering:optimizeLegibility;
+  }
+  html, body {
+    margin:0; width:100vw; height:100dvh; overflow:hidden;
+    background:var(--bg); color:var(--ink); font-family:var(--sans);
+  }
+
+  /* Full-screen edge-to-edge camera viewfinder by default */
+  .stage {
+    position:fixed; inset:0; width:100%; height:100%; background:#07080a;
+  }
+  video {
+    position:fixed; inset:0; width:100%; height:100%;
+    object-fit:cover; display:block; background:#07080a;
+  }
+
+  /* Subtle precision optical reticle corners */
+  .reticle {
+    position:fixed; inset:max(64px,calc(env(safe-area-inset-top) + 56px)) 18px max(124px,calc(env(safe-area-inset-bottom) + 116px));
+    pointer-events:none; opacity:.26;
+  }
+  .reticle i {
+    position:absolute; width:14px; height:14px; border-color:#fff; border-style:solid; border-width:0;
+  }
+  .reticle .tl { top:0; left:0; border-top-width:1px; border-left-width:1px; }
+  .reticle .tr { top:0; right:0; border-top-width:1px; border-right-width:1px; }
+  .reticle .bl { bottom:0; left:0; border-bottom-width:1px; border-left-width:1px; }
+  .reticle .br { bottom:0; right:0; border-bottom-width:1px; border-right-width:1px; }
+
+  /* Floating Top Telemetry Bar */
+  .hud-top {
+    position:fixed; top:0; left:0; right:0; z-index:20;
+    padding:max(10px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) 10px max(12px,env(safe-area-inset-left));
+    background:var(--glass);
+    backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px);
+    box-shadow:0 1px 0 var(--line);
+    display:flex; align-items:center; justify-content:space-between; gap:10px;
+  }
+  .brand { display:flex; align-items:center; gap:8px; min-width:0; }
+  .brand h1 {
+    font-family:var(--mono); font-size:13px; font-weight:800; margin:0;
+    letter-spacing:.08em; text-transform:uppercase; white-space:nowrap;
+  }
+  .pill {
+    display:inline-flex; align-items:center; height:22px; padding:0 7px; border-radius:0;
+    font-family:var(--mono); font-size:9.5px; font-weight:700; letter-spacing:.11em; text-transform:uppercase;
+    background:rgba(255,255,255,.16); color:var(--ink);
+    transition-property:background-color,color; transition-duration:.18s; transition-timing-function:var(--ease);
+  }
+  .pill.ok { background:var(--ok); color:#041108; }
+  .pill.warn { background:var(--warn); color:#140b00; }
+  .pill.err { background:var(--err); color:#fff; }
+
+  .hud-readout {
+    flex:1; min-width:0; text-align:right;
+    font-family:var(--mono); font-size:10.5px; font-weight:600; color:var(--ink-2);
+    font-variant-numeric:tabular-nums;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  }
+  .hud-actions { display:flex; gap:6px; flex-shrink:0; }
+
+  button {
+    border-radius:0; cursor:pointer; font-family:var(--mono); font-weight:700;
+    letter-spacing:.08em; text-transform:uppercase;
+    transition-property:background-color,color,transform,opacity,border-color;
+    transition-duration:.14s; transition-timing-function:var(--ease);
+  }
+  button:active { transform:scale(.96); }
+  button:focus-visible { outline:2px solid #fff; outline-offset:2px; }
+
+  .btn-ico {
+    min-width:40px; height:40px; padding:0 10px;
+    background:rgba(255,255,255,.08); color:var(--ink);
+    border:1px solid var(--line); font-size:10px;
+  }
+  .btn-ico:hover { background:rgba(255,255,255,.16); }
+
+  /* Floating Bottom Dock */
+  .hud-bot {
+    position:fixed; left:0; right:0; bottom:0; z-index:20;
+    padding:12px max(12px,env(safe-area-inset-right)) max(14px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
+    background:linear-gradient(to top, rgba(7,8,10,.88) 0%, rgba(7,8,10,.58) 72%, rgba(7,8,10,0) 100%);
+    display:flex; flex-direction:column; gap:8px;
+    transition-property:opacity,transform; transition-duration:.22s; transition-timing-function:var(--ease);
+  }
+  .dock-inner { width:100%; max-width:520px; margin:0 auto; display:flex; flex-direction:column; gap:8px; }
+  .row { display:flex; align-items:stretch; gap:6px; }
+  body.live .idle-only { display:none; }
+
+  select, input {
+    flex:1; min-width:0; height:44px; padding:0 11px;
+    background:var(--glass-strong); color:var(--ink);
+    border:1px solid var(--line); border-radius:0;
+    font-family:var(--mono); font-size:11.5px; font-weight:600;
+    outline:none;
+    transition-property:border-color,background-color; transition-duration:.14s; transition-timing-function:var(--ease);
+  }
+  select:focus, input:focus { border-color:var(--ink); }
+
+  .btn-sub {
+    min-height:44px; padding:0 13px; font-size:10.5px; white-space:nowrap;
+    border:1px solid var(--line); background:var(--glass-strong); color:var(--ink);
+  }
+  .btn-sub:hover { border-color:var(--line-strong); }
+
+  .btn-go {
+    width:100%; height:48px; padding:0 16px;
+    border:1px solid #fff; background:#f4f5f7; color:#07080a;
+    font-size:12px; letter-spacing:.12em;
+  }
+  .btn-stop {
+    width:100%; height:44px; padding:0 16px;
+    border:1px solid rgba(220,38,38,.9); background:rgba(220,38,38,.86); color:#fff;
+    font-size:11.5px; letter-spacing:.12em;
+    backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px);
+  }
+
+  /* Slide-up Telemetry / Settings / Trust Cert Drawer */
+  .drawer {
+    position:fixed; left:0; right:0; bottom:0; z-index:40;
+    max-height:78dvh; overflow:auto;
+    padding:14px max(14px,env(safe-area-inset-right)) max(18px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));
+    background:var(--glass-strong);
+    backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px);
+    box-shadow:0 -1px 0 var(--line-strong);
+    transform:translateY(105%); opacity:0; pointer-events:none;
+    transition-property:transform,opacity; transition-duration:.22s; transition-timing-function:var(--ease);
+  }
+  .drawer.open { transform:translateY(0); opacity:1; pointer-events:auto; }
+  .drawer-inner { width:100%; max-width:520px; margin:0 auto; display:flex; flex-direction:column; gap:10px; }
+  .drawer-hdr {
+    display:flex; align-items:center; justify-content:space-between;
+    padding-bottom:8px; border-bottom:1px solid var(--line);
+  }
+  .drawer-hdr span {
+    font-family:var(--mono); font-size:10.5px; font-weight:700; letter-spacing:.14em; color:var(--ink-2);
+  }
+
+  .grid {
+    display:grid; grid-template-columns:1fr 1fr;
+    border:1px solid var(--line); background:rgba(0,0,0,.35);
+  }
+  .stat {
+    padding:9px 11px; min-width:0;
+    border-bottom:1px solid var(--line);
+    font-family:var(--mono); font-variant-numeric:tabular-nums;
+  }
+  .stat:nth-child(even) { border-left:1px solid var(--line); }
+  .stat:nth-last-child(-n+2) { border-bottom:0; }
+  .stat .k { font-size:8.5px; font-weight:700; color:var(--ink-3); text-transform:uppercase; letter-spacing:.12em; }
+  .stat .v { font-size:11.5px; font-weight:700; color:var(--ink); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  .trust-link {
+    display:flex; align-items:center; justify-content:center; height:42px;
+    text-decoration:none; font-family:var(--mono); font-size:10.5px; font-weight:700;
+    letter-spacing:.09em; text-transform:uppercase;
+    border:1px solid rgba(22,163,74,.65); background:rgba(22,163,74,.16); color:#bbf7d0;
+  }
+  .log {
+    padding:10px 12px; border:1px solid var(--line); background:rgba(0,0,0,.45);
+    font-family:var(--mono); font-size:10.5px; color:var(--ink-2);
+    max-height:130px; overflow:auto; white-space:pre-wrap; line-height:1.4;
+    font-variant-numeric:tabular-nums;
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="hdr">
-    <h1>TAFF Cam &middot; WebRTC</h1>
-    <span id="badge" class="pill">Idle</span>
-  </div>
-
-  <div class="card">
-    <div class="video-box">
-      <video id="preview" autoplay playsinline muted></video>
-      <div class="reticle"></div>
-    </div>
-    <div class="grid">
-      <div class="stat"><div class="k">Camera</div><div id="stCam" class="v">--</div></div>
-      <div class="stat"><div class="k">PC Delivered</div><div id="stFps" class="v">--</div></div>
-      <div class="stat"><div class="k">Timing / IMU</div><div id="stMap" class="v">--</div></div>
-      <div class="stat"><div class="k">ICE / Wake</div><div id="stIce" class="v">--</div></div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="row">
-      <select id="modeSel">
-        <option value="auto" selected>Auto (Best FPS · Any Phone)</option>
-        <option value="1280x720@60">1280x720 @ 60 fps</option>
-        <option value="1280x720@30">1280x720 @ 30 fps</option>
-        <option value="640x480@60">640x480 @ 60 fps (Fast)</option>
-        <option value="1920x1080@60">1920x1080 @ 60 fps</option>
-      </select>
-      <button id="btnTorch" class="btn-sub" type="button">Torch: Off</button>
-    </div>
-    <div class="row" style="margin-top:8px;">
-      <input id="inviteIn" type="password" placeholder="Invite token (first pair only)" autocomplete="off">
-      <button id="btnResetKey" class="btn-sub" type="button" title="Reset stored device key">Reset Key</button>
-    </div>
-    <div style="margin-top:10px;">
-      <button id="btnToggle" class="btn-go" type="button">Start Tracking Camera</button>
-    </div>
-    <p class="hint" style="margin:8px 0 0;">
-      Works on <b>any iPhone or Android</b> in landscape or crooked clamp (auto-calibrates gyro, roll &amp; laser boresight). Keep screen awake.
-    </p>
-  </div>
-
-  <div class="card">
-    <div id="log" class="log">Ready. Tap Start Tracking Camera.</div>
+<div class="stage">
+  <video id="preview" autoplay playsinline muted></video>
+  <div class="reticle" aria-hidden="true">
+    <i class="tl"></i><i class="tr"></i><i class="bl"></i><i class="br"></i>
   </div>
 </div>
+
+<header class="hud-top">
+  <div class="brand">
+    <h1>TAFF-01</h1>
+    <span id="badge" class="pill">IDLE</span>
+  </div>
+  <div id="hudMini" class="hud-readout">ANY PHONE // FULLSCREEN CAM</div>
+  <div class="hud-actions">
+    <button id="btnFs" class="btn-ico" type="button" title="Toggle fullscreen">FS</button>
+    <button id="btnCfg" class="btn-ico" type="button" title="Telemetry & settings">CFG</button>
+  </div>
+</header>
+
+<section class="hud-bot">
+  <div class="dock-inner">
+    <div class="row idle-only">
+      <select id="modeSel" aria-label="Camera capture mode">
+        <option value="auto" selected>AUTO (BEST FPS · ANY PHONE)</option>
+        <option value="1280x720@60">1280x720 @ 60 FPS</option>
+        <option value="1280x720@30">1280x720 @ 30 FPS</option>
+        <option value="640x480@60">640x480 @ 60 FPS (FAST)</option>
+        <option value="1920x1080@60">1920x1080 @ 60 FPS</option>
+      </select>
+      <button id="btnTorch" class="btn-sub" type="button">TORCH: OFF</button>
+    </div>
+    <button id="btnToggle" class="btn-go" type="button">START TRACKING CAMERA</button>
+  </div>
+</section>
+
+<aside id="drawer" class="drawer" aria-label="Camera settings and diagnostics">
+  <div class="drawer-inner">
+    <div class="drawer-hdr">
+      <span>TELEMETRY &amp; SETUP</span>
+      <button id="btnCloseDrawer" class="btn-ico" type="button">CLOSE</button>
+    </div>
+    <section class="grid" aria-label="Live stream telemetry">
+      <div class="stat"><div class="k">CAMERA</div><div id="stCam" class="v">--</div></div>
+      <div class="stat"><div class="k">PC DELIVERED</div><div id="stFps" class="v">--</div></div>
+      <div class="stat"><div class="k">TIMING / IMU</div><div id="stMap" class="v">--</div></div>
+      <div class="stat"><div class="k">ICE / WAKE</div><div id="stIce" class="v">--</div></div>
+    </section>
+    <div class="row">
+      <input id="inviteIn" type="password" placeholder="Invite token (auto from QR)" autocomplete="off">
+      <button id="btnResetKey" class="btn-sub" type="button" title="Reset stored device key">RESET KEY</button>
+    </div>
+    <a id="trustLink" class="trust-link" href="/taff-ca.crt">REMOVE HTTPS WARNING (1-TIME TRUST CERT)</a>
+    <div id="log" class="log">READY. TAP START TRACKING CAMERA.</div>
+  </div>
+</aside>
 
 <script>
 (() => {
@@ -97,6 +264,8 @@
 
   const $ = (id) => document.getElementById(id);
   const badge = $("badge"), stCam = $("stCam"), stFps = $("stFps"), stMap = $("stMap"), stIce = $("stIce");
+  const hudMini = $("hudMini"), drawer = $("drawer"), btnCfg = $("btnCfg"), btnCloseDrawer = $("btnCloseDrawer");
+  const btnFs = $("btnFs"), trustLink = $("trustLink");
   const preview = $("preview"), modeSel = $("modeSel"), inviteIn = $("inviteIn");
   const btnToggle = $("btnToggle"), btnTorch = $("btnTorch"), btnResetKey = $("btnResetKey"), logEl = $("log");
 
@@ -258,7 +427,7 @@
     if (!id) {
       const rand = new Uint8Array(6);
       crypto.getRandomValues(rand);
-      id = "iphone-web-" + Array.from(rand, (b) => b.toString(16).padStart(2, "0")).join("");
+      id = "taff-web-" + Array.from(rand, (b) => b.toString(16).padStart(2, "0")).join("");
       localStorage.setItem(DEVICE_ID_KEY, id);
     }
     return id;
@@ -339,9 +508,9 @@
   }
 
   function applyAnswerBitrateHint(sdp, bps) {
-    const safeBps = Math.max(1000000, Math.round(bps || 6000000));
+    const safeBps = Math.max(4000000, Math.round(bps || 8000000));
     const kbps = Math.round(safeBps / 1000);
-    const minKbps = Math.max(1500, Math.round(kbps * 0.5));
+    const minKbps = Math.max(3000, Math.round(kbps * 0.6));
     const maxKbps = Math.round(kbps * 1.5);
     const lines = sdp.split(/\r?\n/);
     const out = [];
@@ -464,6 +633,35 @@
     }
   }
 
+  const IS_IOS = /iPad|iPhone|iPod/i.test(navigator.userAgent || "") ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const CAPTURE_PIPE_NS = IS_IOS ? 45000000 : 30000000;
+
+  function emitEncodedFrameTime(ssrcIn, rtpTs) {
+    if (!running || !sessionId || currentGen === 0) return;
+    const ssrc = ssrcIn || fallbackSsrc;
+    if (!ssrc) return;
+    captureSeq += 1;
+    frameTimeCount += 1;
+    const encNs = nowNsNum();
+    const fps = Math.max(15, Math.min(120, lastCapFps || 30));
+    const expNs = Math.round((1e9 / fps) * 0.5);
+    const sensorNs = Math.max(0, encNs - expNs - CAPTURE_PIPE_NS);
+    sendEnvelope({
+      type: "frame_time",
+      ssrc: ssrc >>> 0,
+      rtp_timestamp: rtpTs >>> 0,
+      capture_seq: captureSeq,
+      sensor_ns: String(sensorNs),
+      exposure_ns: String(expNs),
+      encoder_output_ns: String(encNs),
+      timebase: "realtime"
+    }, currentGen);
+    if (frameTimeCount === 1 || frameTimeCount % 30 === 0) {
+      stMap.textContent = `Map ${frameTimeCount} · IMU ${imuRateHz}Hz`;
+    }
+  }
+
   function createTransformWorker() {
     const code = `
       self.addEventListener("rtctransform", (event) => {
@@ -503,33 +701,39 @@
     workerUrl = URL.createObjectURL(blob);
     const w = new Worker(workerUrl);
     w.onmessage = (ev) => {
-      if (!running || !sessionId || currentGen === 0) return;
       const d = ev.data;
-      const ssrc = d.ssrc || fallbackSsrc;
-      if (!ssrc) return;
-      captureSeq += 1;
-      frameTimeCount += 1;
-      const encNs = nowNsNum();
-      const fps = Math.max(15, Math.min(120, lastCapFps || 30));
-      const expNs = Math.round((1e9 / fps) * 0.5);
-      // Measured iOS Safari AVFoundation ISP + WebKit VideoTrack + VideoToolbox capture-to-encoder
-      // latency (~45 ms) so exposure midpoint aligns with true physical camera exposure.
-      const sensorNs = Math.max(0, encNs - expNs - 45000000);
-      sendEnvelope({
-        type: "frame_time",
-        ssrc: ssrc >>> 0,
-        rtp_timestamp: d.rtpTs >>> 0,
-        capture_seq: captureSeq,
-        sensor_ns: String(sensorNs),
-        exposure_ns: String(expNs),
-        encoder_output_ns: String(encNs),
-        timebase: "realtime"
-      }, currentGen);
-      if (frameTimeCount === 1 || frameTimeCount % 30 === 0) {
-        stMap.textContent = `Map ${frameTimeCount} · IMU ${imuRateHz}Hz`;
-      }
+      emitEncodedFrameTime(d.ssrc, d.rtpTs);
     };
     return w;
+  }
+
+  function attachLegacyEncodedStreams(sender) {
+    const streams = sender.createEncodedStreams();
+    const reader = streams.readable.getReader();
+    const writer = streams.writable.getWriter();
+    let lastPost = 0;
+    (async () => {
+      try {
+        while (true) {
+          const { value: frame, done } = await reader.read();
+          if (done) break;
+          const nowMs = performance.now();
+          let ssrc = 0;
+          let rtpTs = 0;
+          try {
+            const meta = frame.getMetadata ? frame.getMetadata() : null;
+            if (meta && typeof meta.synchronizationSource === "number") ssrc = meta.synchronizationSource >>> 0;
+            if (meta && typeof meta.rtpTimestamp === "number") rtpTs = meta.rtpTimestamp >>> 0;
+          } catch (_) {}
+          if (!rtpTs && typeof frame.timestamp === "number") rtpTs = frame.timestamp >>> 0;
+          if (nowMs - lastPost >= 4) {
+            lastPost = nowMs;
+            emitEncodedFrameTime(ssrc, rtpTs);
+          }
+          await writer.write(frame);
+        }
+      } catch (_) {}
+    })();
   }
 
   function flushImuQueue() {
@@ -565,8 +769,8 @@
       if (running && !imuTimer) imuTimer = setTimeout(flushImuQueue, 40);
     }).finally(() => {
       imuSending = false;
-      if (running && !imuTimer && imuQueue.length >= 3) flushImuQueue();
-      else if (running && !imuTimer && imuQueue.length > 0) imuTimer = setTimeout(flushImuQueue, 20);
+      if (running && !imuTimer && imuQueue.length >= 2) flushImuQueue();
+      else if (running && !imuTimer && imuQueue.length > 0) imuTimer = setTimeout(flushImuQueue, 12);
     });
   }
 
@@ -616,10 +820,10 @@
       if (!sessionId) return;
       if (imuQueue.length >= 24) imuQueue.splice(0, imuQueue.length - 16);
       imuQueue.push([now, gx, gy, gz, ax, ay, az]);
-      if (imuQueue.length >= 3) {
+      if (imuQueue.length >= 2) {
         flushImuQueue();
       } else if (!imuTimer) {
-        imuTimer = setTimeout(flushImuQueue, 20);
+        imuTimer = setTimeout(flushImuQueue, 12);
       }
     };
     window.addEventListener("devicemotion", imuListener, { passive: true });
@@ -738,11 +942,11 @@
     try {
       torchOn = !torchOn;
       await track.applyConstraints({ advanced: [{ torch: torchOn }] });
-      btnTorch.textContent = torchOn ? "Torch: On" : "Torch: Off";
+      btnTorch.textContent = torchOn ? "TORCH: ON" : "TORCH: OFF";
     } catch (e) {
       torchOn = false;
-      btnTorch.textContent = "Torch: N/A";
-      log("Torch unsupported by Safari on this track.");
+      btnTorch.textContent = "TORCH: N/A";
+      log("Torch unsupported by this browser on this camera track.");
     }
   }
 
@@ -752,7 +956,7 @@
     sendEnvelope({
       type: "caps",
       lenses: [{
-        id: "iphone-rear-wide",
+        id: "rear-wide",
         facing: "back",
         active_array: { width: 4032, height: 3024 },
         sensor_orientation: 0,
@@ -774,7 +978,7 @@
         bitrate_max_bps: 12000000,
         sizes: [{ size: { width: w, height: h }, max_fps: fps }]
       }],
-      capability_revision: `ios-safari-${w}x${h}@${fps}`
+      capability_revision: `web-rtc-${w}x${h}@${fps}`
     }, 0);
     log(`Sent caps (${w}x${h}@${fps} VideoToolbox.H264)`);
   }
@@ -798,11 +1002,11 @@
     frameTimeCount = 0;
     const w = lastCapWidth, h = lastCapHeight, fps = Math.max(15, lastCapFps);
     const crop = computeCrop(w, h);
-    const geometryId = computeGeometryId(msg.lens_id || "iphone-rear-wide", crop, w, h);
+    const geometryId = computeGeometryId(msg.lens_id || "rear-wide", crop, w, h);
 
     sendEnvelope({
       type: "configured",
-      lens_id: msg.lens_id || "iphone-rear-wide",
+      lens_id: msg.lens_id || "rear-wide",
       size: { width: w, height: h },
       fps: { min: fps, max: fps },
       crop,
@@ -824,10 +1028,15 @@
     }
 
     cleanupPeer();
+    const useLegacyInsertable = typeof RTCRtpScriptTransform === "undefined" &&
+      typeof RTCRtpSender !== "undefined" &&
+      typeof RTCRtpSender.prototype.createEncodedStreams === "function";
     try {
-      pc = new RTCPeerConnection({ iceServers: [], enableCpuOveruseDetection: false });
+      const pcCfg = { iceServers: [], enableCpuOveruseDetection: false };
+      if (useLegacyInsertable) pcCfg.encodedInsertableStreams = true;
+      pc = new RTCPeerConnection(pcCfg);
     } catch (_) {
-      pc = new RTCPeerConnection({ iceServers: [] });
+      pc = new RTCPeerConnection(useLegacyInsertable ? { iceServers: [], encodedInsertableStreams: true } : { iceServers: [] });
     }
     pc.oniceconnectionstatechange = () => {
       if (!pc) return;
@@ -872,9 +1081,19 @@
         stMap.textContent = "Unmapped (no transform)";
         log("RTCRtpScriptTransform unavailable: " + e.message);
       }
+    } else if (typeof senderRef.createEncodedStreams === "function") {
+      try {
+        attachLegacyEncodedStreams(senderRef);
+        transformActive = true;
+        stMap.textContent = "InsertableStreams ready";
+        log("createEncodedStreams attached (exact Android/Chrome RTP frame timing enabled)");
+      } catch (e) {
+        stMap.textContent = "Unmapped (fallback)";
+        log("createEncodedStreams unavailable: " + e.message);
+      }
     } else {
-      stMap.textContent = "Unmapped (older iOS)";
-      log("Warning: RTCRtpScriptTransform not supported on this iOS version.");
+      stMap.textContent = "Unmapped (browser)";
+      log("Note: Encoded RTP transform unsupported on this browser; using host arrival clock.");
     }
 
     const offer = await pc.createOffer();
@@ -898,14 +1117,16 @@
       }, 600);
     }
 
-    // Prioritize smooth low-latency frame pacing over keyframe stalls on both iOS and Android Chrome.
+    // Lock native capture resolution (`maintain-resolution`) with generous LAN bitrate ceiling
+    // so fast gimbal pans never trigger mid-run WebRTC downscales (e.g. 1280x720 -> 904x508)
+    // that reset GStreamer/tracker state on iOS Safari or Android Chrome.
     try {
       const params = senderRef.getParameters();
       if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
       params.encodings[0].scaleResolutionDownBy = 1.0;
-      params.encodings[0].maxBitrate = currentBitrate;
+      params.encodings[0].maxBitrate = Math.max(currentBitrate, 8000000);
       params.encodings[0].maxFramerate = fps;
-      params.degradationPreference = "maintain-framerate";
+      params.degradationPreference = "maintain-resolution";
       await senderRef.setParameters(params);
     } catch (_) {}
 
@@ -1058,6 +1279,7 @@
         const fps = typeof msg.delivered_fps === "number" ? msg.delivered_fps.toFixed(1) : "--";
         const jit = msg.jitter_ns ? (Number(msg.jitter_ns) / 1e6).toFixed(1) : "0.0";
         stFps.textContent = `${fps} fps (${jit}ms jit)`;
+        hudMini.textContent = `${lastCapWidth}x${lastCapHeight} · ${fps} FPS · IMU ${imuRateHz}HZ`;
         break;
       }
       case "request_idr":
@@ -1091,11 +1313,18 @@
           continue;
         }
         const list = await r.json();
-        if (Array.isArray(list)) {
+        let hadMsgs = false;
+        if (Array.isArray(list) && list.length > 0) {
+          hadMsgs = true;
           for (const msg of list) {
             await handleServerMessage(msg);
             if (!running) return;
           }
+        }
+        // Once WebRTC ICE is established, leave the HTTPS keep-alive pool ~88% idle
+        // between server pings (1 Hz) so binary `/rtc/imu` POSTs stream unblocked at 30-60 Hz.
+        if (!hadMsgs && pc && (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed")) {
+          await new Promise((res) => setTimeout(res, 100));
         }
       } catch (e) {
         if (!running) return;
@@ -1105,14 +1334,34 @@
     }
   }
 
+  function enterFullscreenBestEffort() {
+    const el = document.documentElement;
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (req && !document.fullscreenElement && !document.webkitFullscreenElement) {
+      try { const p = req.call(el); if (p && p.catch) p.catch(() => {}); } catch (_) {}
+    }
+  }
+
+  function toggleFullscreen() {
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      const ex = document.exitFullscreen || document.webkitExitFullscreen;
+      if (ex) { try { ex.call(document); } catch (_) {} }
+    } else {
+      enterFullscreenBestEffort();
+    }
+  }
+
   async function start() {
     if (running) return;
     running = true;
+    document.body.classList.add("live");
+    drawer.classList.remove("open");
+    enterFullscreenBestEffort();
     sendQueue = [];
     sendFlushing = false;
-    btnToggle.textContent = "Stop Tracking Camera";
+    btnToggle.textContent = "STOP TRACKING CAMERA";
     btnToggle.className = "btn-stop";
-    setStatus("Starting...", "warn");
+    setStatus("STARTING...", "warn");
     try {
       // Request motion/gyro permission inside the click user-gesture (required on iOS Safari; auto on Android Chrome).
       await startImuStream();
@@ -1136,6 +1385,7 @@
   function stop(keepStatus = false) {
     const oldSid = sessionId;
     running = false;
+    document.body.classList.remove("live");
     sessionId = "";
     sendQueue = [];
     if (sendTimer) { clearTimeout(sendTimer); sendTimer = null; }
@@ -1153,16 +1403,24 @@
     }
     if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
     torchOn = false;
-    btnTorch.textContent = "Torch: Off";
-    btnToggle.textContent = "Start Tracking Camera";
+    btnTorch.textContent = "TORCH: OFF";
+    btnToggle.textContent = "START TRACKING CAMERA";
     btnToggle.className = "btn-go";
-    if (!keepStatus) setStatus("Idle", "");
+    if (!keepStatus) setStatus("IDLE", "");
+    hudMini.textContent = "ANY PHONE // FULLSCREEN CAM";
     stIce.textContent = "--";
   }
 
+  if (IS_IOS && trustLink) {
+    trustLink.href = "/taff-ca.mobileconfig";
+    trustLink.textContent = "REMOVE HTTPS WARNING (INSTALL iOS TRUST PROFILE)";
+  }
   btnToggle.addEventListener("click", () => (running ? stop(false) : start()));
   btnTorch.addEventListener("click", toggleTorch);
   btnResetKey.addEventListener("click", resetKeyPair);
+  btnFs.addEventListener("click", toggleFullscreen);
+  btnCfg.addEventListener("click", () => drawer.classList.toggle("open"));
+  btnCloseDrawer.addEventListener("click", () => drawer.classList.remove("open"));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && running && !wakeLock) requestWakeLock();
   });

@@ -17,10 +17,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use mio::{Events, Interest, Poll, Token, Waker};
-use rcgen::{date_time_ymd, CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+use rcgen::{
+    date_time_ymd, BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+};
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -108,11 +111,14 @@ const MAX_HTTP_HEAD_BYTES: usize = 8192;
 /// (browsers open parallel GET /, /favicon.ico, POST /rtc/send, GET /rtc/poll keep-alive sockets).
 const WEB_MAX_UNAUTH_PER_IP: usize = 8;
 /// Long-poll wait for outbound signalling messages over HTTPS fetch.
-const WEB_POLL_TIMEOUT: Duration = Duration::from_millis(300);
+/// Kept short (15 ms) so iOS Safari HTTP/1.1 connection pools never stall concurrent `/rtc/imu` POSTs.
+const WEB_POLL_TIMEOUT: Duration = Duration::from_millis(15);
 /// Idle keep-alive timeout for browser HTTPS connections.
 const WEB_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Version of the persisted TLS identity JSON document.
 const IDENTITY_FILE_VERSION: u64 = 1;
+/// Version of the CA-backed browser TLS identity JSON document.
+const WEB_IDENTITY_FILE_VERSION: u64 = 2;
 
 /// Current wall-clock time as Unix nanoseconds (saturating to `i64::MAX`).
 pub fn unix_now_ns() -> i64 {
@@ -1510,12 +1516,179 @@ struct IdentityWire {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WebCaWire {
+    v: u64,
+    not_before_day: i64,
+    not_after_day: i64,
+    cert_der: String,
+    key_pkcs8: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WebIdentityWire {
     v: u64,
     lan_ip: String,
     expires_day: i64,
     cert_der: String,
+    ca_cert_der: String,
     key_pkcs8: String,
+}
+
+fn build_local_ca_params(not_before_day: i64, not_after_day: i64) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.distinguished_name.push(DnType::CommonName, "TAFF Local Camera CA");
+    params.distinguished_name.push(DnType::OrganizationName, "TAFF Tracker");
+    let (y1, m1, d1) = civil_from_days(not_before_day);
+    let (y2, m2, d2) = civil_from_days(not_after_day);
+    params.not_before = date_time_ymd(y1, m1, d1);
+    params.not_after = date_time_ymd(y2, m2, d2);
+    params
+}
+
+fn generate_local_ca() -> Result<(rcgen::Certificate, KeyPair, Vec<u8>, i64, i64), SignallingError> {
+    let ca_key =
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|_| SignallingError::CertGenerationFailed)?;
+    let today = (unix_now_ns() / (SECS_PER_DAY * 1_000_000_000)).max(0);
+    let nb = today.saturating_sub(1);
+    let na = today.saturating_add(CERT_VALIDITY_DAYS);
+    let params = build_local_ca_params(nb, na);
+    let ca_cert = params.self_signed(&ca_key).map_err(|_| SignallingError::CertGenerationFailed)?;
+    let ca_der = ca_cert.der().to_vec();
+    Ok((ca_cert, ca_key, ca_der, nb, na))
+}
+
+fn load_or_create_local_ca(
+    ca_path: &Path,
+    reset: bool,
+) -> anyhow::Result<(rcgen::Certificate, KeyPair, Vec<u8>)> {
+    let today = (unix_now_ns() / (SECS_PER_DAY * 1_000_000_000)).max(0);
+    if !reset {
+        if let Ok(f) = File::open(ca_path) {
+            let mut raw = Vec::new();
+            if f.take(MAX_IDENTITY_BYTES as u64 + 1).read_to_end(&mut raw).is_ok()
+                && raw.len() <= MAX_IDENTITY_BYTES
+            {
+                if let Ok(wire) = serde_json::from_slice::<WebCaWire>(&raw) {
+                    if wire.v == 1 && wire.not_after_day >= today + 30 {
+                        if let (Some(cert_der), Some(key_pkcs8)) = (
+                            decode_b64url_bounded(&wire.cert_der, MAX_IDENTITY_BYTES),
+                            decode_b64url_bounded(&wire.key_pkcs8, MAX_IDENTITY_BYTES),
+                        ) {
+                            let pk = PrivatePkcs8KeyDer::from(key_pkcs8);
+                            if let Ok(ca_key) = KeyPair::from_pkcs8_der_and_sign_algo(&pk, &PKCS_ECDSA_P256_SHA256)
+                            {
+                                let params = build_local_ca_params(wire.not_before_day, wire.not_after_day);
+                                if let Ok(ca_cert) = params.self_signed(&ca_key) {
+                                    return Ok((ca_cert, ca_key, cert_der));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (ca_cert, ca_key, ca_der, nb, na) = generate_local_ca()?;
+    let wire = WebCaWire {
+        v: 1,
+        not_before_day: nb,
+        not_after_day: na,
+        cert_der: URL_SAFE_NO_PAD.encode(&ca_der),
+        key_pkcs8: URL_SAFE_NO_PAD.encode(ca_key.serialize_der()),
+    };
+    let json = serde_json::to_string(&wire).map_err(|_| SignallingError::IdentityMalformed)?;
+    write_private_file(ca_path, json.as_bytes()).context("saving the TAFF local Root CA")?;
+    Ok((ca_cert, ca_key, ca_der))
+}
+
+fn new_ca_signed_web_leaf(
+    lan_ip: Ipv4Addr,
+    ca_cert: &rcgen::Certificate,
+    ca_key: &KeyPair,
+) -> Result<(Vec<u8>, Vec<u8>, i64), SignallingError> {
+    let leaf_key =
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|_| SignallingError::CertGenerationFailed)?;
+    let sans = vec!["taff-tracker.local".to_string(), "localhost".to_string(), lan_ip.to_string()];
+    let mut params = CertificateParams::new(sans).map_err(|_| SignallingError::CertGenerationFailed)?;
+    params.is_ca = IsCa::NoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.distinguished_name.push(DnType::CommonName, format!("TAFF Camera ({lan_ip})"));
+    params.distinguished_name.push(DnType::OrganizationName, "TAFF Tracker");
+    let today = (unix_now_ns() / (SECS_PER_DAY * 1_000_000_000)).max(0);
+    let expires_day = today.saturating_add(WEB_CERT_VALIDITY_DAYS);
+    let (y1, m1, d1) = civil_from_days(today.saturating_sub(1));
+    let (y2, m2, d2) = civil_from_days(expires_day);
+    params.not_before = date_time_ymd(y1, m1, d1);
+    params.not_after = date_time_ymd(y2, m2, d2);
+    let cert =
+        params.signed_by(&leaf_key, ca_cert, ca_key).map_err(|_| SignallingError::CertGenerationFailed)?;
+    Ok((cert.der().to_vec(), leaf_key.serialize_der(), expires_day))
+}
+
+/// Builds a standard Apple Configuration Profile (`.mobileconfig`) containing the local
+/// Root CA DER certificate so iOS/iPadOS devices can install & trust it with one tap.
+pub fn build_apple_mobileconfig(ca_der: &[u8]) -> Vec<u8> {
+    let b64 = STANDARD.encode(ca_der);
+    let mut wrapped = String::with_capacity(b64.len() + b64.len() / 64 + 8);
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            wrapped.push_str("\t\t\t\t");
+            wrapped.push_str(s);
+            wrapped.push('\n');
+        }
+    }
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \t<key>PayloadContent</key>\n\
+         \t<array>\n\
+         \t\t<dict>\n\
+         \t\t\t<key>PayloadCertificateFileName</key>\n\
+         \t\t\t<string>TAFF-Local-CA.cer</string>\n\
+         \t\t\t<key>PayloadContent</key>\n\
+         \t\t\t<data>\n\
+         {wrapped}\
+         \t\t\t</data>\n\
+         \t\t\t<key>PayloadDescription</key>\n\
+         \t\t\t<string>Local LAN Root CA for TAFF Vision Tracker camera HTTPS (no cloud traffic).</string>\n\
+         \t\t\t<key>PayloadDisplayName</key>\n\
+         \t\t\t<string>TAFF Local Camera CA</string>\n\
+         \t\t\t<key>PayloadIdentifier</key>\n\
+         \t\t\t<string>local.taff.tracker.ca.root</string>\n\
+         \t\t\t<key>PayloadType</key>\n\
+         \t\t\t<string>com.apple.security.root</string>\n\
+         \t\t\t<key>PayloadUUID</key>\n\
+         \t\t\t<string>7A4F01CA-10CA-4E01-9A00-000000000001</string>\n\
+         \t\t\t<key>PayloadVersion</key>\n\
+         \t\t\t<integer>1</integer>\n\
+         \t\t</dict>\n\
+         \t</array>\n\
+         \t<key>PayloadDescription</key>\n\
+         \t<string>Removes HTTPS browser warnings when connecting any phone to your local TAFF PC on Wi-Fi.</string>\n\
+         \t<key>PayloadDisplayName</key>\n\
+         \t<string>TAFF Local Camera Trust</string>\n\
+         \t<key>PayloadIdentifier</key>\n\
+         \t<string>local.taff.tracker.profile</string>\n\
+         \t<key>PayloadOrganization</key>\n\
+         \t<string>TAFF Tracker (Local LAN)</string>\n\
+         \t<key>PayloadRemovalDisallowed</key>\n\
+         \t<false/>\n\
+         \t<key>PayloadType</key>\n\
+         \t<string>Configuration</string>\n\
+         \t<key>PayloadUUID</key>\n\
+         \t<string>7A4F01CA-10CA-4E01-9A00-000000000002</string>\n\
+         \t<key>PayloadVersion</key>\n\
+         \t<integer>1</integer>\n\
+         </dict>\n\
+         </plist>\n"
+    );
+    xml.into_bytes()
 }
 
 /// A fresh self-signed P-256 certificate (DER) and its private key (PKCS#8 DER).
@@ -1541,9 +1714,10 @@ fn new_self_signed() -> Result<(Vec<u8>, Vec<u8>), SignallingError> {
     Ok((cert, key))
 }
 
-/// Self-signed ECDSA P-256 TLS identity generated locally for `SignallingServer`.
+/// Self-signed or local-CA-signed ECDSA P-256 TLS identity generated locally for `SignallingServer`.
 pub struct ServerIdentity {
     cert_der: Vec<u8>,
+    ca_cert_der: Option<Vec<u8>>,
     cert_sha256: [u8; HASH_LEN],
     tls_config: Arc<ServerConfig>,
 }
@@ -1553,6 +1727,7 @@ impl fmt::Debug for ServerIdentity {
         f.debug_struct("ServerIdentity")
             .field("cert_sha256", &"<redacted>")
             .field("der_len", &self.cert_der.len())
+            .field("has_ca", &self.ca_cert_der.is_some())
             .finish()
     }
 }
@@ -1563,17 +1738,16 @@ impl ServerIdentity {
         Self::from_der(cert_der, key_pkcs8)
     }
 
-    /// Generates an iOS-Safari-compliant 365-day P-256 certificate whose SAN includes `lan_ip`.
+    /// Generates an ephemeral CA-backed 365-day P-256 certificate whose SAN includes `lan_ip`.
     pub fn generate_for_web(lan_ip: Ipv4Addr) -> Result<Self, SignallingError> {
-        let (cert_der, key_pkcs8, _) = new_self_signed_with(
-            vec!["taff-tracker.local".to_string(), lan_ip.to_string()],
-            WEB_CERT_VALIDITY_DAYS,
-        )?;
-        Self::from_der(cert_der, key_pkcs8)
+        let (ca_cert, ca_key, ca_der, _, _) = generate_local_ca()?;
+        let (cert_der, key_pkcs8, _) = new_ca_signed_web_leaf(lan_ip, &ca_cert, &ca_key)?;
+        Self::from_der_chain(cert_der, Some(ca_der), key_pkcs8)
     }
 
-    /// Loads or creates the browser-mode TLS identity (separate from Android's `identity.json`).
-    /// Regenerates automatically if the LAN IP changed or fewer than 30 days of validity remain.
+    /// Loads or creates the browser-mode TLS identity signed by a persistent local Root CA
+    /// (`taff-local-ca.json` in the same directory). Once a phone trusts the local Root CA once,
+    /// browser warnings disappear permanently across IP changes and 365-day leaf renewals.
     pub fn load_or_create_for_web(
         path: &Path,
         lan_ip: Ipv4Addr,
@@ -1585,18 +1759,18 @@ impl ServerIdentity {
                 return Ok((identity, false));
             }
         }
-        let (cert_der, key_pkcs8, expires_day) = new_self_signed_with(
-            vec!["taff-tracker.local".to_string(), lan_ip.to_string()],
-            WEB_CERT_VALIDITY_DAYS,
-        )?;
+        let ca_path = path.with_file_name("taff-local-ca.json");
+        let (ca_cert, ca_key, ca_der) = load_or_create_local_ca(&ca_path, reset)?;
+        let (cert_der, key_pkcs8, expires_day) = new_ca_signed_web_leaf(lan_ip, &ca_cert, &ca_key)?;
         let wire = WebIdentityWire {
-            v: IDENTITY_FILE_VERSION,
+            v: WEB_IDENTITY_FILE_VERSION,
             lan_ip: lan_ip.to_string(),
             expires_day,
             cert_der: URL_SAFE_NO_PAD.encode(&cert_der),
+            ca_cert_der: URL_SAFE_NO_PAD.encode(&ca_der),
             key_pkcs8: URL_SAFE_NO_PAD.encode(&key_pkcs8),
         };
-        let identity = Self::from_der(cert_der, key_pkcs8)?;
+        let identity = Self::from_der_chain(cert_der, Some(ca_der), key_pkcs8)?;
         let json = serde_json::to_string(&wire).map_err(|_| SignallingError::IdentityMalformed)?;
         write_private_file(path, json.as_bytes()).context("saving the web TLS identity")?;
         Ok((identity, true))
@@ -1615,7 +1789,7 @@ impl ServerIdentity {
         let Ok(wire) = serde_json::from_slice::<WebIdentityWire>(&raw) else {
             return Ok(None);
         };
-        if wire.v != IDENTITY_FILE_VERSION
+        if wire.v != WEB_IDENTITY_FILE_VERSION
             || wire.lan_ip != lan_ip.to_string()
             || wire.expires_day < min_expires_day
         {
@@ -1624,10 +1798,13 @@ impl ServerIdentity {
         let Some(cert_der) = decode_b64url_bounded(&wire.cert_der, MAX_IDENTITY_BYTES) else {
             return Ok(None);
         };
+        let Some(ca_cert_der) = decode_b64url_bounded(&wire.ca_cert_der, MAX_IDENTITY_BYTES) else {
+            return Ok(None);
+        };
         let Some(key_pkcs8) = decode_b64url_bounded(&wire.key_pkcs8, MAX_IDENTITY_BYTES) else {
             return Ok(None);
         };
-        Ok(Some(Self::from_der(cert_der, key_pkcs8)?))
+        Ok(Some(Self::from_der_chain(cert_der, Some(ca_cert_der), key_pkcs8)?))
     }
 
     /// Loads the identity kept at `path`, or creates it when the file is missing or `reset` is set.
@@ -1681,26 +1858,39 @@ impl ServerIdentity {
 
     /// rustls refuses a key that does not belong to the certificate.
     fn from_der(cert_der: Vec<u8>, key_pkcs8: Vec<u8>) -> Result<Self, SignallingError> {
+        Self::from_der_chain(cert_der, None, key_pkcs8)
+    }
+
+    fn from_der_chain(
+        cert_der: Vec<u8>,
+        ca_cert_der: Option<Vec<u8>>,
+        key_pkcs8: Vec<u8>,
+    ) -> Result<Self, SignallingError> {
         let cert_sha256 = sha256(&cert_der);
         let provider = ring_crypto_provider();
+        let mut chain = vec![CertificateDer::from(cert_der.clone())];
+        if let Some(ca) = &ca_cert_der {
+            chain.push(CertificateDer::from(ca.clone()));
+        }
         // TLS 1.2 stays enabled for Android API 26-27 compatibility; ring TLS 1.2 suites are AEAD+PFS only.
         let tls_config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|_| SignallingError::TlsConfigFailed)?
             .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert_der.clone())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8)),
-            )
+            .with_single_cert(chain, PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8)))
             .map_err(|e| match e {
                 rustls::Error::InconsistentKeys(_) => SignallingError::IdentityKeyMismatch,
                 _ => SignallingError::TlsConfigFailed,
             })?;
-        Ok(Self { cert_der, cert_sha256, tls_config: Arc::new(tls_config) })
+        Ok(Self { cert_der, ca_cert_der, cert_sha256, tls_config: Arc::new(tls_config) })
     }
 
     pub fn cert_der(&self) -> &[u8] {
         &self.cert_der
+    }
+
+    pub fn ca_cert_der(&self) -> Option<&[u8]> {
+        self.ca_cert_der.as_deref()
     }
 
     pub fn cert_sha256(&self) -> &[u8; HASH_LEN] {
@@ -1980,11 +2170,13 @@ impl SignallingServer {
         let max_per_ip = if web_html.is_some() { WEB_MAX_UNAUTH_PER_IP } else { MAX_UNAUTH_PER_IP };
         let budget = Arc::new(Mutex::new(ConnectionBudget::new(max_per_ip)));
         let tls_config = identity.tls_config();
+        let ca_cert_der = identity.ca_cert_der().map(|b| b.to_vec());
         let stop_clone = Arc::clone(&stop);
         let budget_clone = Arc::clone(&budget);
 
-        let web_hub =
-            web_html.as_ref().map(|_| Arc::new(Mutex::new(WebSessionHub { imu_tx, ..Default::default() })));
+        let web_hub = web_html
+            .as_ref()
+            .map(|_| Arc::new(Mutex::new(WebSessionHub { imu_tx, ca_cert_der, ..Default::default() })));
 
         let listener_thread = thread::Builder::new()
             .name("phone-rtc-wss".to_string())
@@ -2039,6 +2231,139 @@ impl Drop for SignallingServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Spawns a LAN-only plain-HTTP trust helper on `addr:trust_port` so any phone can install
+/// the persistent local `TAFF Local Camera CA` with ZERO scary HTTPS browser warning first,
+/// then jump directly into `https://<addr>:<https_port>/?invite=...` with a green padlock forever.
+pub fn spawn_trust_http_server(
+    addr: Ipv4Addr,
+    trust_port: u16,
+    https_port: u16,
+    policy: LanPolicy,
+    ca_cert_der: Vec<u8>,
+    invite_token: Option<String>,
+    stop: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    if trust_port == 0 || check_policy_addr(addr, &policy).is_err() {
+        return None;
+    }
+    let listener = TcpListener::bind(SocketAddrV4::new(addr, trust_port)).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    let mobileconfig = Arc::new(build_apple_mobileconfig(&ca_cert_der));
+    let ca_der = Arc::new(ca_cert_der);
+    let cam_url = match invite_token {
+        Some(inv) if !inv.is_empty() => format!("https://{addr}:{https_port}/?invite={inv}"),
+        _ => format!("https://{addr}:{https_port}/"),
+    };
+    let page_html = Arc::new(
+        format!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
+             <meta name=\"theme-color\" content=\"#0a0b0d\"><title>TAFF-01 TRUST SETUP</title>\
+             <style>*{{box-sizing:border-box;margin:0;padding:0}}\
+             body{{min-height:100dvh;background:#0a0b0d;color:#f4f5f7;font-family:system-ui,-apple-system,sans-serif;\
+             display:flex;align-items:center;justify-content:center;padding:20px;-webkit-font-smoothing:antialiased}}\
+             .card{{width:100%;max-width:440px;background:#111318;border:1px solid rgba(255,255,255,.14);padding:22px}}\
+             .k{{font-family:ui-monospace,monospace;font-size:10px;letter-spacing:.14em;color:#8e95a3;text-transform:uppercase}}\
+             h1{{font-size:20px;font-weight:700;letter-spacing:-.02em;margin:6px 0 10px}}\
+             p{{font-size:13.5px;line-height:1.48;color:#c5cbd6;margin-bottom:14px}}\
+             .btn{{display:block;width:100%;padding:14px 16px;text-align:center;text-decoration:none;font-weight:700;\
+             font-size:13px;letter-spacing:.08em;text-transform:uppercase;border:1px solid transparent;margin-bottom:10px}}\
+             .btn-p{{background:#f4f5f7;color:#0a0b0d}}\
+             .btn-g{{background:#16a34a;color:#041108}}\
+             .btn-s{{background:transparent;color:#f4f5f7;border-color:rgba(255,255,255,.22)}}\
+             ol{{padding-left:18px;font-size:12.5px;line-height:1.55;color:#aeb6c4;margin:8px 0 16px}}\
+             li{{margin-bottom:4px}}strong{{color:#f4f5f7}}\
+             .sep{{height:1px;background:rgba(255,255,255,.1);margin:14px 0}}\
+             </style></head><body><main class=\"card\">\
+             <div class=\"k\">TAFF-01 // 1-TIME LAN CERTIFICATE</div>\
+             <h1>REMOVE HTTPS WARNING FOREVER</h1>\
+             <p>Install this local-only certificate once on your phone. Zero cloud traffic — removes the red browser warning permanently on Wi-Fi.</p>\
+             <a id=\"dl\" class=\"btn btn-p\" href=\"/taff-ca.crt\">1. INSTALL TAFF TRUST CERTIFICATE</a>\
+             <ol id=\"steps\"></ol>\
+             <div class=\"sep\"></div>\
+             <a class=\"btn btn-g\" href=\"{cam_url}\">2. OPEN FULL-SCREEN CAMERA</a>\
+             <a class=\"btn btn-s\" href=\"/taff-ca.mobileconfig\">iOS PROFILE (.MOBILECONFIG)</a>\
+             <a class=\"btn btn-s\" href=\"/taff-ca.crt\">ANDROID / DESKTOP CERT (.CRT)</a>\
+             <script>\
+             const isIOS=/iPad|iPhone|iPod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);\
+             const dl=document.getElementById('dl'), st=document.getElementById('steps');\
+             if(isIOS){{dl.href='/taff-ca.mobileconfig';dl.textContent='1. INSTALL APPLE TRUST PROFILE';\
+             st.innerHTML='<li>Tap <strong>Allow</strong> when Safari downloads the profile.</li>\
+             <li>Open <strong>Settings → Profile Downloaded → Install</strong>.</li>\
+             <li>Open <strong>Settings → General → About → Certificate Trust Settings</strong> and toggle <strong>TAFF Local Camera CA</strong> ON.</li>\
+             <li>Come back and tap <strong>OPEN FULL-SCREEN CAMERA</strong> — green padlock forever.</li>';}}\
+             else{{dl.href='/taff-ca.crt';dl.textContent='1. DOWNLOAD ANDROID CA CERTIFICATE';\
+             st.innerHTML='<li>Tap button above to download <strong>TAFF-Local-CA.crt</strong>.</li>\
+             <li>Open <strong>Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate</strong> and pick the file.</li>\
+             <li>Come back and tap <strong>OPEN FULL-SCREEN CAMERA</strong> — zero red warning forever.</li>';}}\
+             </script></main></body></html>"
+        )
+        .into_bytes(),
+    );
+
+    thread::Builder::new()
+        .name("phone-rtc-trust-http".to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, peer)) => {
+                        if peer_ipv4_allowed(peer, &policy).is_none() {
+                            drop(stream);
+                            continue;
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            continue;
+                        }
+                        let req_line = std::str::from_utf8(&buf[..n])
+                            .ok()
+                            .and_then(|s| s.lines().next())
+                            .unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let target = parts.next().unwrap_or("");
+                        let path = target.split_once('?').map_or(target, |(p, _)| p);
+                        let (status, ctype, extra_hdr, body): (&str, &str, &str, &[u8]) =
+                            match (method, path) {
+                                ("GET", "/" | "/trust" | "/index.html") => (
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    "",
+                                    page_html.as_slice(),
+                                ),
+                                ("GET", "/taff-ca.mobileconfig") => (
+                                    "200 OK",
+                                    "application/x-apple-aspen-config",
+                                    "Content-Disposition: attachment; filename=\"TAFF-Local-CA.mobileconfig\"\r\n",
+                                    mobileconfig.as_slice(),
+                                ),
+                                ("GET", "/taff-ca.crt") => (
+                                    "200 OK",
+                                    "application/x-x509-ca-cert",
+                                    "Content-Disposition: attachment; filename=\"TAFF-Local-CA.crt\"\r\n",
+                                    ca_der.as_slice(),
+                                ),
+                                _ => ("404 Not Found", "text/plain", "", b"not found"),
+                            };
+                        let hdr = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{extra_hdr}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(POLL_INTERVAL),
+                    Err(_) => thread::sleep(POLL_INTERVAL),
+                }
+            }
+        })
+        .ok()
 }
 
 fn peer_ipv4_allowed(peer: SocketAddr, policy: &LanPolicy) -> Option<Ipv4Addr> {
@@ -2225,6 +2550,7 @@ struct WebSessionHub {
     pending: BTreeMap<String, WebPendingEntry>,
     active: BTreeMap<String, Arc<Mutex<WebActiveSession>>>,
     imu_tx: Option<mpsc::SyncSender<WebImuSample>>,
+    ca_cert_der: Option<Vec<u8>>,
 }
 
 impl WebSessionHub {
@@ -2489,6 +2815,55 @@ fn serve_web_http_loop(
                 stop,
                 req_deadline,
             ),
+            ("GET", "/taff-ca.crt") => {
+                let ca_bytes = hub.lock().ok().and_then(|h| h.ca_cert_der.clone());
+                match ca_bytes {
+                    Some(der) => write_http_response(
+                        stream,
+                        "200 OK",
+                        "application/x-x509-ca-cert",
+                        &der,
+                        keep_alive,
+                        stop,
+                        req_deadline,
+                    ),
+                    None => write_http_response(
+                        stream,
+                        "404 Not Found",
+                        "text/plain",
+                        b"no local CA",
+                        keep_alive,
+                        stop,
+                        req_deadline,
+                    ),
+                }
+            }
+            ("GET", "/taff-ca.mobileconfig") => {
+                let ca_bytes = hub.lock().ok().and_then(|h| h.ca_cert_der.clone());
+                match ca_bytes {
+                    Some(der) => {
+                        let profile = build_apple_mobileconfig(&der);
+                        write_http_response(
+                            stream,
+                            "200 OK",
+                            "application/x-apple-aspen-config",
+                            &profile,
+                            keep_alive,
+                            stop,
+                            req_deadline,
+                        )
+                    }
+                    None => write_http_response(
+                        stream,
+                        "404 Not Found",
+                        "text/plain",
+                        b"no local CA",
+                        keep_alive,
+                        stop,
+                        req_deadline,
+                    ),
+                }
+            }
             ("POST", "/rtc/open") => {
                 let resp = (|| -> Option<String> {
                     let sid_raw = random_bytes::<SESSION_ID_RANDOM_LEN>().ok()?;
@@ -3565,6 +3940,7 @@ pub(super) mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let id_clone = ServerIdentity {
             cert_der: tls_id.cert_der().to_vec(),
+            ca_cert_der: tls_id.ca_cert_der().map(|b| b.to_vec()),
             cert_sha256: *tls_id.cert_sha256(),
             tls_config: tls_id.tls_config(),
         };

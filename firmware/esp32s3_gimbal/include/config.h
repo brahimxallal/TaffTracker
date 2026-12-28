@@ -24,10 +24,26 @@ _Static_assert(PIN_RELAY != PIN_SERVO_PAN && PIN_RELAY != PIN_SERVO_TILT &&
 #define RELAY_MAX_PULSE_US TAFFF_RELAY_MAX_PULSE_US
 _Static_assert(RELAY_MAX_PULSE_US > 0, "relay maximum pulse must be positive");
 
-/* ── Hardware MCPWM Servo Timing (Exact 1 µs resolution @ 50 Hz) ──────── */
-#define MCPWM_TIMEBASE_RES_HZ   1000000UL   /* 1 MHz -> 1 tick == 1.000 µs exact  */
-#define SERVO_FREQ_HZ           50UL
-#define SERVO_PERIOD_US         20000UL     /* 20,000 ticks == 50.000 Hz exact    */
+/* ── Hardware MCPWM Servo Timing (3.0 MHz = 0.333 us res @ 60 Hz) ─────── */
+/* ESP32-S3 16-bit MCPWM timer (max 65,535 ticks):
+ *   3,000,000 Hz / 60 Hz = 50,000 ticks exact -> 333.3 ns (0.030 deg) resolution!
+ *   60 Hz (16.667 ms) locks 1:1 with 60 FPS WebRTC camera (zero 10 Hz beat jitter)
+ *   while staying well inside MG996R thermal limits (digital + AA5188/KC5188 10-30 ms).
+ *   Pan (Timer 0, 0 deg) & Tilt (Timer 1, 180 deg) are hardware phase-interleaved
+ *   to cut peak simultaneous 6.00 V servo inrush current in half (5 A -> 2.5 A). */
+#ifndef TAFFF_SERVO_FREQ_HZ
+#define TAFFF_SERVO_FREQ_HZ     60UL
+#endif
+#define MCPWM_TIMEBASE_RES_HZ   3000000UL   /* 3 MHz -> 3 ticks/us == 0.333 us exact */
+#define MCPWM_TICKS_PER_US      3UL
+#define SERVO_FREQ_HZ           TAFFF_SERVO_FREQ_HZ
+#define SERVO_PERIOD_TICKS      (MCPWM_TIMEBASE_RES_HZ / SERVO_FREQ_HZ)
+#define SERVO_PERIOD_US         (1000000UL / SERVO_FREQ_HZ)
+
+_Static_assert(SERVO_FREQ_HZ >= 50UL && SERVO_FREQ_HZ <= 66UL,
+               "MG996R PWM frequency must stay within thermally safe 50..66 Hz");
+_Static_assert(SERVO_PERIOD_TICKS <= 65535UL,
+               "MCPWM period ticks must fit inside ESP32-S3 16-bit timer");
 
 /* Servo pulse & mechanical limits — override via platformio.ini build_flags.
  * MG996R standard: 500–2500 µs = 180° travel, 1500 µs neutral. */
@@ -88,33 +104,40 @@ _Static_assert(SERVO_TILT_MIN_US >= SERVO_MIN_US && SERVO_TILT_MAX_US <= SERVO_M
 #define PAN_OFFSET_DEG          TAFFF_PAN_OFFSET_DEG
 #define TILT_OFFSET_DEG         TAFFF_TILT_OFFSET_DEG
 
-/* ── Core 1 Deterministic Control Loop ────────────────────────────────── */
+/* ── Core 1 Event-Driven + 500 Hz Deterministic Control Loop ──────────── */
 #ifndef TAFFF_CONTROL_HZ
-#define TAFFF_CONTROL_HZ        200
+#define TAFFF_CONTROL_HZ        500
 #endif
-#define CONTROL_PERIOD_US       (1000000 / TAFFF_CONTROL_HZ)  /* 5000 us  */
-#define DT_CTRL                 (1.0f / TAFFF_CONTROL_HZ)     /* 0.005 s  */
+#define CONTROL_PERIOD_US       (1000000 / TAFFF_CONTROL_HZ)  /* 2000 us  */
+#define DT_CTRL                 (1.0f / TAFFF_CONTROL_HZ)     /* 0.002 s  */
+
+/* Smooth continuity threshold (us) for host-paced FLAG_FAST_MOTION fast-path:
+ * <= 65 us (~5.85 deg) tracks directly with slew safety guard and zero redundant
+ * One-Euro / stop-braking lag (~20 ms saved); jumps > 65 us engage soft ramp. */
+#define SERVO_FAST_DIRECT_STEP_US   65.0f
 
 /* ── Anti-Jitter Microsecond Pipeline (MG996R Hunting & Backlash Guard) ─ */
-/* Tunable microsecond hysteresis deadband (+/-4..8 us ~= 0.36..0.72 deg)
- * stops MG996R analog potentiometer hunting when settled, while breaking
- * cleanly to 1 us resolution during smooth motion. */
+/* Tunable microsecond hysteresis deadband (+/-2.0 us ~= 0.18 deg) stops
+ * MG996R analog potentiometer buzz at standstill while eliminating visible
+ * 0.5 deg staircase snaps during slow smooth motion. */
 #ifndef TAFFF_SERVO_DEADBAND_US
-#define TAFFF_SERVO_DEADBAND_US     6.0f
+#define TAFFF_SERVO_DEADBAND_US     2.0f
 #endif
 #define SERVO_DEADBAND_US           TAFFF_SERVO_DEADBAND_US
-/* Engage output deadband hold only when smoothed speed is below this (~4 deg/s). */
-#define SERVO_HYST_VEL_US_S         45.0f
+/* Engage output deadband hold only when smoothed speed is below ~1.8 deg/s. */
+#define SERVO_HYST_VEL_US_S         20.0f
 
-/* Lightweight One-Euro input filter in microsecond domain (200 Hz). */
+/* Lightweight One-Euro input filter in microsecond domain (200 Hz).
+ * Cutoffs stay responsive (14/28 Hz) so the ESP32 suppresses raw noise without
+ * double-filtering the PC host's 100 Hz C2 trajectory pacer (~35-45 ms less lag). */
 #ifndef TAFFF_SERVO_1EURO_MIN_CUTOFF_HZ
-#define TAFFF_SERVO_1EURO_MIN_CUTOFF_HZ  5.0f
+#define TAFFF_SERVO_1EURO_MIN_CUTOFF_HZ  14.0f
 #endif
 #ifndef TAFFF_SERVO_1EURO_FAST_CUTOFF_HZ
-#define TAFFF_SERVO_1EURO_FAST_CUTOFF_HZ 12.0f
+#define TAFFF_SERVO_1EURO_FAST_CUTOFF_HZ 28.0f
 #endif
 #ifndef TAFFF_SERVO_1EURO_BETA
-#define TAFFF_SERVO_1EURO_BETA           0.45f
+#define TAFFF_SERVO_1EURO_BETA           0.80f
 #endif
 #ifndef TAFFF_SERVO_1EURO_DCUTOFF_HZ
 #define TAFFF_SERVO_1EURO_DCUTOFF_HZ     1.0f
@@ -128,11 +151,12 @@ _Static_assert(SERVO_TILT_MIN_US >= SERVO_MIN_US && SERVO_TILT_MAX_US <= SERVO_M
 #endif
 #define SERVO_IDLE_DETACH_US        ((int64_t)TAFFF_SERVO_IDLE_DETACH_MS * 1000LL)
 
-/* NVS-backed control defaults (also tunable at runtime via NVS). */
-#define DEAD_ZONE_DEG               0.15f     /* pre-filter input dead-zone (deg) */
-#define DEAD_ZONE_PRED_DEG          0.30f     /* wider during prediction          */
-#define MAX_VEL_DPS                 300.0f    /* MG996R @ 6.00V sustained speed   */
-#define MAX_ACCEL_DPSS              550.0f    /* soft S-curve / trapezoidal ramp  */
+/* NVS-backed control defaults (also tunable at runtime via NVS).
+ * MG996R official datasheet @ 6.00 V: 0.14 s / 60 deg == 428 deg/s no-load. */
+#define DEAD_ZONE_DEG               0.05f     /* tiny pre-filter guard; 2us output hyst handles hold */
+#define DEAD_ZONE_PRED_DEG          0.15f     /* slightly wider during coasting prediction           */
+#define MAX_VEL_DPS                 400.0f    /* MG996R @ 6.00V sustained cap (datasheet 428 deg/s)  */
+#define MAX_ACCEL_DPSS              1800.0f   /* protects 6V rail on large steps without pacing drag */
 
 /* ── Lead compensation (disabled for camera-on-gimbal mount) ──────────── */
 #define LEAD_COMP_ENABLED           0

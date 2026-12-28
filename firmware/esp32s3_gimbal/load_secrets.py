@@ -4,6 +4,8 @@ PlatformIO resolves ${sysenv.*} before pre-scripts run, so os.environ.setdefault
 is too late.  Instead, parse the .env file and append -D flags via the SCons env.
 """
 
+import hashlib
+import json
 import os
 from pathlib import Path
 
@@ -41,3 +43,25 @@ for env_key, define_name in (
     value = secrets.get(env_key, os.environ.get(env_key, ""))
     if value:
         env.Append(CPPDEFINES=[(define_name, '\\"' + value + '\\"')])  # noqa: F821
+
+ota_token = secrets.get("TAFFF_OTA_TOKEN", os.environ.get("TAFFF_OTA_TOKEN", ""))
+
+
+def _write_ota_meta(source, target, env):  # noqa: ARG001
+    """Stamp non-secret build metadata next to firmware.bin so ota_upload.py
+    refuses to flash a credential-free verification binary over Wi-Fi."""
+    bin_path = Path(env.subst("$BUILD_DIR")) / "firmware.bin"
+    if not bin_path.exists():
+        return
+    meta = {
+        "wifi_configured": bool(ssid),
+        "ota_auth_configured": bool(ota_token),
+        "firmware_sha256": hashlib.sha256(bin_path.read_bytes()).hexdigest(),
+    }
+    (bin_path.parent / "ota_build_meta.json").write_text(
+        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", _write_ota_meta)  # noqa: F821
+env.AddPostAction("buildprog", _write_ota_meta)  # noqa: F821

@@ -11,14 +11,16 @@
 use crate::assoc::{AssocConfig, AssocEvent, PrimaryTracker};
 use crate::auto_ctl::{AutoController, AutoCtlConfig, AutoInput, AutoPhase};
 use crate::autocal::{
-    BackgroundMotion, LaserAutoBoresight, LaserTrimConfig, MountCalConfig, MountCalStatus, OnlineMountCal,
-    PhoneImuCal, PhoneImuStatus, RawImuSample,
+    BackgroundMotion, GyroVideoSync, LaserAutoBoresight, LaserTrimConfig, MountCalConfig, MountCalStatus,
+    OnlineMountCal, PhoneImuCal, PhoneImuStatus, RawImuSample, VideoPlantLagId,
 };
 use crate::camera::CameraModel;
 use crate::gimbal::{GimbalEstimator, GyroFusionConfig, ServoModelConfig};
 use crate::imm::{Imm, ImmConfig, UpdateOutcome};
 use crate::one_euro::OneEuro2;
-use crate::pose::{aim_point, AimSource, KeypointStabilizer, PoseSchema, PostprocessConfig, TargetKind};
+use crate::pose::{
+    aim_point_tracked, AimSource, KeypointStabilizer, PoseSchema, PostprocessConfig, TargetKind,
+};
 use crate::protocol::{
     build_state_flags, clamp_i16, clamp_u8, StateSource, TrackingPacketV2, FLAG_LASER_ON,
     QUALITY_FLAG_MANUAL, QUALITY_VALUE_MASK,
@@ -271,6 +273,13 @@ pub struct TrackerCore {
     laser_trim: LaserAutoBoresight,
     /// Online 3D smartphone IMU auto-axis, gravity-roll, and plant-delay calibrator.
     imu_cal: PhoneImuCal,
+    /// Pure-video online servo plant-lag identifier (zero IMU dependency).
+    video_lag: VideoPlantLagId,
+    /// Online cross-check detecting hidden OS/browser gyro pipeline lag behind video (e.g. iOS Safari).
+    gyro_sync: GyroVideoSync,
+    /// Consecutive active-motion frames where `|gest - model|` diverged >= 7.5 deg while both
+    /// command and gyro were whipping >= 25 dps (catches delayed browser gyro even with 0 bg_flow).
+    gyro_div_frames: u8,
     /// Latest commanded gimbal rates (dps) for online gyro-to-command system ID.
     last_cmd_vel_dps: (f64, f64),
     /// Reusable stack buffer for filtered detections (zero per-frame heap alloc).
@@ -316,6 +325,9 @@ impl TrackerCore {
             mount_cal,
             laser_trim,
             imu_cal: PhoneImuCal::new(),
+            video_lag: VideoPlantLagId::new(),
+            gyro_sync: GyroVideoSync::new(),
+            gyro_div_frames: 0,
             last_cmd_vel_dps: (0.0, 0.0),
             filtered_dets: Detections::default(),
         }
@@ -376,29 +388,160 @@ impl TrackerCore {
         if bg.t_curr_ns <= bg.t_prev_ns {
             return;
         }
+        // If live phone gyroscope proves the camera body is physically stationary (e.g. servo
+        // power off, mechanical jam, or transient UDP blackout during --self-cal), any optical
+        // flow is foreground motion — never allow it to false-flip servo polarity or bias scale!
+        if self.imu_cal.is_physically_stationary() {
+            return;
+        }
         // Pair camera optical rotation against pure command-space servo model motion so
         // physical actuator throw (e.g. 270-deg servo) and bent-bracket skew stay 100%
         // observable instead of cancelling out against camera-mounted gyro.
         let (gp0, gt0) = self.gimbal.model_angle_at(bg.t_prev_ns);
         let (gp1, gt1) = self.gimbal.model_angle_at(bg.t_curr_ns);
         if self.mount_cal.observe(bg, gp1 - gp0, gt1 - gt0, gp1.to_degrees(), gt1.to_degrees()) {
+            self.gyro_sync = GyroVideoSync::new();
+            self.video_lag = VideoPlantLagId::new();
+            self.imu_cal.clear_visual_signs();
+            self.gimbal.reset_gyro_fusion();
+            self.gimbal.reset_visual_fusion();
             self.imm.reset();
             self.lead_vel_smoother.reset();
             self.cmd_vel_smoother.reset();
             self.was_projected = false;
+            return;
+        }
+        // Cross-check phone gyro polarity/latency and measure true per-axis physical servo lag
+        // directly from video optical flow at exact PC exposure midpoint `t_mid_ns`.
+        let dt_s = (bg.t_curr_ns - bg.t_prev_ns) as f64 * 1e-9;
+        if dt_s > 0.005 && dt_s < 0.12 && bg.inliers >= 4 && bg.quality >= 0.40 {
+            let (vp_rad, vt_rad) = self.mount_cal.correct_ray(bg.rot_pan_rad, bg.rot_tilt_rad);
+            let (vis_p_dps, vis_t_dps) = (vp_rad.to_degrees() / dt_s, vt_rad.to_degrees() / dt_s);
+            // Visual-Gyro Smith Predictor anchor: fuse high-confidence static-background camera
+            // rotation at exact exposure timestamps so `angle_at(t_exp)` cancels servo dead-time,
+            // stick-slip, and backlash in `IMM` whenever real-time phone gyro is absent/lagged.
+            // (`model_angle_at()` remains pure command-space for `OnlineMountCal`.)
+            if bg.inliers >= 6 && bg.quality >= 0.50 {
+                self.gimbal.record_visual_motion(bg.t_prev_ns, bg.t_curr_ns, vp_rad, vt_rad);
+            }
+            let t_mid = bg.t_prev_ns + (bg.t_curr_ns - bg.t_prev_ns) / 2;
+            let (cmd_p_dps, cmd_t_dps) = self.gimbal.commanded_vel_dps_at(t_mid);
+            let (mod_p_rad, mod_t_rad) = self.gimbal.model_angle_at(bg.t_curr_ns);
+            let (mod_p0_rad, mod_t0_rad) = self.gimbal.model_angle_at(bg.t_prev_ns);
+            let mod_rate_dps =
+                (mod_p_rad - mod_p0_rad).hypot(mod_t_rad - mod_t0_rad).to_degrees() / dt_s;
+            let mut newly_lagged = false;
+            if mod_rate_dps >= 6.0 || cmd_p_dps.hypot(cmd_t_dps) >= 6.0 {
+                newly_lagged |= self.gyro_sync.record_vis(t_mid, vis_p_dps, vis_t_dps);
+            }
+            let (vp_sgn, vt_sgn) = self.gyro_sync.visual_signs();
+            if (vp_sgn != 0 || vt_sgn != 0) && self.imu_cal.apply_visual_signs(vp_sgn, vt_sgn) {
+                self.gimbal.reset_gyro_fusion();
+                self.imm.reset();
+                self.lead_vel_smoother.reset();
+            }
+            let vlag_updated =
+                self.video_lag.observe(t_mid, cmd_p_dps, cmd_t_dps, vis_p_dps, vis_t_dps);
+            // Unconditional physics cross-check: on any real-time IMU, `cmd -> physical shaft`
+            // is ALWAYS faster than `cmd -> video` (by 25-65 ms of encode/decode age).
+            // Whenever `imu_lag` exceeds `video_lag + 40 ms` (or pegs > 215 ms), the OS/browser
+            // gyro pipeline is provably staler than video — override even a noisy startup sync!
+            if let (Some(ilag), Some(vlag)) =
+                (self.imu_cal.pan_lag_s(), self.video_lag.pan_lag_s())
+            {
+                if !self.gyro_sync.is_synced() && ilag > 0.165 && ilag - vlag > 0.065 {
+                    newly_lagged |= self.gyro_sync.mark_lagged((ilag - vlag) * 1e3);
+                }
+            }
+            if let Some(ilag) = self.imu_cal.pan_lag_s() {
+                if ilag > 0.215 {
+                    let est_delay = self
+                        .video_lag
+                        .pan_lag_s()
+                        .map_or((ilag - 0.140) * 1e3, |v| ((ilag - v).max(0.060)) * 1e3);
+                    newly_lagged |= self.gyro_sync.mark_lagged(est_delay);
+                }
+            }
+            if newly_lagged {
+                // Hidden OS/browser gyro delay detected (>42 ms direct or >40 ms via lag-ID):
+                // immediately drop lagged gyro fusion and restore pure video/default plant model.
+                self.gyro_div_frames = 0;
+                self.gimbal.reset_gyro_fusion();
+                let pan_lag = self
+                    .video_lag
+                    .pan_lag_s()
+                    .map(|l| (0.55 * l, 0.45 * l))
+                    .unwrap_or((self.cfg.servo.dead_time_s, self.cfg.servo.tau_s));
+                let tilt_lag = self
+                    .video_lag
+                    .tilt_lag_s()
+                    .map(|l| (0.55 * l, 0.45 * l))
+                    .unwrap_or((self.cfg.servo.dead_time_s, self.cfg.servo.tau_s));
+                self.gimbal.set_axis_servo_lag(Some(pan_lag), Some(tilt_lag));
+                self.imm.reset();
+                self.lead_vel_smoother.reset();
+            }
+            if vlag_updated && !(self.imu_fusion_allowed() && self.imu_cal.pan_lag_s().is_some()) {
+                // On smooth ramps, velocity xcorr lag equals total effective plant span `L + tau`,
+                // so `(0.55*lag, 0.45*lag)` matches real 60 Hz ESP32-S3 + MG996R (`Td=35, tau=25 ms`)
+                // without bloating `tau` by +10..40 ms.
+                // On a 2-axis gimbal the heavier pan base is not drastically faster than tilt,
+                // so guard against a resolution-switch glitch locking pan way below tilt.
+                let t_raw = self.video_lag.tilt_lag_s();
+                let p_raw = match (self.video_lag.pan_lag_s(), t_raw) {
+                    (Some(p), Some(t)) if p < 0.80 * t => Some(0.85 * t),
+                    (p, _) => p,
+                };
+                let pan_lag = p_raw.map(|l| (0.55 * l, 0.45 * l));
+                let tilt_lag = t_raw.map(|l| (0.55 * l, 0.45 * l));
+                self.gimbal.set_axis_servo_lag(pan_lag, tilt_lag);
+            }
+            if bg.inliers >= 6
+                && bg.quality >= 0.55
+                && self.mount_cal.status().updates >= 3
+                && self.imu_fusion_allowed()
+            {
+                if let Some((gp_opt, gt_opt)) = self.gimbal.gyro_rates_opt_at(t_mid) {
+                    if self.imu_cal.verify_visual_sign(
+                        vis_p_dps,
+                        vis_t_dps,
+                        gp_opt.map_or(0.0, f64::to_degrees),
+                        gt_opt.map_or(0.0, f64::to_degrees),
+                    ) {
+                        self.gimbal.reset_gyro_fusion();
+                        self.gyro_sync = GyroVideoSync::new();
+                        self.imm.reset();
+                        self.lead_vel_smoother.reset();
+                    }
+                }
+            }
         }
     }
 
     /// Feed a detected red laser spot `(u_px, v_px)` into the online 1D epipolar trimmer.
     pub fn observe_laser_dot(&mut self, u_px: f64, v_px: f64, confidence: f64) -> bool {
-        if self.cfg.output.laser == LaserMode::Off {
+        if self.cfg.output.laser == LaserMode::Off || confidence < 0.45 {
             return false;
         }
-        // Skip laser boresight updates during fast slews (>35 dps) where rolling shutter
+        // Skip laser boresight updates during fast slews (>30 dps) where rolling shutter
         // and motion blur smear the laser centroid.
         if let Some(t_exp) = self.last_exposure_ns {
             let (rp, rt) = self.gimbal.rate_at(t_exp);
-            if rp.hypot(rt).to_degrees() > 35.0 {
+            if rp.hypot(rt).to_degrees() > 30.0 {
+                return false;
+            }
+        }
+        // While tracking a locked subject, reject laser dots landing far outside the subject
+        // box (e.g. a momentary overshoot onto a distant background wall with different parallax)
+        // so depth parallax changes cannot yank `laser_trim` off the subject's face.
+        if let Some([x1, y1, x2, y2]) = self.subject_box() {
+            let mx = ((x2 - x1) * 0.15).max(40.0);
+            let my = ((y2 - y1) * 0.15).max(40.0);
+            if u_px < f64::from(x1 - mx)
+                || u_px > f64::from(x2 + mx)
+                || v_px < f64::from(y1 - my)
+                || v_px > f64::from(y2 + my)
+            {
                 return false;
             }
         }
@@ -532,6 +675,11 @@ impl TrackerCore {
     }
 
     /// Feed a phone gyro sample already mapped to (pan, tilt) rad/s.
+    /// Latest IMM state estimate (position, velocity, Singer acceleration, mode probabilities).
+    pub fn imm_estimate(&self) -> Option<crate::imm::Estimate> {
+        self.imm.estimate()
+    }
+
     /// Estimated gimbal angle (deg, internal sign) at a past instant.
     pub fn gimbal_angle_deg_at(&self, t_ns: i64) -> (f64, f64) {
         let (p, t) = self.gimbal.angle_at(t_ns);
@@ -552,49 +700,239 @@ impl TrackerCore {
     /// fuses calibrated rates into `GimbalEstimator`, and returns `(pan_dps, tilt_dps)`
     /// for the 100 Hz cascaded Gyro-ESO inner loop.
     pub fn observe_phone_imu(&mut self, sample: RawImuSample) -> Option<(f64, f64)> {
-        let (vp_cmd, vt_cmd) = self.last_cmd_vel_dps;
-        let maybe_cal = self.imu_cal.observe(sample, vp_cmd, vt_cmd);
+        self.observe_phone_imu_with_arrival(sample, sample.t_ns)
+    }
+
+    /// Same as `observe_phone_imu`, passing raw host packet `arrived_ns` so bursty browser
+    /// HTTP IMU stalls (>85 ms burst gap) keep 3D gravity clamp-roll active while staying
+    /// safely gated off real-time `GimbalEstimator` / `Gyro-ESO` fusion.
+    pub fn observe_phone_imu_with_arrival(
+        &mut self,
+        sample: RawImuSample,
+        arrived_ns: i64,
+    ) -> Option<(f64, f64)> {
+        self.observe_phone_imu_axes_with_arrival(sample, arrived_ns)
+            .map(|(p, t)| (p.unwrap_or(0.0), t.unwrap_or(0.0)))
+    }
+
+    /// Per-axis variant of `observe_phone_imu_with_arrival`: returns `Some((pan_dps_opt, tilt_dps_opt))`
+    /// where only axes whose polarity has been visually verified by `GyroVideoSync` are `Some`,
+    /// guaranteeing an unverified or inverted axis can never enter `GimbalEstimator` or `Gyro-ESO`.
+    pub fn observe_phone_imu_axes_with_arrival(
+        &mut self,
+        sample: RawImuSample,
+        arrived_ns: i64,
+    ) -> Option<(Option<f64>, Option<f64>)> {
+        // Pair each IMU sample against the EXACT historical command velocity at `sample.t_ns`
+        // (falling back to `last_cmd_vel_dps` only before the first recorded command) so
+        // 50-150 ms Safari HTTP IMU batching jitter can never alias plant lag or flip sign!
+        let (vp_cmd, vt_cmd) = {
+            let hist = self.gimbal.commanded_vel_dps_at(sample.t_ns);
+            if hist.0 == 0.0 && hist.1 == 0.0 && self.gimbal.model_angle_at(sample.t_ns) == (0.0, 0.0) {
+                self.last_cmd_vel_dps
+            } else {
+                hist
+            }
+        };
+        let maybe_cal = self.imu_cal.observe_with_arrival(sample, arrived_ns, vp_cmd, vt_cmd);
+        if self.imu_cal.take_sign_fault() {
+            // Background-free watchdog caught sustained inverted cmd_vel <-> gyro correlation:
+            // immediately flush fusion and require fresh visual re-verification before fusing again.
+            self.gyro_div_frames = 0;
+            self.gimbal.reset_gyro_fusion();
+            self.gyro_sync = GyroVideoSync::new();
+            self.imm.reset();
+            self.lead_vel_smoother.reset();
+            return None;
+        }
+        // Physical lag ceiling & unconditional lag-vs-video check even when bg_flow is masked
+        // by a close-up person (e.g. Take 13: iOS Safari imu_lag=252-280ms vs real 144ms video!).
+        if let Some(ilag) = self.imu_cal.pan_lag_s() {
+            let exceeds_vlag = !self.gyro_sync.is_synced()
+                && ilag > 0.165
+                && self.video_lag.pan_lag_s().is_some_and(|vlag| ilag - vlag > 0.065);
+            if ilag > 0.215 || exceeds_vlag {
+                let est_delay = self
+                    .video_lag
+                    .pan_lag_s()
+                    .map_or((ilag - 0.140) * 1e3, |v| ((ilag - v).max(0.060)) * 1e3);
+                if self.gyro_sync.mark_lagged(est_delay) {
+                    self.gyro_div_frames = 0;
+                    self.gimbal.reset_gyro_fusion();
+                    let pan_lag = self
+                        .video_lag
+                        .pan_lag_s()
+                        .map(|l| (0.55 * l, 0.45 * l))
+                        .unwrap_or((self.cfg.servo.dead_time_s, self.cfg.servo.tau_s));
+                    let tilt_lag = self
+                        .video_lag
+                        .tilt_lag_s()
+                        .map(|l| (0.55 * l, 0.45 * l))
+                        .unwrap_or((self.cfg.servo.dead_time_s, self.cfg.servo.tau_s));
+                    self.gimbal.set_axis_servo_lag(Some(pan_lag), Some(tilt_lag));
+                    self.imm.reset();
+                    self.lead_vel_smoother.reset();
+                }
+                return None;
+            }
+        }
         let st = self.imu_cal.status();
         if st.gravity_ready {
             // Instant Frame-1 crooked-clamp alignment from 3D gravity (before optical flow warms up).
             self.mount_cal.seed_gravity_roll(st.clamp_roll_deg);
+            // Feed sign-invariant dual-axis GyroVideoSync from Sample #1 (even before pan_locked)
+            // so real-time vs delayed browser gyro (e.g. iOS Safari +180 ms CoreMotion) and true
+            // zero-lag visual polarity are proven BEFORE any gyro fusion is allowed.
+            if let Some((pp, pt)) = self.imu_cal.projected_rates() {
+                self.gyro_sync.record_gyro(sample.t_ns, pp, pt);
+            }
         }
+        // Prove-before-fuse: keep 3D gravity roll active, but ONLY inject gyro into
+        // GimbalEstimator / Gyro-ESO once transport is continuous AND GyroVideoSync has
+        // actively proven |gyro_vs_video_delay| <= 25 ms AND visually verified axis sign!
         let cal_rad = maybe_cal?;
-        // Dual-sensor consensus throw normalization: ONLY scale gyro into command-space when
+        if !self.imu_fusion_allowed() {
+            return None;
+        }
+        let (pan_vis_ok, tilt_vis_ok) = self.imu_cal.axis_vis_verified();
+        let pan_ok = pan_vis_ok && st.pan_locked;
+        let tilt_ok = tilt_vis_ok && st.tilt_locked;
+        if !pan_ok && !tilt_ok {
+            return None;
+        }
+        // Dual-sensor consensus throw normalization: scale gyro into command-space when
         // BOTH optical flow (`mount_cal`) and physical gyro (`imu_cal`) independently confirm
-        // a high-throw servo (e.g. 270-deg servo > 1.18x) — leaving 1.0x servos 100% untouched.
+        // non-unity servo throw (high-throw 270-deg > 1.15x OR reduced-throw < 0.90x),
+        // leaving nominal 1.0x servos untouched while preventing scale mismatch from winding
+        // up Mahony PI gyro bias during closed-loop tracking.
         let mc = self.mount_cal.status();
         let (pr, tr) = self.imu_cal.axis_gyro_ratios();
-        let pan_div = if mc.updates >= 8 && mc.scale_pan > 1.18 && pr > 1.18 { mc.scale_pan } else { 1.0 };
-        let tilt_div = if mc.updates >= 8 && mc.scale_tilt > 1.18 && tr > 1.18 { mc.scale_tilt } else { 1.0 };
-        let cmd_pan_rad = cal_rad.0 / pan_div;
-        let cmd_tilt_rad = cal_rad.1 / tilt_div;
-        self.gimbal.record_gyro(sample.t_ns, cmd_pan_rad, cmd_tilt_rad);
-        if let Some(lag_s) = self.imu_cal.pan_lag_s() {
-            // Adapt nominal servo model to real measured plant lag (~0.90x xcorr lag splits
-            // dead-time and tau cleanly without over-attributing reversal backlash delay).
-            self.gimbal.set_servo_lag(0.45 * lag_s, 0.45 * lag_s);
+        let norm_div = |scale: f64, ratio: f64| -> f64 {
+            if mc.updates >= 8
+                && ((scale > 1.15 && ratio > 1.15) || (scale < 0.90 && ratio > 0.35 && ratio < 0.90))
+            {
+                scale
+            } else {
+                1.0
+            }
+        };
+        let pan_div = norm_div(mc.scale_pan, pr);
+        let tilt_div = norm_div(mc.scale_tilt, tr);
+        let cmd_pan_rad = pan_ok.then_some(cal_rad.0 / pan_div);
+        let cmd_tilt_rad = tilt_ok.then_some(cal_rad.1 / tilt_div);
+        let gp_dps_opt = cmd_pan_rad.map(f64::to_degrees);
+        let gt_dps_opt = cmd_tilt_rad.map(f64::to_degrees);
+        self.gimbal.record_gyro_axes(sample.t_ns, cmd_pan_rad, cmd_tilt_rad);
+        // Background-free closed-loop phase-lag watchdog: during active powered motion
+        // (`|cmd_vel| >= 25 dps` AND `|gyro| >= 25 dps` — NOT an unpowered stall where gyro~0),
+        // a real-time synced gyro stays within ~3.5 deg of the servo model. Sustained >= 7.5 deg
+        // divergence while both whip vigorously proves hidden browser gyro lag even with 0 bg_flow!
+        if let Some(gp_dps) = gp_dps_opt {
+            let (gp_est, _) = self.gimbal.angle_at(sample.t_ns);
+            let (mp_est, _) = self.gimbal.model_angle_at(sample.t_ns);
+            let off_deg = (gp_est - mp_est).to_degrees().abs();
+            if vp_cmd.abs() >= 25.0 && gp_dps.abs() >= 25.0 && off_deg >= 7.5 {
+                self.gyro_div_frames = self.gyro_div_frames.saturating_add(1);
+                if self.gyro_div_frames >= 12 {
+                    let est_delay = self
+                        .imu_cal
+                        .pan_lag_s()
+                        .map_or(110.0, |l| ((l - 0.120).max(0.080)) * 1e3);
+                    if self.gyro_sync.mark_lagged(est_delay) {
+                        self.gyro_div_frames = 0;
+                        self.gimbal.reset_gyro_fusion();
+                        let pan_lag = self
+                            .video_lag
+                            .pan_lag_s()
+                            .map(|l| (0.45 * l, 0.65 * l))
+                            .unwrap_or((self.cfg.servo.dead_time_s, self.cfg.servo.tau_s));
+                        let tilt_lag = self
+                            .video_lag
+                            .tilt_lag_s()
+                            .map(|l| (0.45 * l, 0.65 * l))
+                            .unwrap_or((self.cfg.servo.dead_time_s, self.cfg.servo.tau_s));
+                        self.gimbal.set_axis_servo_lag(Some(pan_lag), Some(tilt_lag));
+                        self.imm.reset();
+                        self.lead_vel_smoother.reset();
+                        return None;
+                    }
+                }
+            } else if off_deg < 4.5 {
+                self.gyro_div_frames = 0;
+            }
         }
-        let (gp_dps, gt_dps) = (cmd_pan_rad.to_degrees(), cmd_tilt_rad.to_degrees());
-        if st.pan_locked || st.tilt_locked {
+        // Continuous real-time IMU has 10 ms resolution without frame exposure blur, so it
+        // directly tracks real-time servo lag whenever synced (including 20 ms STS3215 servos);
+        // cap lag updates before sync verification so a hidden +175 ms Safari delay cannot
+        // drag GimbalEstimator past 200 ms before `GyroVideoSync` completes its check.
+        if pan_vis_ok {
+            if let Some(lag_s) = self.imu_cal.pan_lag_s() {
+                if lag_s >= 0.018 {
+                    let hi = if self.gyro_sync.is_synced() { 0.220 } else { 0.175 };
+                    let safe_lag = lag_s.clamp(0.018, hi);
+                    // Cross-correlation peak of `e^{-Ls}/(1+tau*s)` sits near `L + 0.75*tau`,
+                    // so `(0.45*lag, 0.65*lag)` recovers true total plant span `L + tau ~= 1.10*lag`.
+                    self.gimbal.set_servo_lag(0.45 * safe_lag, 0.65 * safe_lag);
+                }
+            }
+        }
+        if cmd_pan_rad.is_some() || cmd_tilt_rad.is_some() {
             let (g_pan, g_tilt) = self.gimbal.angle_at(sample.t_ns);
-            let lag_s = self.imu_cal.pan_lag_s().unwrap_or(self.cfg.servo.dead_time_s + self.cfg.servo.tau_s);
+            let lag_s = self
+                .video_lag
+                .pan_lag_s()
+                .or_else(|| self.imu_cal.pan_lag_s())
+                .unwrap_or(self.cfg.servo.dead_time_s + self.cfg.servo.tau_s);
             self.mount_cal.observe_imu_stall(
                 sample.t_ns,
                 lag_s,
-                if st.pan_locked { vp_cmd } else { 0.0 },
-                if st.tilt_locked { vt_cmd } else { 0.0 },
-                gp_dps,
-                gt_dps,
+                if cmd_pan_rad.is_some() { vp_cmd } else { 0.0 },
+                if cmd_tilt_rad.is_some() { vt_cmd } else { 0.0 },
+                gp_dps_opt.unwrap_or(0.0),
+                gt_dps_opt.unwrap_or(0.0),
                 g_pan.to_degrees(),
                 g_tilt.to_degrees(),
             );
         }
-        Some((gp_dps, gt_dps))
+        Some((gp_dps_opt, gt_dps_opt))
     }
 
     pub fn phone_imu_status(&self) -> PhoneImuStatus {
         self.imu_cal.status()
+    }
+
+    pub fn imu_continuous(&self) -> bool {
+        self.imu_cal.is_stream_continuous()
+    }
+
+    /// Raw gravity-projected gyro speed (sensor units/s) once gravity is ready;
+    /// used to distinguish true gimbal motion from a moving foreground person during self-cal.
+    pub fn imu_projected_speed(&self) -> Option<f64> {
+        self.imu_cal.projected_rates().map(|(p, t)| p.hypot(t))
+    }
+
+    pub fn imu_fusion_allowed(&self) -> bool {
+        let (pv, tv) = self.imu_cal.axis_vis_verified();
+        let lag_plausible = self.imu_cal.pan_lag_s().is_none_or(|l| l <= 0.215);
+        // Require >= 6 real background-flow updates so a 2-frame moving-hand startup artifact
+        // (Take 13) can never falsely approve a +108 ms delayed browser gyro!
+        self.imu_cal.is_stream_continuous()
+            && self.gyro_sync.is_synced()
+            && !self.gyro_sync.is_lagged_behind_video()
+            && (pv || tv)
+            && lag_plausible
+            && self.mount_cal.status().updates >= 6
+    }
+
+    pub fn gyro_video_delay_ms(&self) -> (bool, f64) {
+        (self.gyro_sync.is_lagged_behind_video(), self.gyro_sync.measured_delay_ms())
+    }
+
+    pub fn video_lag_ms(&self) -> (f64, f64) {
+        (
+            self.video_lag.pan_lag_s().unwrap_or(0.0) * 1e3,
+            self.video_lag.tilt_lag_s().unwrap_or(0.0) * 1e3,
+        )
     }
 
     /// Record an actual gimbal command sent by an external paced output thread
@@ -610,7 +948,15 @@ impl TrackerCore {
         optical_tilt_vel_dps: f64,
     ) {
         self.last_cmd_vel_dps = (optical_pan_vel_dps, optical_tilt_vel_dps);
-        self.gimbal.record_command(t_ns, pan_deg.to_radians(), tilt_deg.to_radians(), 0.0, 0.0);
+        self.gimbal.record_command_with_optical_vel(
+            t_ns,
+            pan_deg.to_radians(),
+            tilt_deg.to_radians(),
+            0.0,
+            0.0,
+            optical_pan_vel_dps.to_radians(),
+            optical_tilt_vel_dps.to_radians(),
+        );
     }
 
     /// Image shift (px) caused by gimbal rotation from `t0` to `t1`, accounting for
@@ -631,62 +977,214 @@ impl TrackerCore {
     }
 
     /// Desired position in the base frame and the horizon used for lead.
+    #[allow(clippy::too_many_arguments)]
     fn projected_input(
         &mut self,
         ac: &AutoCtlConfig,
         age_s: f64,
         dt_s: f64,
         t_exp_ns: i64,
+        cam_err_deg: (f64, f64),
         target: crate::imm::Estimate,
+        lead_scale: f64,
     ) -> (AutoInput, f64) {
         let o = self.cfg.output;
         let tau = self.cfg.servo.tau_s;
-        let gyro_ok = self.gimbal.gyro_fresh(t_exp_ns);
+        let (pan_vis_ok, tilt_vis_ok) = self.imu_cal.axis_vis_verified();
+        let base_gyro_ok = self.gimbal.gyro_fresh(t_exp_ns) && self.imu_fusion_allowed();
+        let gyro_ok = base_gyro_ok && pan_vis_ok;
+        let tilt_gyro_ok = base_gyro_ok && tilt_vis_ok;
         // When live 100 Hz phone gyro is fused into GimbalEstimator, plant mismatch drops
         // from ~65 ms to <5 ms — enabling adaptive Smith-Predictor lead matched to the
         // measured servo lag plus AutoController ramp-drag pre-compensation with high phase margin.
+        // Without live gyro, high-confidence visual-gyro (`bg_flow` complementary fusion) keeps
+        // Smith mismatch <0.5 deg, allowing full plant-matched lead (`1.05 * vlag`); when neither
+        // gyro nor visual-gyro is available, stay conservative (`0.72 * vlag`).
+        let vlag_pan = self.video_lag.pan_lag_s();
+        let vis_gyro_ok = self.gimbal.visual_gyro_fresh(t_exp_ns);
+        let fast_fps = dt_s > 0.0 && dt_s <= 0.025;
         let eff_lead = if gyro_ok {
             self.imu_cal.recommended_lead_s().unwrap_or(o.actuation_lead_s)
+        } else if let Some(vlag) = vlag_pan {
+            if fast_fps && vis_gyro_ok {
+                // `VideoPlantLagId` peaks near `Td + 0.65*tau`: adding 12 ms matches real
+                // 60 ms MG996R sweeps (HIL 12A: vlag=54ms -> 66ms) while capping at 72 ms
+                // prevents over-leading >145 ms on 69 ms plants (Take 20 fix).
+                (vlag + 0.012).clamp(0.020, 0.072)
+            } else if fast_fps {
+                (0.75 * vlag).clamp(0.015, 0.068)
+            } else {
+                (0.65 * vlag).clamp(0.015, 0.068)
+            }
         } else {
             o.actuation_lead_s
         };
-        let eff_lead_max = if gyro_ok { o.lead_max_s.max(0.240) } else { o.lead_max_s };
-        let ramp_comp_s = if gyro_ok && dt_s > 0.0 {
-            let max_frac = (1.0 - (-30.0 * dt_s).exp()).max(0.25);
-            ((1.0 - max_frac) / max_frac * dt_s * 0.65).min(0.030)
+        let eff_lead_max = if gyro_ok {
+            o.lead_max_s.max(0.240)
+        } else if fast_fps {
+            // Keep open-loop 60 fps predictive horizon cleanly bounded <= 145 ms even during
+            // 150-200 ms Wi-Fi H.264 stalls so stale-frame extrapolation cannot ignite oscillations.
+            o.lead_max_s.min(0.145)
+        } else {
+            o.lead_max_s
+        };
+        let ramp_comp_s = if dt_s > 0.0 && (gyro_ok || (vlag_pan.is_some() && fast_fps)) {
+            let max_frac = (1.0 - (-50.0 * dt_s).exp()).max(0.35);
+            let ramp_gain = if gyro_ok || vis_gyro_ok { 0.65 } else { 0.45 };
+            ((1.0 - max_frac) / max_frac * dt_s * ramp_gain).min(0.018)
         } else {
             0.0
         };
         let mut horizon = (age_s + eff_lead + ramp_comp_s).min(eff_lead_max);
-        let (vp_dps, vt_dps) = self.lead_vel_smoother.smooth(
-            target.pan_vel.to_degrees(),
-            target.tilt_vel.to_degrees(),
-            dt_s,
-            &o.velocity_smoother,
-        );
-        // Limit lead to one servo time constant (or full identified plant span when gyro-stabilized).
+        let raw_vp_dps = target.pan_vel.to_degrees();
+        let raw_vt_dps = target.tilt_vel.to_degrees();
+        // Speed-adaptive velocity smoothing: keep full smoothing (`o.velocity_smoother.alpha`)
+        // at rest / slow crawl so pose/backlash noise never buzzes, and raise alpha smoothly
+        // toward 0.85 during brisk motion to cut turnaround velocity phase lag.
+        let mut vs_cfg = o.velocity_smoother;
+        if vs_cfg.enabled {
+            let spd_blend = ((raw_vp_dps.hypot(raw_vt_dps) - 18.0) / 35.0).clamp(0.0, 1.0);
+            vs_cfg.alpha = vs_cfg.alpha + (0.85 - vs_cfg.alpha).max(0.0) * spd_blend;
+        }
+        let (vp_dps, vt_dps) = self.lead_vel_smoother.smooth(raw_vp_dps, raw_vt_dps, dt_s, &vs_cfg);
+        // Singer-CA angular acceleration (deg/s^2): full pre-peak braking curvature (`v * a < 0`)
+        // on both gyro and visual-gyro, while damping accelerating forward spikes (`v * a > 0`)
+        // when running open-loop without real-time gyro so MG996R gear backlash reversals never
+        // launch `+5 deg` false prediction jumps (Take 18 fix).
+        let (ap_dpss, at_dpss) =
+            (target.singer_pan_acc.to_degrees(), target.singer_tilt_acc.to_degrees());
+        let ca_sensor_ok = gyro_ok || vis_gyro_ok;
+        // Keep Singer pre-peak braking (`v * a < 0`) armed even across brief >150 ms
+        // fast-slew motion-blur `bg_flow` dropouts once `VideoPlantLagId` has locked the
+        // physical plant, so sudden target stops still brake BEFORE overshooting (Take 20 fix).
+        let brake_sensor_ok = ca_sensor_ok || vlag_pan.is_some();
+        let ca_weight = if ca_sensor_ok && target.maneuver_prob >= 0.08 {
+            ((target.agility - 0.18) / 0.28).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let singer_alpha = 1.0 / self.cfg.imm.singer_tau_s.max(0.03);
+        let dh = horizon.min(0.150);
+        let singer_c2 = {
+            let ad = singer_alpha * dh;
+            if ad > 1e-4 {
+                (ad - 1.0 + (-ad).exp()) / (singer_alpha * singer_alpha)
+            } else {
+                0.5 * dh * dh
+            }
+        };
+        // Limit lead to one identified plant span (floored at 105 ms once live gyro or
+        // visual-gyro Smith fusion is active so fast 55 ms servos keep constant horizon
+        // across mid-sweep and peaks without clamping mid-sweep then jumping at turnarounds).
         let speed = vp_dps.hypot(vt_dps);
-        let span = if gyro_ok { (self.cfg.servo.dead_time_s + tau).max(tau) } else { tau };
-        let max_offset = ac.slew_limit_dps * span;
+        let span = if gyro_ok || vis_gyro_ok {
+            self.gimbal.effective_span_s().max(0.105).max(tau)
+        } else if vlag_pan.is_some() {
+            self.gimbal.effective_span_s().max(0.075).max(tau)
+        } else {
+            tau
+        };
+        let max_offset = if gyro_ok {
+            ac.slew_limit_dps * span
+        } else {
+            (ac.slew_limit_dps * span).min(22.0)
+        };
         if speed * horizon > max_offset {
             horizon = max_offset / speed;
         }
         // Scale back corrections only when observation age exceeds ~2*tau (or 95 ms),
         // keeping full responsiveness at normal wireless capture ages while damping lag spikes.
+        // Without real-time gyro, also decay predictive lead quadratically across Wi-Fi stalls
+        // (`age_s > 95 ms`) so a 150-200 ms stale frame never launches a blind +-15 deg lunge.
         let tau_ref = (2.0 * tau).max(0.095);
         let gain = if age_s > tau_ref { (tau_ref / age_s).max(0.45) } else { 1.0 };
-        let (bp, bt) = self.active_boresight_deg();
-        let approach = |prev: f64, pos: f64, boresight_deg: f64, v_dps: f64| {
-            let mut lead = v_dps * horizon;
-            // Suppress velocity noise during a stationary hold.
-            if lead.abs() < ac.deadband_deg {
-                lead *= lead.abs() / ac.deadband_deg;
-            }
-            prev + gain * (pos.to_degrees() + boresight_deg + lead - prev)
+        let age_lead_scale = if !gyro_ok && age_s > 0.095 {
+            (0.095 / age_s).powi(2).clamp(0.15, 1.0)
+        } else {
+            1.0
         };
+        let eff_lead_scale = lead_scale * age_lead_scale;
+        let (bp, bt) = self.active_boresight_deg();
+        let (cmd_vp, cmd_vt) = self.last_cmd_vel_dps;
+        // Open-loop vision-anchored anti-hunting gate: without real-time gyro, servo gear
+        // backlash + model lag can make `gest + err` ring even while the live image shows
+        // the subject dead-center (`|cam_err| <= deadband`). When not cruising smoothly on a
+        // moving target (`|cmd_vel| < 18 dps`), smoothly hold command steady inside deadband
+        // so the laser stays statue-still instead of buzzing at 3-4 Hz.
+        let hold_scale = |err_deg: f64, axis_cmd_vel: f64, axis_gyro_ok: bool| -> f64 {
+            if axis_gyro_ok || ac.deadband_deg <= 0.0 || axis_cmd_vel.abs() >= 18.0 {
+                return 1.0;
+            }
+            let lo = 0.55 * ac.deadband_deg;
+            let hi = 1.60 * ac.deadband_deg;
+            let t = ((err_deg.abs() - lo) / (hi - lo)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let approach =
+            |prev: f64, pos: f64, boresight_deg: f64, v_dps: f64, a_dpss: f64, err_deg: f64, cmd_v: f64, axis_gyro_ok: bool| {
+                let hs = hold_scale(err_deg, cmd_v, axis_gyro_ok);
+                // Predictive-lead saturation anti-windup: when the camera is already lagging
+                // far behind the subject in the same direction (`|err| > 11 deg`), an analog
+                // servo is already at 100% slew chasing `pos` alone; extra forward lead cannot
+                // speed up a rate-limited servo and only winds up `rpan` past the stopping
+                // point into massive post-sprint overshoot (Take 20 f=563..592 fix).
+                let sat_scale = if !axis_gyro_ok && err_deg * v_dps > 0.0 && err_deg.abs() > 11.0 {
+                    (1.0 - (err_deg.abs() - 11.0) / 11.0).clamp(0.15, 1.0)
+                } else {
+                    1.0
+                };
+                let mut lead = v_dps * horizon * hs * eff_lead_scale * sat_scale;
+                // Singer exponentially-correlated curvature prediction (`c2 * a`):
+                // - Standstill (`|v| < 20 dps` & low maneuver prob): identically 0.0!
+                // - High-speed pre-peak braking (`|v| >= 25 dps && v * a < -2000`): immediate
+                //   full braking weight so fast peaks brake BEFORE overshooting.
+                // - Forward acceleration kicks (`v * a > 0`): damped when open-loop or saturated.
+                let a_dead = 50.0;
+                let prepeak_brake = brake_sensor_ok && v_dps.abs() >= 25.0 && v_dps * a_dpss < -2000.0;
+                let active_maneuver = prepeak_brake
+                    || (ca_weight > 0.0
+                        && (v_dps.abs() >= 20.0
+                            || (target.maneuver_prob >= 0.55 && a_dpss.abs() >= 180.0)));
+                if active_maneuver && a_dpss.abs() > a_dead {
+                    let a_eff = a_dpss.signum() * (a_dpss.abs() - a_dead);
+                    let eff_w = if prepeak_brake { 1.0 } else { ca_weight };
+                    let is_braking = v_dps * a_dpss < 0.0;
+                    let c2_gain = if is_braking {
+                        1.80
+                    } else if axis_gyro_ok {
+                        0.85
+                    } else {
+                        0.75
+                    };
+                    let acc_cap = if is_braking || axis_gyro_ok { 10.0 } else { 8.0 };
+                    let acc_sat = if is_braking { 1.0 } else { sat_scale };
+                    let acc_lead = (a_eff * singer_c2 * c2_gain * eff_w).clamp(-acc_cap, acc_cap)
+                        * hs
+                        * eff_lead_scale
+                        * acc_sat;
+                    lead += acc_lead;
+                }
+                // Suppress velocity noise during a stationary hold.
+                if lead.abs() < ac.deadband_deg {
+                    lead *= lead.abs() / ac.deadband_deg;
+                }
+                // Keep a gentle 0.25 floor on position convergence so stationary targets
+                // settle all the way to 0.0 deg while damping open-loop backlash hunting 4x.
+                let pos_gain = gain * (0.25 + 0.75 * hs);
+                prev + pos_gain * (pos.to_degrees() + boresight_deg + lead - prev)
+            };
         let input = AutoInput::Projected {
-            pan_deg: approach(self.last_cmd.0, target.pan, bp, vp_dps),
-            tilt_deg: approach(self.last_cmd.1, target.tilt, bt, vt_dps),
+            pan_deg: approach(self.last_cmd.0, target.pan, bp, vp_dps, ap_dpss, cam_err_deg.0, cmd_vp, gyro_ok),
+            tilt_deg: approach(
+                self.last_cmd.1,
+                target.tilt,
+                bt,
+                vt_dps,
+                at_dpss,
+                cam_err_deg.1,
+                cmd_vt,
+                tilt_gyro_ok,
+            ),
         };
         (input, horizon)
     }
@@ -771,7 +1269,7 @@ impl TrackerCore {
             let d = self.filtered_dets.as_slice()[i];
             // Commit the confidence history only if the motion filter accepts this pose.
             let mut stabilizer = self.stabilizer.clone();
-            let a = aim_point(&d, &self.cfg.schema, Some(&mut stabilizer), &self.cfg.postprocess);
+            let a = aim_point_tracked(&d, &self.cfg.schema, Some(&mut stabilizer), &self.cfg.postprocess);
             let (pp, pt) = self.pixel_to_gimbal_angle(a.x as f64, a.y as f64);
             // Rolling-shutter per-row exposure compensation: row `a.y` was exposed at
             // `t_exp + (a.y / H - 0.5) * rolling_shutter_readout_s`.
@@ -791,6 +1289,14 @@ impl TrackerCore {
             let (rp, rt) = self.gimbal.rate_at(t_meas);
             let ts = if self.gimbal.gyro_fresh(t_meas) {
                 self.cfg.gimbal_timing_sigma_gyro_s
+            } else if self.gimbal.visual_gyro_fresh(t_meas) {
+                self.cfg.gimbal_timing_sigma_s.min(0.0035)
+            } else if self.video_lag.pan_lag_s().is_some() {
+                // Once VideoPlantLagId has identified the physical servo lag and GimbalEstimator
+                // matches its slew ceiling, timing uncertainty across brief bg_flow blur dropouts
+                // stays ~10 ms (not 38 ms!), preventing the IMM from going deaf and coasting past
+                // sudden target stops (Take 20 f=567..585 fix).
+                self.cfg.gimbal_timing_sigma_s.min(0.010)
             } else {
                 self.cfg.gimbal_timing_sigma_s
             };
@@ -840,17 +1346,27 @@ impl TrackerCore {
             ac.tilt_min_deg = Some(tmin);
             ac.tilt_max_deg = Some(tmax);
             let age_ok = (0.0..o.max_project_age_s).contains(&age_s);
-            let pose_ok =
-                reliable_pose || (o.project_hysteresis && self.was_projected && head_pose && locked);
+            let edge_body_keep =
+                !head_pose && confidence >= self.cfg.assoc.lock_keep_confidence;
+            let pose_ok = reliable_pose
+                || (o.project_hysteresis && self.was_projected && locked && (head_pose || edge_body_keep));
             let project = pose_ok && o.actuation_lead_s > 0.0 && age_ok;
             let input = match cam_err {
-                Some(_) if project => {
+                Some(ce) if project => {
                     self.was_projected = true;
                     let target = self.imm.estimate().expect("accepted observation initializes the IMM");
                     agility = target.agility;
                     let age_meas_s = ((now_ns - meas_t_ns) as f64 * 1e-9).max(0.0);
-                    let (reference, lead_s) =
-                        self.projected_input(&ac, age_meas_s, step_dt_s, meas_t_ns, target);
+                    let lead_scale = if reliable_pose || head_pose { 1.0 } else { 0.25 };
+                    let (reference, lead_s) = self.projected_input(
+                        &ac,
+                        age_meas_s,
+                        step_dt_s,
+                        meas_t_ns,
+                        ce,
+                        target,
+                        lead_scale,
+                    );
                     horizon = lead_s;
                     reference
                 }
@@ -1127,6 +1643,7 @@ impl TrackerCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pose::aim_point;
     use crate::protocol::STATE_PREDICTION;
     use crate::sim::person_at;
 

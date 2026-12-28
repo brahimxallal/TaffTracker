@@ -64,13 +64,42 @@ def _get_status(host: str, port: int, timeout: float = 4.0) -> dict:
         conn.close()
 
 
-def upload(host: str, port: int, image_path: Path, *, yes: bool, wait_s: int) -> int:
+def upload(
+    host: str,
+    port: int,
+    image_path: Path,
+    *,
+    yes: bool,
+    wait_s: int,
+    allow_unconfigured_wifi: bool = False,
+) -> int:
     image = image_path.read_bytes()
     if not (256 <= len(image) <= MAX_SLOT_BYTES) or image[0] != 0xE9:
         print(f"Refused: {image_path} is not a valid ESP32 application image (len={len(image)}).")
         return 1
     sha256 = hashlib.sha256(image).hexdigest()
     print(f"Image:  {image_path} ({len(image)} bytes, sha256={sha256[:16]}...)")
+
+    meta_path = image_path.parent / "ota_build_meta.json"
+    if not allow_unconfigured_wifi:
+        if not meta_path.exists():
+            print(
+                "Refused: missing ota_build_meta.json next to firmware.bin — "
+                "build with `pio run -d firmware/esp32s3_gimbal -e esp32s3` "
+                "(not scripts/build_firmware.py) so Wi-Fi credentials are included."
+            )
+            return 1
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"Refused: unreadable {meta_path}: {exc}")
+            return 1
+        if meta.get("firmware_sha256") != sha256 or not meta.get("wifi_configured"):
+            print(
+                "Refused: firmware.bin was built without Wi-Fi credentials or does not match "
+                "ota_build_meta.json. Rebuild with `pio run -d firmware/esp32s3_gimbal -e esp32s3`."
+            )
+            return 1
 
     before = _get_status(host, port)
     print(f"Before: slot={before.get('running_slot')} -> next={before.get('next_slot')} "
@@ -117,19 +146,34 @@ def upload(host: str, port: int, image_path: Path, *, yes: bool, wait_s: int) ->
         conn.close()
 
     print(f"Waiting up to {wait_s}s for reboot & rollback confirmation...")
-    deadline = time.monotonic() + wait_s
+    start_wait = time.monotonic()
+    deadline = start_wait + wait_s
+    probe_host = host
+    rediscovered = False
     while time.monotonic() < deadline:
         time.sleep(2.0)
         try:
-            after = _get_status(host, port, timeout=3.0)
+            after = _get_status(probe_host, port, timeout=3.0)
         except Exception:
+            if not rediscovered and (time.monotonic() - start_wait) >= 10.0:
+                rediscovered = True
+                found = _discover_taff_host(port)
+                if found:
+                    probe_host = found
             continue
         if after.get("running_slot") != before.get("running_slot") or (
             after.get("uptime_ms", 0) < before.get("uptime_ms", 0)
         ):
             print(f"After:  slot={after.get('running_slot')} state={after.get('ota_state')} "
                   f"rollback_verified={after.get('rollback_verified')} "
+                  f"compile={after.get('compile_date')} {after.get('compile_time')} "
                   f"pulse_us={after.get('pulse_us')} uptime={after.get('uptime_ms')}ms")
+            if after.get("running_slot") != before.get("next_slot"):
+                print(
+                    f"ERROR: OTA rolled back! Expected slot={before.get('next_slot')}, "
+                    f"still running slot={after.get('running_slot')}."
+                )
+                return 3
             return 0 if after.get("rollback_verified") else 2
 
     print("Timed out waiting for board to return after OTA reboot; check board power/serial.")
@@ -142,7 +186,7 @@ def _discover_taff_host(port: int) -> str:
     cfg_path = Path(__file__).resolve().parents[1] / "config.yaml"
     if cfg_path.exists():
         txt = cfg_path.read_text(encoding="utf-8", errors="ignore")
-        for m in re.finditer(r"^\s*(?:host|ip)\s*:\s*['\"]?(\d+\.\d+\.\d+\.\d+)['\"]?", txt, re.M):
+        for m in re.finditer(r"^\s*(?:udp_host|host|ip)\s*:\s*['\"]?(\d+\.\d+\.\d+\.\d+)['\"]?", txt, re.M):
             if m.group(1) not in candidates:
                 candidates.append(m.group(1))
     try:
@@ -189,11 +233,14 @@ def _discover_taff_host(port: int) -> str:
                 candidates.append(ip)
 
     def _check(ip: str) -> str | None:
-        try:
-            st = _get_status(ip, port, timeout=1.2)
-            return ip if st.get("project") == "esp32s3_gimbal" else None
-        except Exception:
-            return None
+        for _ in range(2):
+            try:
+                st = _get_status(ip, port, timeout=2.0)
+                if st.get("project") == "esp32s3_gimbal":
+                    return ip
+            except Exception:
+                pass
+        return None
 
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=128)
     try:
@@ -228,13 +275,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--bin", type=Path, default=DEFAULT_BIN, help="Path to firmware.bin")
     p.add_argument("--yes", action="store_true", help="Confirm upload and reboot")
     p.add_argument("--wait", type=int, default=45, help="Post-reboot wait timeout (seconds)")
+    p.add_argument(
+        "--allow-unconfigured-wifi",
+        action="store_true",
+        help="Override the Wi-Fi build metadata safety guard (testing only)",
+    )
     args = p.parse_args(argv)
 
     host = _resolve_taff_host(args.host.strip(), args.port)
     if not host:
         print("Pass --host <esp32-ip> (or configure TAFFF_WIFI_STATIC_IP in wifi_secrets.env).")
         return 1
-    return upload(host, args.port, args.bin, yes=args.yes, wait_s=args.wait)
+    return upload(
+        host,
+        args.port,
+        args.bin,
+        yes=args.yes,
+        wait_s=args.wait,
+        allow_unconfigured_wifi=args.allow_unconfigured_wifi,
+    )
 
 
 if __name__ == "__main__":
