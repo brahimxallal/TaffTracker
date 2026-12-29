@@ -248,6 +248,16 @@ const STEADY_TAU_S: f64 = 0.070;
 const STEADY_ACC_FADE_S: f64 = 1.0;
 /// The lead is `T * (1 - exp(-delay / T))`: people turn, so a speed is not trusted for long.
 const STEADY_LEAD_T_S: f64 = 0.17;
+/// Tilt turns around sooner than pan (bobbing, crouching), so its speed is trusted for less time.
+const STEADY_TILT_LEAD_T_S: f64 = 0.10;
+/// Range for the learned motion scale. The runs measure 1.0 to 1.1 on both axes, and more when he
+/// stands close. A short self-check can misread it (0.71 once), and a low scale overcorrects: the
+/// camera then swings by itself.
+const STEADY_SCALE_MIN: f64 = 1.0;
+const STEADY_SCALE_MAX: f64 = 1.12;
+/// Share of the measured tilt offset used per frame. Up close one deg of tilt moves the picture by up
+/// to 1.4 deg, and a full correction then overshoots. The aim point itself stays the same.
+const STEADY_TILT_SHARE: f64 = 0.83;
 /// Pacing (20 ms) and ring shaping (30 ms) on top of the exposure age and the servo lag (s).
 const STEADY_PIPE_S: f64 = 0.050;
 /// Cap on the delay the lead covers (s).
@@ -302,8 +312,8 @@ struct SteadyFollow {
     pan: SteadyAxis,
     tilt: SteadyAxis,
     t_ns: Option<i64>,
-    /// When the target last steered the gimbal, and the lead used then (s).
-    steered: Option<(i64, f64)>,
+    /// When the target last steered the gimbal, and the pan and tilt leads used then (s).
+    steered: Option<(i64, [f64; 2])>,
 }
 
 impl SteadyFollow {
@@ -323,19 +333,19 @@ impl SteadyFollow {
         self.t_ns = Some(t_ns);
     }
 
-    /// Lead for a target measured `delay_s` before the camera can point at it.
-    fn lead(&mut self, now_ns: i64, delay_s: f64, scale: f64) -> f64 {
-        let lead = scale * STEADY_LEAD_T_S * (1.0 - (-delay_s / STEADY_LEAD_T_S).exp());
+    /// Pan and tilt lead for a target measured `delay_s` before the camera can point at it.
+    fn lead(&mut self, now_ns: i64, delay_s: f64, scale: f64) -> [f64; 2] {
+        let lead = [STEADY_LEAD_T_S, STEADY_TILT_LEAD_T_S].map(|t| scale * t * (1.0 - (-delay_s / t).exp()));
         self.steered = Some((now_ns, lead));
         lead
     }
 
     /// Lead while the target is missed: it starts from the last one, so a single miss moves nothing oddly.
-    fn coast_lead(&self, now_ns: i64) -> Option<f64> {
+    fn coast_lead(&self, now_ns: i64) -> Option<[f64; 2]> {
         let (t0, lead) = self.steered?;
         let gap = now_ns - t0;
         let share = 1.0 - (-(gap as f64 * 1e-9) / STEADY_COAST_T_S).exp();
-        (gap <= STEADY_COAST_NS).then(|| lead + (STEADY_COAST_LEAD_S - lead) * share)
+        (gap <= STEADY_COAST_NS).then(|| lead.map(|l| l + (STEADY_COAST_LEAD_S - l) * share))
     }
 }
 
@@ -421,7 +431,12 @@ impl TrackerCore {
         let pan_max = o.pan_max_deg.unwrap_or(o.pan_limit_deg).min(o.pan_limit_deg);
         let tilt_min = o.tilt_min_deg.unwrap_or(-o.tilt_limit_deg).max(-o.tilt_limit_deg);
         let tilt_max = o.tilt_max_deg.unwrap_or(o.tilt_limit_deg).min(o.tilt_limit_deg);
-        let mount_cal = OnlineMountCal::new(cfg.mount_cal, pan_min, pan_max, tilt_min, tilt_max);
+        let mut mount_cfg = cfg.mount_cal;
+        if o.steady_follow {
+            mount_cfg.min_scale = mount_cfg.min_scale.max(STEADY_SCALE_MIN);
+            mount_cfg.max_scale = mount_cfg.max_scale.min(STEADY_SCALE_MAX);
+        }
+        let mount_cal = OnlineMountCal::new(mount_cfg, pan_min, pan_max, tilt_min, tilt_max);
         let laser_trim = LaserAutoBoresight::new(cfg.laser_trim);
         Self {
             assoc: PrimaryTracker::new(cfg.assoc, cam.width as f32, cam.height as f32),
@@ -1443,7 +1458,9 @@ impl TrackerCore {
                 if matches!(outcome, UpdateOutcome::Initialized | UpdateOutcome::Reseeded) {
                     self.steady = SteadyFollow::default();
                 }
-                self.steady.update(t_meas, (gp + pp).to_degrees(), (gt + pt).to_degrees());
+                let bt = self.active_boresight_deg().1;
+                let tilt = gt.to_degrees() - bt + STEADY_TILT_SHARE * (pt.to_degrees() + bt);
+                self.steady.update(t_meas, (gp + pp).to_degrees(), tilt);
                 self.stabilizer = stabilizer;
                 self.update_head_omega(&d);
                 self.last_meas_ns = Some(t_meas);
@@ -1505,8 +1522,8 @@ impl TrackerCore {
                         let h = (age_meas_s + servo + STEADY_PIPE_S).min(STEADY_HORIZON_MAX_S);
                         let lead = self.steady.lead(now_ns, h, lead_scale);
                         let (bp, bt) = self.active_boresight_deg();
-                        let pan_deg = self.steady.pan.command(lead, bp, self.last_cmd.0);
-                        let tilt_deg = self.steady.tilt.command(lead, bt, self.last_cmd.1);
+                        let pan_deg = self.steady.pan.command(lead[0], bp, self.last_cmd.0);
+                        let tilt_deg = self.steady.tilt.command(lead[1], bt, self.last_cmd.1);
                         (AutoInput::Projected { pan_deg, tilt_deg }, h)
                     } else {
                         self.projected_input(
@@ -1527,11 +1544,11 @@ impl TrackerCore {
                     AutoInput::Measured { pan_deg, tilt_deg }
                 }
                 None if locked && coast_lead.is_some() => {
-                    let lead = coast_lead.unwrap_or(0.0);
+                    let lead = coast_lead.unwrap_or_default();
                     let (bp, bt) = self.active_boresight_deg();
                     AutoInput::Projected {
-                        pan_deg: self.steady.pan.command(lead, bp, self.last_cmd.0),
-                        tilt_deg: self.steady.tilt.command(lead, bt, self.last_cmd.1),
+                        pan_deg: self.steady.pan.command(lead[0], bp, self.last_cmd.0),
+                        tilt_deg: self.steady.tilt.command(lead[1], bt, self.last_cmd.1),
                     }
                 }
                 None if locked && unseen_s <= self.cfg.hold_time_s => AutoInput::Hold,
@@ -1834,8 +1851,8 @@ mod tests {
         assert!((f.pan.command(0.1, 0.0, 0.0) - (z + 6.0)).abs() < 0.2);
         // A missed target carries on from the last lead, then the coast ends.
         let lead = f.lead(0, 0.18, 1.0);
-        assert!((f.coast_lead(0).unwrap() - lead).abs() < 1e-9);
-        assert!(f.coast_lead(200 * ms).unwrap() > lead + 0.04);
+        assert!((f.coast_lead(0).unwrap()[0] - lead[0]).abs() < 1e-9 && lead[1] < lead[0]);
+        assert!(f.coast_lead(200 * ms).unwrap()[0] > lead[0] + 0.04);
         assert_eq!(f.coast_lead(STEADY_COAST_NS + 1), None);
         // At rest a goal change inside the hold band moves nothing.
         assert_eq!(f.tilt.command(0.1, 0.0, 5.2), 5.2);
@@ -1862,6 +1879,30 @@ mod tests {
         assert!(worst < 1_500_000, "{worst}");
         // A long pause starts again from the label.
         assert_eq!(c.even(true_ns(6000)), true_ns(6000));
+    }
+
+    #[test]
+    fn steady_follow_ignores_a_misread_motion_scale() {
+        for (steady, lo, hi) in [(true, STEADY_SCALE_MIN, STEADY_SCALE_MAX), (false, 0.5, 0.85)] {
+            let mut cfg = TrackerConfig::default();
+            cfg.output.steady_follow = steady;
+            let mut core = TrackerCore::new(cfg, CameraModel::from_hfov(1280, 720, 70.));
+            // The background seems to move only 0.7 deg per commanded deg of tilt.
+            let step = 1.5f64.to_radians();
+            for i in 0..60i64 {
+                let bg = BackgroundMotion {
+                    t_prev_ns: i * 16_000_000,
+                    t_curr_ns: (i + 1) * 16_000_000,
+                    rot_tilt_rad: 0.7 * step,
+                    inliers: 12,
+                    quality: 0.9,
+                    ..Default::default()
+                };
+                core.mount_cal.observe(bg, 0.0, step, 0.0, 0.0);
+            }
+            let scale = core.mount_cal_status().scale_tilt;
+            assert!((lo..=hi).contains(&scale), "steady {steady}: {scale}");
+        }
     }
 
     #[test]
